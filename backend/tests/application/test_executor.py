@@ -1,0 +1,700 @@
+"""Tests for the asynchronous DAG executor."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+
+from flowforge.application.compiler import compile_workflow
+from flowforge.application.events import (
+    KIND_EXECUTION_CANCELLED,
+    KIND_EXECUTION_RESUMED,
+    KIND_EXECUTION_STARTED,
+    KIND_EXECUTION_SUCCEEDED,
+    KIND_NODE_FAILED,
+    KIND_NODE_STARTED,
+    KIND_NODE_SUCCEEDED,
+    EventBus,
+    ExecutionEvent,
+)
+from flowforge.application.executor import WorkflowExecutor
+from flowforge.application.expressions import ExpressionError
+from flowforge.domain.execution import (
+    ErrorKind,
+    ExecutionState,
+    ExecutionStatus,
+    NodeExecution,
+    NodeStatus,
+)
+from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
+from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
+from flowforge.domain.workflow import Edge, Node, Workflow
+from flowforge_sdk import NodeContext, NodeResult
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from flowforge.application.compiler import CompiledExecutionPlan
+
+
+class Runner:
+    """Adapter exposing a behaviour coroutine as a node runner."""
+
+    def __init__(self, behavior: object) -> None:
+        self._behavior = behavior
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return await self._behavior(context)  # type: ignore[misc]
+
+
+class FakeRegistry:
+    """Registry mapping node types to scripted behaviours."""
+
+    def __init__(self, runners: Mapping[str, object]) -> None:
+        self._runners = {
+            node_type: behavior if hasattr(behavior, "run") else Runner(behavior)
+            for node_type, behavior in runners.items()
+        }
+
+    def get(self, node_type: str) -> object:
+        return self._runners[node_type]
+
+    def __contains__(self, node_type: object) -> bool:
+        return node_type in self._runners
+
+
+def _node(
+    node_id: str,
+    node_type: str | None = None,
+    *,
+    retry_policy: RetryPolicy | None = None,
+    timeout_policy: TimeoutPolicy | None = None,
+    **config: object,
+) -> Node:
+    return Node(
+        id=NodeId(node_id),
+        node_type=node_type or node_id,
+        name=f"node {node_id}",
+        config=config,
+        retry_policy=retry_policy,
+        timeout_policy=timeout_policy,
+    )
+
+
+def _edge(source: str, target: str, **kwargs: object) -> Edge:
+    return Edge(
+        id=EdgeId(f"{source}-{target}"),
+        source=NodeId(source),
+        target=NodeId(target),
+        **kwargs,
+    )
+
+
+def _plan(nodes: Sequence[Node], edges: Sequence[Edge], **kwargs: object) -> CompiledExecutionPlan:
+    workflow = Workflow.create(
+        workflow_id=WorkflowId(uuid4()),
+        name="wf",
+        nodes=nodes,
+        edges=edges,
+        **kwargs,
+    )
+    return compile_workflow(workflow)
+
+
+async def _record(bus: EventBus, events: list[ExecutionEvent]) -> None:
+    async def handler(event: ExecutionEvent) -> None:
+        events.append(event)
+
+    bus.subscribe(handler)
+
+
+async def test_linear_chain_routes_outputs() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"v": 1})
+
+    async def b(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"double": context.inputs["a"]["v"] * 2})  # type: ignore[operator]
+
+    async def c(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"quad": context.inputs["b"]["double"] * 2})  # type: ignore[operator]
+
+    plan = _plan([_node("a"), _node("b"), _node("c")], [_edge("a", "b"), _edge("b", "c")])
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    state = await WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"a": a, "b": b, "c": c}),
+        bus=bus,
+    ).execute()
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    for node_id in ("a", "b", "c"):
+        assert state.nodes[NodeId(node_id)].status is NodeStatus.SUCCEEDED
+    assert state.nodes[NodeId("c")].output == {"quad": 4}
+    kinds = [event.kind for event in events]
+    assert kinds[0] == KIND_EXECUTION_STARTED
+    assert kinds[-1] == KIND_EXECUTION_SUCCEEDED
+    assert kinds.count(KIND_NODE_STARTED) == 3
+    assert kinds.count(KIND_NODE_SUCCEEDED) == 3
+
+
+async def test_parallel_batch_nodes_run_concurrently() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    async def branch(context: NodeContext) -> NodeResult:
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=1)
+        return NodeResult.success()
+
+    async def sink(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan(
+        [_node("a"), _node("b"), _node("c"), _node("d")],
+        [_edge("a", "b"), _edge("a", "c"), _edge("b", "d"), _edge("c", "d")],
+    )
+    executor = WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"a": a, "b": branch, "c": branch, "d": sink}),
+    )
+    task = asyncio.create_task(executor.execute())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    release.set()
+    state = await task
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("b")].status is NodeStatus.SUCCEEDED
+    assert state.nodes[NodeId("c")].status is NodeStatus.SUCCEEDED
+
+
+async def test_conditional_edge_skips_when_false() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"ok": False})
+
+    plan = _plan(
+        [_node("a"), _node("b"), _node("c")],
+        [_edge("a", "b", condition="{{ output.ok == true }}"), _edge("b", "c")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("b")].status is NodeStatus.SKIPPED
+    assert state.nodes[NodeId("c")].status is NodeStatus.SKIPPED
+
+
+async def test_conditional_edge_taken() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"ok": True})
+
+    async def b(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan(
+        [_node("a"), _node("b")],
+        [_edge("a", "b", condition="output.ok == true")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute()
+    assert state.nodes[NodeId("b")].status is NodeStatus.SUCCEEDED
+
+
+async def test_condition_expression_error_fails_execution() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"ok": True})
+
+    plan = _plan(
+        [_node("a"), _node("b")],
+        [_edge("a", "b", condition="{{ output.ok + }}")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.CONFIGURATION
+    assert state.nodes[NodeId("b")].status is NodeStatus.PENDING
+
+
+async def test_node_failure_fails_execution() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.failure("boom")
+
+    plan = _plan([_node("a")], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    failed = state.nodes[NodeId("a")]
+    assert failed.status is NodeStatus.FAILED
+    assert failed.last_attempt is not None
+    assert failed.last_attempt.error is not None
+    assert failed.last_attempt.error.message == "boom"
+    assert state.error is not None
+    assert state.error.message == "boom"
+
+
+async def test_retry_then_success() -> None:
+    calls = 0
+
+    async def a(context: NodeContext) -> NodeResult:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return NodeResult.failure("flaky")
+        return NodeResult.success()
+
+    retry = RetryPolicy(max_attempts=3, base_delay_seconds=0.0)
+    plan = _plan([_node("a", retry_policy=retry)], [])
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus).execute()
+
+    assert state.nodes[NodeId("a")].status is NodeStatus.SUCCEEDED
+    assert len(state.nodes[NodeId("a")].attempts) == 3
+    kinds = [event.kind for event in events]
+    assert kinds.count(KIND_NODE_STARTED) == 3
+    assert kinds.count(KIND_NODE_FAILED) == 2
+    assert kinds.count(KIND_NODE_SUCCEEDED) == 1
+
+
+async def test_retry_exhausted() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.failure("stuck")
+
+    retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.0)
+    plan = _plan([_node("a", retry_policy=retry)], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.nodes[NodeId("a")].status is NodeStatus.FAILED
+    assert len(state.nodes[NodeId("a")].attempts) == 2
+    assert state.error is not None
+    assert state.error.message == "stuck"
+
+
+async def test_timeout_then_success_on_retry() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        if context.attempt == 1:
+            await asyncio.sleep(10)
+        return NodeResult.success()
+
+    timeout = TimeoutPolicy(timeout_seconds=0.05)
+    retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.0)
+    plan = _plan([_node("a", timeout_policy=timeout, retry_policy=retry)], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    node = state.nodes[NodeId("a")]
+    assert node.status is NodeStatus.SUCCEEDED
+    assert len(node.attempts) == 2
+    assert node.attempts[0].status is NodeStatus.TIMED_OUT
+    assert node.attempts[1].status is NodeStatus.SUCCEEDED
+
+
+async def test_timeout_exhausted() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        await asyncio.sleep(10)
+        return NodeResult.success()
+
+    timeout = TimeoutPolicy(timeout_seconds=0.05)
+    plan = _plan([_node("a", timeout_policy=timeout)], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    node = state.nodes[NodeId("a")]
+    assert node.status is NodeStatus.TIMED_OUT
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.TIMEOUT
+
+
+async def test_hard_timeout_caps_total_time() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        await asyncio.sleep(10)
+        return NodeResult.success()
+
+    timeout = TimeoutPolicy(timeout_seconds=0.03, hard_timeout_seconds=0.05)
+    retry = RetryPolicy(max_attempts=10, base_delay_seconds=0.0)
+    plan = _plan([_node("a", timeout_policy=timeout, retry_policy=retry)], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    node = state.nodes[NodeId("a")]
+    assert node.status is NodeStatus.TIMED_OUT
+    assert len(node.attempts) >= 2
+    assert len(node.attempts) <= 3
+
+
+async def test_retry_backoff_elapses() -> None:
+    calls = 0
+
+    async def a(context: NodeContext) -> NodeResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return NodeResult.failure("flaky")
+        return NodeResult.success()
+
+    retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.02, jitter=0.0)
+    plan = _plan([_node("a", retry_policy=retry)], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    node = state.nodes[NodeId("a")]
+    assert node.status is NodeStatus.SUCCEEDED
+    assert len(node.attempts) == 2
+    assert calls == 2
+
+
+async def test_cancel_mid_attempt() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        await asyncio.sleep(10)
+        return NodeResult.success()
+
+    plan = _plan([_node("a")], [])
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus)
+    task = asyncio.create_task(executor.execute())
+    await asyncio.sleep(0.05)
+    await executor.cancel()
+    state = await task
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.nodes[NodeId("a")].status is NodeStatus.CANCELLED
+    kinds = [event.kind for event in events]
+    assert KIND_EXECUTION_CANCELLED in kinds
+    assert kinds.count(KIND_NODE_STARTED) == 1
+
+
+async def test_cancel_aborts_retry_backoff() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.failure("flaky")
+
+    retry = RetryPolicy(max_attempts=5, base_delay_seconds=5.0, jitter=0.0)
+    plan = _plan([_node("a", retry_policy=retry)], [])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}))
+    task = asyncio.create_task(executor.execute())
+    await asyncio.sleep(0.1)
+    await executor.cancel()
+    state = await task
+    assert state.status is ExecutionStatus.FAILED
+    assert len(state.nodes[NodeId("a")].attempts) == 1
+
+
+async def test_cancel_skips_other_nodes_in_same_batch() -> None:
+    holder: dict[str, WorkflowExecutor] = {}
+
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    async def b(context: NodeContext) -> NodeResult:
+        await holder["executor"].cancel()
+        await asyncio.sleep(10)
+        return NodeResult.success()
+
+    async def c(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan(
+        [_node("a"), _node("b"), _node("c")],
+        [_edge("a", "b"), _edge("a", "c")],
+    )
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b, "c": c}))
+    holder["executor"] = executor
+    state = await executor.execute()
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.nodes[NodeId("b")].status is NodeStatus.CANCELLED
+    assert state.nodes[NodeId("c")].status is NodeStatus.CANCELLED
+
+
+async def test_cancel_before_execution() -> None:
+    plan = _plan([_node("a")], [])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({}))
+    await executor.cancel()
+    state = await executor.execute()
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.nodes[NodeId("a")].status is NodeStatus.PENDING
+
+
+async def test_data_key_routing() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"value": 5, "other": 9})
+
+    async def b(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"seen": context.inputs["a"]})
+
+    plan = _plan(
+        [_node("a"), _node("b")],
+        [_edge("a", "b", data_key="value")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute()
+    assert state.nodes[NodeId("b")].output == {"seen": 5}
+
+
+async def test_missing_data_key_fails() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"other": 1})
+
+    plan = _plan(
+        [_node("a"), _node("b")],
+        [_edge("a", "b", data_key="missing")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.CONFIGURATION
+    assert "output key 'missing'" in state.error.message
+
+
+async def test_unknown_node_type_fails() -> None:
+    plan = _plan([_node("a", node_type="does.not.exist")], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.CONFIGURATION
+    assert "unknown node type" in state.error.message
+
+
+async def test_runner_expression_error_is_configuration() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        raise ExpressionError("bad template")
+
+    plan = _plan([_node("a")], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.CONFIGURATION
+    assert state.error.message == "bad template"
+
+
+async def test_runner_raises_is_runtime_failure() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        raise RuntimeError("kaboom")
+
+    plan = _plan([_node("a")], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.RUNTIME
+    assert state.error.message == "kaboom"
+
+
+async def test_config_interpolation() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"greeting": "hi"})
+
+    async def b(context: NodeContext) -> NodeResult:
+        return NodeResult.success(
+            {
+                "msg": context.config["msg"],
+                "n": context.config["n"],
+                "items": context.config["items"],
+                "nested": context.config["nested"],
+                "this_node": context.config["this_node"],
+                "factor": context.config["factor"],
+            }
+        )
+
+    plan = _plan(
+        [
+            _node("a"),
+            _node(
+                "b",
+                msg="{{ inputs.a.greeting }} world",
+                n="{{ workflow.n }}",
+                items=["{{ inputs.a.greeting }}"],
+                nested={"x": "{{ inputs.a.greeting }}"},
+                this_node="{{ this.node_name }}",
+                factor=7,
+            ),
+        ],
+        [_edge("a", "b")],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute(
+        inputs={"n": 42}
+    )
+    output = state.nodes[NodeId("b")].output
+    assert output is not None
+    assert output["msg"] == "hi world"
+    assert output["n"] == 42
+    assert output["items"] == ["hi"]
+    assert output["nested"] == {"x": "hi"}
+    assert output["this_node"] == "node b"
+    assert output["factor"] == 7
+
+
+async def test_resume_continues_without_rerunning_completed() -> None:
+    calls: list[str] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        calls.append("a")
+        return NodeResult.success({"done": True})
+
+    async def b(context: NodeContext) -> NodeResult:
+        calls.append("b")
+        return NodeResult.success({"next": True})
+
+    async def c(context: NodeContext) -> NodeResult:
+        calls.append("c")
+        return NodeResult.success()
+
+    plan = _plan([_node("a"), _node("b"), _node("c")], [_edge("a", "b"), _edge("b", "c")])
+    node_a = replace(
+        NodeExecution(NodeId("a")).start(1).finish(NodeStatus.SUCCEEDED),
+        output={"done": True},
+    )
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={
+            NodeId("a"): node_a,
+            NodeId("b"): NodeExecution(NodeId("b")),
+            NodeId("c"): NodeExecution(NodeId("c")),
+        },
+    )
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    state = await WorkflowExecutor(
+        plan=plan, registry=FakeRegistry({"a": a, "b": b, "c": c}), bus=bus
+    ).execute(resume_from=snapshot)
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert calls == ["b", "c"]
+    assert state.nodes[NodeId("a")].output == {"done": True}
+    kinds = [event.kind for event in events]
+    assert KIND_EXECUTION_RESUMED in kinds
+    assert KIND_EXECUTION_STARTED not in kinds
+
+
+async def test_resume_terminal_returns_immediately() -> None:
+    plan = _plan([_node("a")], [])
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        status=ExecutionStatus.SUCCEEDED,
+        started_at=datetime.now(UTC),
+        finished_at=datetime.now(UTC),
+        nodes={NodeId("a"): NodeExecution(NodeId("a")).start(1).finish(NodeStatus.SUCCEEDED)},
+    )
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({}), bus=bus).execute(
+        resume_from=snapshot
+    )
+    assert state is snapshot
+    assert events == []
+
+
+async def test_resume_failed_node_reruns() -> None:
+    calls: list[str] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        calls.append("a")
+        return NodeResult.success()
+
+    async def b(context: NodeContext) -> NodeResult:
+        calls.append("b")
+        return NodeResult.failure("still failing")
+
+    retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.0)
+    plan = _plan([_node("a"), _node("b", retry_policy=retry)], [_edge("a", "b")])
+    node_a = replace(
+        NodeExecution(NodeId("a")).start(1).finish(NodeStatus.SUCCEEDED),
+        output={},
+    )
+    node_b = NodeExecution(NodeId("b")).start(1).finish(NodeStatus.FAILED)
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        status=ExecutionStatus.RUNNING,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("a"): node_a, NodeId("b"): node_b},
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute(
+        resume_from=snapshot
+    )
+    assert state.status is ExecutionStatus.FAILED
+    assert calls == ["b"]
+    assert len(state.nodes[NodeId("b")].attempts) == 2
+
+
+async def test_resume_failed_node_without_retry_does_not_rerun() -> None:
+    calls: list[str] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        calls.append("a")
+        return NodeResult.success()
+
+    async def b(context: NodeContext) -> NodeResult:
+        calls.append("b")
+        return NodeResult.success()
+
+    plan = _plan([_node("a"), _node("b")], [_edge("a", "b")])
+    node_a = replace(
+        NodeExecution(NodeId("a")).start(1).finish(NodeStatus.SUCCEEDED),
+        output={},
+    )
+    node_b = NodeExecution(NodeId("b")).start(1).finish(NodeStatus.FAILED)
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        status=ExecutionStatus.RUNNING,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("a"): node_a, NodeId("b"): node_b},
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute(
+        resume_from=snapshot
+    )
+    assert state.status is ExecutionStatus.FAILED
+    assert calls == []
+    assert len(state.nodes[NodeId("b")].attempts) == 1
+
+
+async def test_failing_event_handler_aborts_execution() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    bus = EventBus()
+
+    async def boom(event: ExecutionEvent) -> None:
+        raise RuntimeError("subscriber failed")
+
+    bus.subscribe(boom)
+    plan = _plan([_node("a")], [])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus)
+    with pytest.raises(RuntimeError, match="subscriber failed"):
+        await executor.execute()
+
+
+async def test_unexpected_exception_fails_execution_and_reraises() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    bus = EventBus()
+
+    async def boom(event: ExecutionEvent) -> None:
+        if event.kind == KIND_NODE_STARTED:
+            raise RuntimeError("subscriber exploded")
+
+    bus.subscribe(boom)
+    plan = _plan([_node("a")], [])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus)
+    with pytest.raises(RuntimeError, match="subscriber exploded"):
+        await executor.execute()
+
+
+async def test_execution_started_event_carries_ids() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan([_node("a")], [])
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    execution_id = ExecutionId(uuid4())
+    await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus).execute(
+        execution_id=execution_id
+    )
+    started = next(event for event in events if event.kind == KIND_EXECUTION_STARTED)
+    assert started.execution_id == execution_id
+    assert started.workflow_id == plan.workflow_id

@@ -1,0 +1,173 @@
+"""Ports (interfaces) the engine depends on.
+
+Following hexagonal architecture, the application layer defines the seams that
+infrastructure implements:
+
+* :class:`NodeRunner` and :class:`NodeRegistry` — how node implementations are
+  discovered and invoked.
+* :class:`JobQueue` — durable scheduling of workflow jobs.
+* :class:`WorkflowRepository` and :class:`ExecutionRepository` — persistence
+  of workflows and execution history.
+
+Concrete implementations live in ``flowforge.infrastructure``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, ClassVar, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from flowforge.domain.execution import ExecutionState
+    from flowforge.domain.ids import ExecutionId, WorkflowId
+    from flowforge.domain.workflow import Workflow
+    from flowforge_sdk import NodeContext, NodeManifest, NodeResult
+
+
+class NodeRunner(Protocol):
+    """A single runnable node implementation.
+
+    Structural type: any object with a :attr:`manifest` class attribute and an
+    async :meth:`run` satisfies it, so SDK plugins conform without importing
+    this module.
+    """
+
+    manifest: ClassVar[NodeManifest]
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        """Execute the node and return its result."""
+        ...
+
+
+class NodeRegistry(Protocol):
+    """Resolves node type keys to :class:`NodeRunner` implementations.
+
+    Implementations typically load plugins via entry points at startup and
+    cache the resolved runners.
+    """
+
+    def get(self, node_type: str) -> NodeRunner:
+        """Return the runner registered for ``node_type``.
+
+        Raises:
+            KeyError: If no runner is registered for ``node_type``.
+        """
+        ...
+
+    def __contains__(self, node_type: object) -> bool:
+        """Return whether a runner is registered for ``node_type``."""
+        ...
+
+
+class JobQueue(Protocol):
+    """A durable queue of workflow jobs.
+
+    Contract:
+
+    * ``enqueue`` adds a job for delivery.
+    * ``claim`` returns the next undelivered job, or ``None`` when the queue is
+      empty. A claimed job is hidden from subsequent claims.
+    * ``ack`` marks a claimed job as processed and removes it permanently.
+    * ``nack`` requeues a claimed job for another delivery attempt.
+
+    At-least-once semantics: a job claimed but never acknowledged (or whose
+    visibility window expires) must eventually become claimable again.
+    """
+
+    async def enqueue(self, job: Job) -> None:
+        """Add ``job`` to the queue."""
+        ...
+
+    async def claim(self, *, visibility_seconds: int = 60) -> Job | None:
+        """Claim the next available job, or return ``None`` if the queue is empty."""
+        ...
+
+    async def ack(self, job_id: str) -> None:
+        """Mark the claimed ``job_id`` as processed."""
+        ...
+
+    async def nack(self, job_id: str) -> None:
+        """Requeue the claimed ``job_id`` for another delivery attempt."""
+        ...
+
+
+class WorkflowProvider(Protocol):
+    """Resolves workflow definitions by id for the scheduler.
+
+    Infrastructure implementations typically load workflows from a repository
+    or a REST store.
+    """
+
+    async def get(self, workflow_id: WorkflowId) -> Workflow:
+        """Return the workflow with the given id.
+
+        Raises:
+            KeyError: If the workflow is unknown.
+        """
+        ...
+
+
+class WorkflowRepository(WorkflowProvider, Protocol):
+    """Stores and resolves workflow definitions."""
+
+    async def save(self, workflow: Workflow) -> None:
+        """Upsert ``workflow``; later versions replace earlier ones."""
+        ...
+
+    async def list(self) -> Sequence[Workflow]:
+        """Return every stored workflow, in insertion order."""
+        ...
+
+    async def delete(self, workflow_id: WorkflowId) -> None:
+        """Remove the workflow with the given id.
+
+        Raises:
+            KeyError: If the workflow is unknown.
+        """
+        ...
+
+
+class ExecutionRepository(Protocol):
+    """Stores execution snapshots for history and observability.
+
+    ``save`` is an upsert: resuming an execution replaces the previous
+    snapshot, so the store always holds the latest checkpoint per execution.
+    """
+
+    async def save(self, state: ExecutionState) -> None:
+        """Upsert ``state`` as the latest snapshot for its execution."""
+        ...
+
+    async def get(self, execution_id: ExecutionId) -> ExecutionState:
+        """Return the latest snapshot for ``execution_id``.
+
+        Raises:
+            KeyError: If no snapshot is stored for ``execution_id``.
+        """
+        ...
+
+    async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
+        """Return snapshots, newest first, optionally filtered by workflow."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    """A unit of work awaiting execution by the scheduler.
+
+    Attributes:
+        job_id: Stable identifier used for acknowledgment.
+        workflow_id: Workflow to execute.
+        trigger: How the job was scheduled (``manual``, ``cron``, ``webhook``).
+        payload: JSON-like inputs to the workflow.
+        created_at: When the job was enqueued.
+    """
+
+    job_id: str
+    workflow_id: WorkflowId
+    trigger: str = "manual"
+    payload: Mapping[str, object] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
