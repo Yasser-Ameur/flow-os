@@ -9,12 +9,14 @@ from uuid import uuid4
 import pytest
 
 from flowforge.application.scheduler import Scheduler
+from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
 from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role, User
-from flowforge.domain.ids import ExecutionId, NodeId, UserId, WorkflowId
+from flowforge.domain.ids import AuditId, ExecutionId, NodeId, UserId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.repositories import (
+    InMemoryAuditLogRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
@@ -293,3 +295,72 @@ async def test_scheduler_records_failed_execution() -> None:
     assert state.status is ExecutionStatus.FAILED
     assert state.error is not None
     assert "boom" in state.error.message
+
+
+def _audit_event(*, action: AuditAction = AuditAction.LOGIN) -> AuditEvent:
+    return AuditEvent(
+        audit_id=AuditId(uuid4()),
+        actor_id=UserId(uuid4()),
+        action=action,
+        resource_type="auth",
+        outcome=AuditOutcome.SUCCESS,
+    )
+
+
+async def test_audit_list_is_newest_first() -> None:
+    repo = InMemoryAuditLogRepository()
+    first = _audit_event()
+    second = _audit_event()
+
+    await repo.record(first)
+    await repo.record(second)
+
+    assert await repo.list() == (second, first)
+
+
+async def test_audit_list_filters_by_action_actor_and_resource() -> None:
+    repo = InMemoryAuditLogRepository()
+    login = _audit_event()
+    denied = _audit_event(action=AuditAction.ACCESS_DENIED)
+    other_actor = _audit_event()
+    workflow_denied = AuditEvent(
+        audit_id=AuditId(uuid4()),
+        actor_id=denied.actor_id,
+        action=AuditAction.ACCESS_DENIED,
+        resource_type="workflow",
+    )
+    await repo.record(login)
+    await repo.record(denied)
+    await repo.record(other_actor)
+    await repo.record(workflow_denied)
+
+    by_action = await repo.list(action=AuditAction.ACCESS_DENIED)
+    assert by_action == (workflow_denied, denied)
+
+    by_actor = await repo.list(actor_id=denied.actor_id)
+    assert by_actor == (workflow_denied, denied)
+
+    by_resource = await repo.list(resource_type="auth", action=AuditAction.ACCESS_DENIED)
+    assert by_resource == (denied,)
+
+
+async def test_audit_list_applies_limit_after_filtering() -> None:
+    repo = InMemoryAuditLogRepository()
+    actor = UserId(uuid4())
+    events = [
+        AuditEvent(
+            audit_id=AuditId(uuid4()),
+            actor_id=actor,
+            action=AuditAction.LOGIN,
+            resource_type="auth",
+        )
+        for _ in range(3)
+    ]
+    foreign = _audit_event()
+    for event in events:
+        await repo.record(event)
+    await repo.record(foreign)
+
+    limited = await repo.list(actor_id=actor, limit=2)
+
+    assert limited == (events[2], events[1])

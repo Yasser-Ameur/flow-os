@@ -25,3 +25,6 @@ ExecutionId = NewType("ExecutionId", UUID)
 
 UserId = NewType("UserId", UUID)
 """Identifier of a :class:`~flowforge.domain.identity.User`."""
+
+AuditId = NewType("AuditId", UUID)
+"""Identifier of an audit log entry."""

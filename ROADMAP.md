@@ -91,7 +91,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Node registry endpoints
 - [ ] Webhook trigger endpoints
 - [ ] WebSocket execution streaming
-- [ ] Audit logs
+- [x] Audit logs
 - [ ] Rate limiting
 
 **Status:** ⏳ In progress

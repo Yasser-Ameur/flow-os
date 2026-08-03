@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
     from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
@@ -124,3 +125,36 @@ class InMemoryUserRepository:
     async def list(self) -> Sequence[User]:
         """Return every stored user, in insertion order."""
         return tuple(self._users.values())
+
+
+class InMemoryAuditLogRepository:
+    """An append-only, process-local audit log.
+
+    Implements :class:`AuditLogRepository`. Entries are never removed; ``list``
+    returns the newest matching entries first, capped at ``limit``.
+    """
+
+    def __init__(self) -> None:
+        self._events: list[AuditEvent] = []
+
+    async def record(self, event: AuditEvent) -> None:
+        """Append ``event`` to the log."""
+        self._events.append(event)
+
+    async def list(
+        self,
+        *,
+        action: AuditAction | None = None,
+        actor_id: UserId | None = None,
+        resource_type: str | None = None,
+        limit: int = 100,
+    ) -> Sequence[AuditEvent]:
+        """Return matching entries, newest first, capped at ``limit``."""
+        matching = self._events
+        if action is not None:
+            matching = [event for event in matching if event.action is action]
+        if actor_id is not None:
+            matching = [event for event in matching if event.actor_id == actor_id]
+        if resource_type is not None:
+            matching = [event for event in matching if event.resource_type == resource_type]
+        return tuple(reversed(matching))[:limit]

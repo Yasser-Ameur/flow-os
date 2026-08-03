@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AuthService` composing the new `UserRepository`, `PasswordHasher`, and
     `TokenService` ports, plus the `get_current_user` dependency and a
     `require_permission` guard wired into role-based access checks.
+  - Audit log: immutable `AuditEvent` domain value objects with
+    `MappingProxyType` detail, an `AuditLogRepository` port with an
+    append-only in-memory adapter, an `AuditService` facade, and a
+    `GET /audit` endpoint (filters for action/actor/resource, RBAC-gated on
+    `audit.read`). Successful and failed logins plus permission denials are
+    recorded automatically.
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.

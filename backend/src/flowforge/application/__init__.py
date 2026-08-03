@@ -7,6 +7,7 @@ layer and the standard library; never imports infrastructure.
 
 from __future__ import annotations
 
+from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
 from flowforge.application.compiler import (
     CompiledEdge,
@@ -25,6 +26,7 @@ from flowforge.application.expressions import (
 from flowforge.application.scheduler import Scheduler
 
 __all__ = [
+    "AuditService",
     "AuthService",
     "AuthenticationError",
     "CompiledEdge",

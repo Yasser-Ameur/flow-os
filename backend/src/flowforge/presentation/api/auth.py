@@ -8,9 +8,12 @@ access control through :func:`require_permission`.
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
+from flowforge.domain.audit import AuditAction, AuditOutcome
 from flowforge.domain.identity import Permission, User
 from flowforge.presentation.api.dependencies import (
+    get_audit_service,
     get_auth_service,
     get_current_user,
     require_permission,
@@ -24,11 +27,26 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 async def login(
     body: LoginRequest,
     auth: AuthService = Depends(get_auth_service),
+    audit: AuditService = Depends(get_audit_service),
 ) -> TokenRead:
     """Authenticate credentials and return a signed bearer token."""
     user = await auth.authenticate(email=body.email, password=body.password)
     if user is None:
+        await audit.record(
+            action=AuditAction.LOGIN,
+            resource_type="auth",
+            actor_id=None,
+            outcome=AuditOutcome.FAILURE,
+            detail={"email": body.email},
+        )
         raise HTTPException(status_code=401, detail="invalid credentials")
+    await audit.record(
+        action=AuditAction.LOGIN,
+        resource_type="auth",
+        actor_id=user.id,
+        resource_id=str(user.id),
+        outcome=AuditOutcome.SUCCESS,
+    )
     token = auth.issue_token(user_id=user.id)
     return TokenRead(token=token, user=_read_user(user))
 

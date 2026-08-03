@@ -11,6 +11,7 @@ from __future__ import annotations
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
+    InMemoryAuditLogRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
@@ -20,6 +21,7 @@ from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHa
 __all__ = [
     "EntryPointNodeRegistry",
     "HmacTokenService",
+    "InMemoryAuditLogRepository",
     "InMemoryExecutionRepository",
     "InMemoryUserRepository",
     "InMemoryWorkflowRepository",

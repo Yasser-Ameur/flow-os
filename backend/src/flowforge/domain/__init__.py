@@ -7,6 +7,7 @@ from ``application``, ``infrastructure``, or ``presentation``.
 
 from __future__ import annotations
 
+from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
 from flowforge.domain.errors import (
     DomainError,
     InvalidTransitionError,
@@ -33,12 +34,16 @@ from flowforge.domain.graph import (
     topological_order,
 )
 from flowforge.domain.identity import ROLE_PERMISSIONS, Permission, Role, User, can
-from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, UserId, WorkflowId
+from flowforge.domain.ids import AuditId, EdgeId, ExecutionId, NodeId, UserId, WorkflowId
 from flowforge.domain.policies import BackoffStrategy, RetryPolicy, TimeoutPolicy
 from flowforge.domain.workflow import Edge, Node, Workflow
 
 __all__ = [
     "ROLE_PERMISSIONS",
+    "AuditAction",
+    "AuditEvent",
+    "AuditId",
+    "AuditOutcome",
     "BackoffStrategy",
     "DomainError",
     "Edge",

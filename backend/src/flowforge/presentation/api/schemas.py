@@ -90,6 +90,19 @@ class RunRead(BaseModel):
     status: Literal["queued"] = "queued"
 
 
+class AuditEventRead(BaseModel):
+    """A serialized audit log entry."""
+
+    audit_id: UUID
+    actor_id: UUID | None = None
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    outcome: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
 class NodeManifestRead(BaseModel):
     """Serialized plugin manifest for a node type."""
 

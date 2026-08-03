@@ -14,16 +14,19 @@ from typing import TYPE_CHECKING
 from fastapi import FastAPI
 
 from flowforge import __version__
+from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
 from flowforge.application.scheduler import Scheduler
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
+    InMemoryAuditLogRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
 )
 from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
+from flowforge.presentation.api.audit import router as audit_router
 from flowforge.presentation.api.auth import router as auth_router
 from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
@@ -77,6 +80,8 @@ def create_app(
             secret=os.environ.get("FLOWFORGE_TOKEN_SECRET", "dev-secret-change-me"),
         ),
     )
+    audit_log = InMemoryAuditLogRepository()
+    audit_service = AuditService(log=audit_log)
     app = FastAPI(title="FlowForge API", version=__version__)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
@@ -84,8 +89,10 @@ def create_app(
     app.state.scheduler = app_scheduler
     app.state.users = user_repository
     app.state.auth = auth_service
+    app.state.audit = audit_service
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(audit_router)
     app.include_router(workflows_router)
     app.include_router(executions_router)
     app.include_router(runs_router)

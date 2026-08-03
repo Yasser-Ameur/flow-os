@@ -10,6 +10,7 @@ infrastructure implements:
   of workflows and execution history.
 * :class:`UserRepository`, :class:`PasswordHasher`, and :class:`TokenService`
   — accounts, credential hashing, and signed bearer tokens.
+* :class:`AuditLogRepository` — an append-only security audit trail.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
     from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
@@ -210,6 +212,25 @@ class UserRepository(Protocol):
 
     async def list(self) -> Sequence[User]:
         """Return every stored user, in insertion order."""
+        ...
+
+
+class AuditLogRepository(Protocol):
+    """Stores and queries immutable audit entries."""
+
+    async def record(self, event: AuditEvent) -> None:
+        """Append ``event`` to the log."""
+        ...
+
+    async def list(
+        self,
+        *,
+        action: AuditAction | None = None,
+        actor_id: UserId | None = None,
+        resource_type: str | None = None,
+        limit: int = 100,
+    ) -> Sequence[AuditEvent]:
+        """Return matching entries, newest first, capped at ``limit``."""
         ...
 
 

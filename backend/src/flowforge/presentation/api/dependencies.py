@@ -15,6 +15,7 @@ from typing import cast
 
 from fastapi import Depends, Header, HTTPException, Request
 
+from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
 from flowforge.application.ports import (
     ExecutionRepository,
@@ -22,6 +23,7 @@ from flowforge.application.ports import (
     WorkflowRepository,
 )
 from flowforge.application.scheduler import Scheduler
+from flowforge.domain.audit import AuditAction, AuditOutcome
 from flowforge.domain.identity import Permission, User
 
 
@@ -48,6 +50,11 @@ def get_node_registry(request: Request) -> NodeRegistry:
 def get_auth_service(request: Request) -> AuthService:
     """Return the configured authentication service."""
     return cast("AuthService", request.app.state.auth)
+
+
+def get_audit_service(request: Request) -> AuditService:
+    """Return the configured audit service."""
+    return cast("AuditService", request.app.state.audit)
 
 
 async def get_current_user(
@@ -78,10 +85,24 @@ async def get_current_user(
 
 
 def require_permission(permission: Permission) -> Callable[..., Awaitable[User]]:
-    """Return a FastAPI dependency enforcing ``permission`` for the current user."""
+    """Return a FastAPI dependency enforcing ``permission`` for the current user.
 
-    async def dependency(current_user: User = Depends(get_current_user)) -> User:
+    Denials are written to the audit log so authorization failures leave a
+    traceable trail.
+    """
+
+    async def dependency(
+        current_user: User = Depends(get_current_user),
+        audit: AuditService = Depends(get_audit_service),
+    ) -> User:
         if not current_user.has_permission(permission):
+            await audit.record(
+                action=AuditAction.ACCESS_DENIED,
+                resource_type="permission",
+                actor_id=current_user.id,
+                resource_id=permission.value,
+                outcome=AuditOutcome.DENIED,
+            )
             raise HTTPException(
                 status_code=403,
                 detail=f"missing permission: {permission.value}",
