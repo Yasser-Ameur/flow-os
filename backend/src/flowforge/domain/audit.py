@@ -31,6 +31,7 @@ class AuditAction(StrEnum):
     WEBHOOK_TRIGGER = "webhook.trigger"
     CREDENTIAL_CREATE = "credential.create"
     CREDENTIAL_DELETE = "credential.delete"
+    RATE_LIMITED = "rate.limited"
 
 
 class AuditOutcome(StrEnum):

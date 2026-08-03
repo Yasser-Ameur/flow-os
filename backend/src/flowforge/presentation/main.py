@@ -19,6 +19,7 @@ from flowforge.application.auth import AuthService
 from flowforge.application.events import EventBus
 from flowforge.application.scheduler import Scheduler
 from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
@@ -90,6 +91,7 @@ def create_app(
     audit_log = InMemoryAuditLogRepository()
     audit_service = AuditService(log=audit_log)
     credential_repository = InMemoryCredentialRepository()
+    rate_limiter = SlidingWindowRateLimiter()
     app = FastAPI(title="FlowForge API", version=__version__)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
@@ -100,6 +102,7 @@ def create_app(
     app.state.auth = auth_service
     app.state.audit = audit_service
     app.state.credentials = credential_repository
+    app.state.rate_limiter = rate_limiter
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(audit_router)

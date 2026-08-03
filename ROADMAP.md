@@ -92,7 +92,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Webhook trigger endpoints
 - [x] WebSocket execution streaming
 - [x] Audit logs
-- [ ] Rate limiting
+- [x] Rate limiting
 
 **Status:** ⏳ In progress
 

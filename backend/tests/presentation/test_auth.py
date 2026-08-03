@@ -136,7 +136,7 @@ async def test_me_with_tampered_token_returns_401(api: tuple[FastAPI, AsyncClien
     _, client = api
     await _create_user(client)
     token = await _login_token(client)
-    mangled = token[:-1] + ("A" if token[-1] != "A" else "B")
+    mangled = token[:-2] + ("A" if token[-2] != "A" else "B") + token[-1]
 
     response = await client.get("/auth/me", headers={"Authorization": f"Bearer {mangled}"})
 

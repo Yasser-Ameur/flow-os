@@ -16,16 +16,23 @@ from flowforge.presentation.api.dependencies import (
     get_audit_service,
     get_auth_service,
     get_current_user,
+    rate_limited,
     require_permission,
 )
 from flowforge.presentation.api.schemas import LoginRequest, TokenRead, UserCreate, UserRead
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
+LOGIN_RATE_LIMIT = 5
+LOGIN_RATE_WINDOW_SECONDS = 60
+
 
 @router.post("/login", response_model=TokenRead)
 async def login(
     body: LoginRequest,
+    _: None = Depends(
+        rate_limited(limit=LOGIN_RATE_LIMIT, window_seconds=LOGIN_RATE_WINDOW_SECONDS)
+    ),
     auth: AuthService = Depends(get_auth_service),
     audit: AuditService = Depends(get_audit_service),
 ) -> TokenRead:

@@ -13,7 +13,7 @@ annotation.
 from collections.abc import Awaitable, Callable
 from typing import cast
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request, status
 
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
@@ -22,6 +22,7 @@ from flowforge.application.ports import (
     CredentialRepository,
     ExecutionRepository,
     NodeRegistry,
+    RateLimiter,
     WorkflowRepository,
 )
 from flowforge.application.scheduler import Scheduler
@@ -67,6 +68,11 @@ def get_audit_service(request: Request) -> AuditService:
 def get_credential_repository(request: Request) -> CredentialRepository:
     """Return the configured credential repository."""
     return cast("CredentialRepository", request.app.state.credentials)
+
+
+def get_rate_limiter(request: Request) -> RateLimiter:
+    """Return the shared rate limiter."""
+    return cast("RateLimiter", request.app.state.rate_limiter)
 
 
 async def get_current_user(
@@ -120,5 +126,43 @@ def require_permission(permission: Permission) -> Callable[..., Awaitable[User]]
                 detail=f"missing permission: {permission.value}",
             )
         return current_user
+
+    return dependency
+
+
+def _client_key(request: Request) -> str:
+    """Return a stable caller key (the peer IP address)."""
+    client = request.client
+    return client.host if client is not None else "unknown"
+
+
+def rate_limited(*, limit: int, window_seconds: float) -> Callable[..., Awaitable[None]]:
+    """Return a FastAPI dependency enforcing a per-client rate budget.
+
+    Keys are the client IP address, so every caller gets an independent
+    ``limit`` of requests per ``window_seconds``. Denied requests are audited
+    and answered with ``429`` plus a ``Retry-After`` header.
+    """
+
+    async def dependency(
+        request: Request,
+        limiter: RateLimiter = Depends(get_rate_limiter),
+        audit: AuditService = Depends(get_audit_service),
+    ) -> None:
+        key = _client_key(request)
+        if not limiter.allow(key, limit=limit, window_seconds=window_seconds):
+            await audit.record(
+                action=AuditAction.RATE_LIMITED,
+                resource_type="endpoint",
+                actor_id=None,
+                resource_id=request.url.path,
+                outcome=AuditOutcome.DENIED,
+                detail={"key": key},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="rate limit exceeded",
+                headers={"Retry-After": str(int(window_seconds))},
+            )
 
     return dependency

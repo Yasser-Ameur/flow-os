@@ -76,7 +76,7 @@ def test_token_tampered_is_rejected() -> None:
     service = HmacTokenService(secret="unit-test-secret")
     token = service.issue(user_id=_user_id())
 
-    mangled = token[:-1] + ("A" if token[-1] != "A" else "B")
+    mangled = token[:-2] + ("A" if token[-2] != "A" else "B") + token[-1]
 
     assert service.verify(mangled) is None
 

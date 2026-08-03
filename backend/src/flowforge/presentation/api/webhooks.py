@@ -21,6 +21,7 @@ from flowforge.presentation.api.dependencies import (
     get_audit_service,
     get_scheduler,
     get_workflow_repository,
+    rate_limited,
 )
 from flowforge.presentation.api.schemas import RunRead
 
@@ -28,10 +29,16 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 WEBHOOK_SECRET_HEADER = "X-FlowForge-Webhook-Secret"
 
+WEBHOOK_RATE_LIMIT = 10
+WEBHOOK_RATE_WINDOW_SECONDS = 60
+
 
 @router.post("/{workflow_id}", response_model=RunRead, status_code=status.HTTP_202_ACCEPTED)
 async def trigger_webhook(
     workflow_id: WorkflowId,
+    _: None = Depends(
+        rate_limited(limit=WEBHOOK_RATE_LIMIT, window_seconds=WEBHOOK_RATE_WINDOW_SECONDS)
+    ),
     workflows: WorkflowRepository = Depends(get_workflow_repository),
     scheduler: Scheduler = Depends(get_scheduler),
     audit: AuditService = Depends(get_audit_service),

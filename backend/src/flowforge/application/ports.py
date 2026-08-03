@@ -12,6 +12,7 @@ infrastructure implements:
   — accounts, credential hashing, and signed bearer tokens.
 * :class:`AuditLogRepository` — an append-only security audit trail.
 * :class:`CredentialRepository` — storage of workflow credentials.
+* :class:`RateLimiter` — throttling of public and authentication endpoints.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -266,6 +267,23 @@ class AuditLogRepository(Protocol):
         limit: int = 100,
     ) -> Sequence[AuditEvent]:
         """Return matching entries, newest first, capped at ``limit``."""
+        ...
+
+
+class RateLimiter(Protocol):
+    """Throttles how often a caller may act within a sliding window.
+
+    Keys are per-caller identifiers (typically the client IP address), so
+    every caller gets an independent budget. Implementations must be safe to
+    share across concurrent requests.
+    """
+
+    def allow(self, key: str, *, limit: int, window_seconds: float) -> bool:
+        """Return whether ``key`` may act now under the given policy.
+
+        A ``True`` result consumes one hit from the caller's budget; a
+        ``False`` result leaves the budget untouched.
+        """
         ...
 
 

@@ -97,6 +97,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     execution reaches a terminal state, subscriptions are torn down on
     disconnect, and unknown or malformed ids answer an error frame and a
     1008 close.
+  - Rate limiting: a thread-safe sliding-window `RateLimiter` port with an
+    in-memory `SlidingWindowRateLimiter` (bounded per-key history, expired
+    hits pruned on every check). A `rate_limited` dependency keys budgets by
+    client IP and answers over-budget requests with `429` plus a
+    `Retry-After` header; denials are audited. Applied to login
+    (`POST /auth/login`) and the public webhook trigger
+    (`POST /webhooks/{workflow_id}`).
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.
