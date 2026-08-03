@@ -84,6 +84,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a `CredentialRepository` port and in-memory adapter, and masked payloads
     (`***`) on every response so secret material never crosses the API
     boundary; creation and deletion are audited.
+  - Public webhook trigger (`POST /webhooks/{workflow_id}`): workflows can be
+    created with an optional `webhook_secret`, enabling external callers to
+    start runs by presenting the matching header (constant-time comparison).
+    Unknown ids and non-webhook workflows both answer 404, secrets are never
+    serialized (responses expose `webhook_enabled` only), and accepted or
+    rejected webhook attempts are audited.
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.

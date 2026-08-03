@@ -274,6 +274,28 @@ def test_with_version_overrides() -> None:
     assert workflow.with_version(7).version == 7
 
 
+def test_webhook_secret_survives_creation_and_versioning() -> None:
+    workflow = Workflow.create(
+        workflow_id=_workflow_id(),
+        name="Webhook",
+        nodes=[_node("a")],
+        edges=[],
+        webhook_secret="top-secret",
+    )
+
+    assert workflow.webhook_secret == "top-secret"
+    assert workflow.next_version().webhook_secret == "top-secret"
+    assert workflow.with_version(3).webhook_secret == "top-secret"
+
+
+def test_webhook_secret_defaults_to_none() -> None:
+    workflow = Workflow.create(
+        workflow_id=_workflow_id(), name="Plain", nodes=[_node("a")], edges=[]
+    )
+
+    assert workflow.webhook_secret is None
+
+
 def test_validation_error_message_includes_issue() -> None:
     with pytest.raises(WorkflowValidationError, match="workflow validation failed"):
         Workflow.create(workflow_id=_workflow_id(), name="Empty", nodes=[], edges=[])

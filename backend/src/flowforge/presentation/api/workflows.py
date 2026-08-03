@@ -54,6 +54,7 @@ async def create_workflow(
             description=body.description,
             nodes=[_to_node(node) for node in body.nodes],
             edges=[_to_edge(edge) for edge in body.edges],
+            webhook_secret=body.webhook_secret,
         )
     except WorkflowValidationError as exc:
         raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
@@ -145,6 +146,7 @@ def _read(workflow: Workflow) -> WorkflowRead:
             )
             for edge in workflow.edges
         ],
+        webhook_enabled=workflow.webhook_secret is not None,
     )
 
 

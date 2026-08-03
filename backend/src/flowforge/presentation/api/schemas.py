@@ -44,10 +44,15 @@ class WorkflowCreate(BaseModel):
     description: str | None = None
     nodes: list[NodeModel] = Field(min_length=1)
     edges: list[EdgeModel] = Field(default_factory=list)
+    webhook_secret: str | None = Field(default=None, min_length=1)
 
 
 class WorkflowRead(BaseModel):
-    """A fully serialized workflow definition."""
+    """A fully serialized workflow definition.
+
+    ``webhook_enabled`` reports whether the public webhook trigger is armed;
+    the secret itself is never serialized.
+    """
 
     id: UUID
     name: str
@@ -55,6 +60,7 @@ class WorkflowRead(BaseModel):
     description: str | None = None
     nodes: list[NodeModel]
     edges: list[EdgeModel]
+    webhook_enabled: bool = False
 
 
 class ErrorRead(BaseModel):

@@ -96,6 +96,9 @@ class Workflow:
         description: Optional human-readable summary.
         default_retry_policy: Retry policy applied to nodes without an override.
         default_timeout_policy: Timeout policy applied to nodes without an override.
+        webhook_secret: Optional shared secret that gates the public webhook
+            trigger; when set, the workflow can be started by external callers
+            who present the matching header value. Never serialized.
     """
 
     id: WorkflowId
@@ -106,6 +109,7 @@ class Workflow:
     description: str | None = None
     default_retry_policy: RetryPolicy | None = None
     default_timeout_policy: TimeoutPolicy | None = None
+    webhook_secret: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
@@ -123,6 +127,7 @@ class Workflow:
         description: str | None = None,
         default_retry_policy: RetryPolicy | None = None,
         default_timeout_policy: TimeoutPolicy | None = None,
+        webhook_secret: str | None = None,
     ) -> Workflow:
         """Build and validate a new workflow.
 
@@ -135,6 +140,8 @@ class Workflow:
             description: Optional summary.
             default_retry_policy: Workflow-wide default retry policy.
             default_timeout_policy: Workflow-wide default timeout policy.
+            webhook_secret: Optional shared secret enabling the public webhook
+                trigger.
 
         Raises:
             WorkflowValidationError: If the graph violates any structural
@@ -160,6 +167,7 @@ class Workflow:
             description=description,
             default_retry_policy=default_retry_policy,
             default_timeout_policy=default_timeout_policy,
+            webhook_secret=webhook_secret,
         )
         issues = workflow.validate()
         if issues:
@@ -357,4 +365,5 @@ class Workflow:
             description=self.description,
             default_retry_policy=self.default_retry_policy,
             default_timeout_policy=self.default_timeout_policy,
+            webhook_secret=self.webhook_secret,
         )

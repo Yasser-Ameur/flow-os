@@ -34,6 +34,7 @@ from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
 from flowforge.presentation.api.runs import router as runs_router
+from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
 
 if TYPE_CHECKING:
@@ -102,6 +103,7 @@ def create_app(
     app.include_router(executions_router)
     app.include_router(runs_router)
     app.include_router(nodes_router)
+    app.include_router(webhooks_router)
     return app
 
 

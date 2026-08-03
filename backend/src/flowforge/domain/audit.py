@@ -28,6 +28,7 @@ class AuditAction(StrEnum):
     WORKFLOW_CREATE = "workflow.create"
     WORKFLOW_DELETE = "workflow.delete"
     RUN_TRIGGER = "run.trigger"
+    WEBHOOK_TRIGGER = "webhook.trigger"
     CREDENTIAL_CREATE = "credential.create"
     CREDENTIAL_DELETE = "credential.delete"
 
