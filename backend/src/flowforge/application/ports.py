@@ -8,6 +8,8 @@ infrastructure implements:
 * :class:`JobQueue` — durable scheduling of workflow jobs.
 * :class:`WorkflowRepository` and :class:`ExecutionRepository` — persistence
   of workflows and execution history.
+* :class:`UserRepository`, :class:`PasswordHasher`, and :class:`TokenService`
+  — accounts, credential hashing, and signed bearer tokens.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -22,7 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from flowforge.domain.execution import ExecutionState
-    from flowforge.domain.ids import ExecutionId, WorkflowId
+    from flowforge.domain.identity import User
+    from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
     from flowforge.domain.workflow import Workflow
     from flowforge_sdk import NodeContext, NodeManifest, NodeResult
 
@@ -155,6 +158,58 @@ class ExecutionRepository(Protocol):
 
     async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
         """Return snapshots, newest first, optionally filtered by workflow."""
+        ...
+
+
+class PasswordHasher(Protocol):
+    """Hashes and verifies account passwords."""
+
+    def hash(self, password: str) -> str:
+        """Return a self-describing encoded hash for ``password``."""
+        ...
+
+    def verify(self, password: str, encoded: str) -> bool:
+        """Return whether ``password`` matches the encoded hash."""
+        ...
+
+
+class TokenService(Protocol):
+    """Issues and verifies signed bearer tokens."""
+
+    def issue(self, *, user_id: UserId) -> str:
+        """Return a signed token carrying ``user_id``."""
+        ...
+
+    def verify(self, token: str) -> UserId | None:
+        """Return the token's user id, or ``None`` if invalid or expired."""
+        ...
+
+
+class UserRepository(Protocol):
+    """Stores user accounts together with their password hashes."""
+
+    async def save(self, user: User, *, password_hash: str) -> None:
+        """Upsert ``user`` together with the encoded ``password_hash``."""
+        ...
+
+    async def get(self, user_id: UserId) -> User:
+        """Return the user with the given id.
+
+        Raises:
+            KeyError: If the user is unknown.
+        """
+        ...
+
+    async def get_by_email(self, email: str) -> User | None:
+        """Return the user with the given (normalized) email, if any."""
+        ...
+
+    async def credentials(self, email: str) -> tuple[User, str] | None:
+        """Return ``(user, password_hash)`` for the email, if the account exists."""
+        ...
+
+    async def list(self) -> Sequence[User]:
+        """Return every stored user, in insertion order."""
         ...
 
 

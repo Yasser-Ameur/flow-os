@@ -12,12 +12,17 @@ from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
+    InMemoryUserRepository,
     InMemoryWorkflowRepository,
 )
+from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
 
 __all__ = [
     "EntryPointNodeRegistry",
+    "HmacTokenService",
     "InMemoryExecutionRepository",
+    "InMemoryUserRepository",
     "InMemoryWorkflowRepository",
     "MemoryJobQueue",
+    "Pbkdf2PasswordHasher",
 ]

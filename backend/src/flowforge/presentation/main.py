@@ -8,18 +8,23 @@ in-memory adapters and can be overridden for tests or alternate deployments.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
 from flowforge import __version__
+from flowforge.application.auth import AuthService
 from flowforge.application.scheduler import Scheduler
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
+    InMemoryUserRepository,
     InMemoryWorkflowRepository,
 )
+from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
+from flowforge.presentation.api.auth import router as auth_router
 from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
@@ -64,12 +69,23 @@ def create_app(
         registry=node_registry,
         executions=execution_repository,
     )
+    user_repository = InMemoryUserRepository()
+    auth_service = AuthService(
+        users=user_repository,
+        hasher=Pbkdf2PasswordHasher(),
+        tokens=HmacTokenService(
+            secret=os.environ.get("FLOWFORGE_TOKEN_SECRET", "dev-secret-change-me"),
+        ),
+    )
     app = FastAPI(title="FlowForge API", version=__version__)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
     app.state.registry = node_registry
     app.state.scheduler = app_scheduler
+    app.state.users = user_repository
+    app.state.auth = auth_service
     app.include_router(health_router)
+    app.include_router(auth_router)
     app.include_router(workflows_router)
     app.include_router(executions_router)
     app.include_router(runs_router)

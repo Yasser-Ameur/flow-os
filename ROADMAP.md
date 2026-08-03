@@ -84,7 +84,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 ## Phase 5 — API
 
-- [ ] Auth endpoints
+- [x] Auth endpoints
 - [x] Workflow CRUD
 - [x] Executions and history
 - [ ] Credentials

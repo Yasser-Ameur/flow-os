@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from flowforge.domain.identity import Role
+
 
 class WorkflowSummary(BaseModel):
     """A compact workflow listing entry."""
@@ -100,3 +102,34 @@ class NodeManifestRead(BaseModel):
     input_keys: list[str] = Field(default_factory=list)
     output_keys: list[str] = Field(default_factory=list)
     config_schema: dict[str, Any] = Field(default_factory=dict)
+
+
+class LoginRequest(BaseModel):
+    """Credentials for the login endpoint."""
+
+    email: str
+    password: str
+
+
+class UserCreate(BaseModel):
+    """Payload for creating a user account."""
+
+    email: str
+    password: str = Field(min_length=8)
+    roles: list[Role] = Field(default_factory=list)
+
+
+class UserRead(BaseModel):
+    """A serialized user account."""
+
+    id: UUID
+    email: str
+    roles: list[Role]
+
+
+class TokenRead(BaseModel):
+    """A signed bearer token plus the authenticated user."""
+
+    token: str
+    token_type: Literal["bearer"] = "bearer"
+    user: UserRead

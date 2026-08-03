@@ -10,11 +10,13 @@ import pytest
 
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.execution import ExecutionState, ExecutionStatus
-from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
+from flowforge.domain.identity import Role, User
+from flowforge.domain.ids import ExecutionId, NodeId, UserId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
+    InMemoryUserRepository,
     InMemoryWorkflowRepository,
 )
 from flowforge_sdk import NodeContext, NodeResult
@@ -196,6 +198,54 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+def _user(*, email: str = "alice@example.com") -> User:
+    return User(id=UserId(uuid4()), email=email, roles=frozenset({Role.VIEWER}))
+
+
+async def test_user_save_and_get_roundtrip() -> None:
+    repo = InMemoryUserRepository()
+    user = _user()
+
+    await repo.save(user, password_hash="pbkdf2$100000$AA$AA")
+
+    assert await repo.get(user.id) is user
+
+
+async def test_user_get_missing_raises_key_error() -> None:
+    repo = InMemoryUserRepository()
+
+    with pytest.raises(KeyError):
+        await repo.get(UserId(uuid4()))
+
+
+async def test_user_get_by_email_normalizes_and_misses() -> None:
+    repo = InMemoryUserRepository()
+    user = _user()
+    await repo.save(user, password_hash="h")
+
+    assert await repo.get_by_email(" ALICE@EXAMPLE.COM ") is user
+    assert await repo.get_by_email("nobody@example.com") is None
+
+
+async def test_user_credentials_expose_pair() -> None:
+    repo = InMemoryUserRepository()
+    user = _user()
+    await repo.save(user, password_hash="the-hash")
+
+    assert await repo.credentials("alice@example.com") == (user, "the-hash")
+    assert await repo.credentials("nobody@example.com") is None
+
+
+async def test_user_list_returns_insertion_order() -> None:
+    repo = InMemoryUserRepository()
+    first = _user()
+    second = _user(email="bob@example.com")
+    await repo.save(first, password_hash="h")
+    await repo.save(second, password_hash="h")
+
+    assert await repo.list() == (first, second)
 
 
 async def test_scheduler_records_successful_execution() -> None:

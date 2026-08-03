@@ -10,16 +10,19 @@ inspects these signatures at runtime and must be able to resolve every
 annotation.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import cast
 
-from fastapi import Request
+from fastapi import Depends, Header, HTTPException, Request
 
+from flowforge.application.auth import AuthenticationError, AuthService
 from flowforge.application.ports import (
     ExecutionRepository,
     NodeRegistry,
     WorkflowRepository,
 )
 from flowforge.application.scheduler import Scheduler
+from flowforge.domain.identity import Permission, User
 
 
 def get_workflow_repository(request: Request) -> WorkflowRepository:
@@ -40,3 +43,49 @@ def get_scheduler(request: Request) -> Scheduler:
 def get_node_registry(request: Request) -> NodeRegistry:
     """Return the configured node registry."""
     return cast("NodeRegistry", request.app.state.registry)
+
+
+def get_auth_service(request: Request) -> AuthService:
+    """Return the configured authentication service."""
+    return cast("AuthService", request.app.state.auth)
+
+
+async def get_current_user(
+    authorization: str | None = Header(default=None),
+    auth: AuthService = Depends(get_auth_service),
+) -> User:
+    """Resolve the ``Authorization`` header to an authenticated user.
+
+    Raises:
+        HTTPException: 401 when the header is missing or the token does not
+            resolve to a current, active user.
+    """
+    if authorization is None or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="missing or invalid token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        return await auth.user_from_token(token)
+    except AuthenticationError:
+        raise HTTPException(
+            status_code=401,
+            detail="invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+
+
+def require_permission(permission: Permission) -> Callable[..., Awaitable[User]]:
+    """Return a FastAPI dependency enforcing ``permission`` for the current user."""
+
+    async def dependency(current_user: User = Depends(get_current_user)) -> User:
+        if not current_user.has_permission(permission):
+            raise HTTPException(
+                status_code=403,
+                detail=f"missing permission: {permission.value}",
+            )
+        return current_user
+
+    return dependency

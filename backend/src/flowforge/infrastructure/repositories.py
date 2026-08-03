@@ -15,7 +15,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from flowforge.domain.execution import ExecutionState
-    from flowforge.domain.ids import ExecutionId, WorkflowId
+    from flowforge.domain.identity import User
+    from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
     from flowforge.domain.workflow import Workflow
 
 
@@ -80,3 +81,46 @@ class InMemoryExecutionRepository:
         return tuple(
             sorted(self._states.values(), key=lambda state: state.started_at, reverse=True)
         )
+
+
+class InMemoryUserRepository:
+    """A dict-backed store of accounts and their password hashes.
+
+    Implements :class:`UserRepository`. ``save`` stores the encoded password
+    hash alongside the user; ``credentials`` exposes the pair for the
+    authentication service without leaking hashes through ``list``.
+    """
+
+    def __init__(self) -> None:
+        self._users: dict[UserId, User] = {}
+        self._passwords: dict[UserId, str] = {}
+        self._email_index: dict[str, UserId] = {}
+
+    async def save(self, user: User, *, password_hash: str) -> None:
+        """Upsert ``user`` together with the encoded ``password_hash``."""
+        self._users[user.id] = user
+        self._passwords[user.id] = password_hash
+        self._email_index[user.email] = user.id
+
+    async def get(self, user_id: UserId) -> User:
+        """Return the user with the given id, or raise ``KeyError``."""
+        try:
+            return self._users[user_id]
+        except KeyError:
+            raise KeyError(f"user {user_id} not found") from None
+
+    async def get_by_email(self, email: str) -> User | None:
+        """Return the user with the given (normalized) email, if any."""
+        user_id = self._email_index.get(email.strip().lower())
+        return None if user_id is None else self._users[user_id]
+
+    async def credentials(self, email: str) -> tuple[User, str] | None:
+        """Return ``(user, password_hash)`` for the email, if the account exists."""
+        user = await self.get_by_email(email)
+        if user is None:
+            return None
+        return user, self._passwords[user.id]
+
+    async def list(self) -> Sequence[User]:
+        """Return every stored user, in insertion order."""
+        return tuple(self._users.values())

@@ -67,8 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     plugin manifests; the `NodeRegistry` port and `EntryPointNodeRegistry`
     gained a `list()` operation and the registry is injectable through
     `create_app`.
-- **(Planned)** Persistence, authentication (JWT/OAuth2/Argon2), observability,
-  the remaining REST endpoints, WebSockets, and the React frontend.
+  - Authentication endpoints (`POST /auth/login`, `POST /auth/users`,
+    `GET /auth/users`, `GET /auth/me`) with HMAC-signed bearer tokens and
+    PBKDF2 password hashing built entirely on the standard library.
+  - `AuthService` composing the new `UserRepository`, `PasswordHasher`, and
+    `TokenService` ports, plus the `get_current_user` dependency and a
+    `require_permission` guard wired into role-based access checks.
+- **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
+  observability, the remaining REST endpoints, WebSockets, and the React
+  frontend.
 
 ## [0.1.0] - Planned
 
