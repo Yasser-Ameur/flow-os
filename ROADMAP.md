@@ -40,39 +40,41 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 > Pure Python domain layer (stdlib only).
 
-- [ ] Workflow aggregate with nodes and edges
-- [ ] Graph validation and cycle detection
-- [ ] Retry and timeout policies
-- [ ] Execution state value objects
-- [ ] User, role, and RBAC models
+- [x] Workflow aggregate with nodes and edges
+- [x] Graph validation and cycle detection
+- [x] Retry and timeout policies
+- [x] Execution state value objects
+- [x] User, role, and RBAC models
 
-**Status:** ⬜ Planned
+**Status:** ✅ Done
 
 ## Phase 3 — Compiler and engine
 
 > The execution engine: compile once, execute a validated plan.
 
-- [ ] Topological ordering and parallel batch planner
-- [ ] Workflow compiler to `CompiledExecutionPlan`
-- [ ] Async DAG executor
-- [ ] Conditional branches and loops
-- [ ] Retry, timeouts, cancellation
-- [ ] Event bus with core execution events
-- [ ] Checkpointing, replay, resume
-- [ ] Expression and variables engine
-- [ ] `flowforge-sdk` (`BaseNode`, `NodeContext`, `NodeResult`, manifest)
-- [ ] Entry-point node registry
-- [ ] Scheduler (manual, cron, webhook) via `JobQueue` port
-- [ ] Core node types
+- [x] Topological ordering and parallel batch planner
+- [x] Workflow compiler to `CompiledExecutionPlan`
+- [x] Async DAG executor
+- [x] Conditional branches (edge conditions); loops remain planned
+- [x] Retry, timeouts, cancellation
+- [x] Event bus with core execution events
+- [x] Checkpointing, replay, resume
+- [x] Expression and variables engine
+- [x] `flowforge-sdk` (`BaseNode`, `NodeContext`, `NodeResult`, manifest)
+- [x] Entry-point node registry
+- [x] Scheduler (manual, cron, webhook) via `JobQueue` port
+- [x] `JobQueue` port with `MemoryJobQueue`
+- [x] Core node types (`core.noop`)
 
-**Status:** ⬜ Planned
+**Status:** ⏳ In progress
 
 ## Phase 4 — Persistence and infrastructure
 
 - [ ] SQLAlchemy 2 models
 - [ ] Alembic migrations
-- [ ] Repository adapters
-- [ ] `ARQJobQueue` and `MemoryJobQueue`
+- [x] Repository adapter ports (`WorkflowRepository`, `ExecutionRepository`)
+  with in-memory implementations; SQL-backed adapters pending
+- [ ] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
 - [ ] Fernet-encrypted secret storage
 - [ ] JWT and OAuth2 authentication
 - [ ] RBAC enforcement

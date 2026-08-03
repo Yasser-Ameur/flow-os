@@ -19,14 +19,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Frontend scaffold: Vite, React, TypeScript, Tailwind.
   - Makefile, docker-compose stack (PostgreSQL, Redis, API), and Dockerfiles.
   - Liveness and readiness endpoints with tests.
-- **(Planned)** Domain: workflow aggregate, nodes, edges, graph validation,
-  retry/timeout policies, RBAC.
-- **(Planned)** Compiler and execution engine with parallel batch planning,
-  conditional branches, loops, retries, timeouts, cancellation, checkpointing,
-  replay, and resume.
-- **(Planned)** `flowforge-sdk` with `BaseNode`, `NodeContext`, `NodeResult`, and
-  entry-point-based plugin discovery.
-- **(Planned)** Scheduler (manual, cron, webhook) decoupled from execution.
+- Domain layer (stdlib-only, no framework imports).
+  - `Workflow` aggregate with `Node`/`Edge` value objects and immutable,
+    read-only snapshots.
+  - Structural and graph validation: duplicate ids, unknown references,
+    self-loops, duplicate edges, cycles, entry points, detached nodes.
+  - `RetryPolicy` (fixed/linear/exponential backoff with jitter) and
+    `TimeoutPolicy` value objects.
+  - Execution state value objects with validated status transitions
+    (`NodeStatus`, `ExecutionStatus`, attempts, checkpoints as snapshots).
+  - RBAC models: `User`, `Role`, `Permission`, and role-to-permission mapping.
+- Compiler and execution engine.
+  - Expression and template engine: literals, dotted references, arithmetic,
+    comparisons, boolean logic, and `{{ ... }}` interpolation
+    (`evaluate`, `satisfies`, `interpolate`).
+  - Workflow compiler producing an immutable `CompiledExecutionPlan` with
+    topological ordering and parallel batch planning.
+  - Async DAG executor: conditional edges, data-key routing, retries with
+    backoff, per-attempt and hard timeouts, cancellation, and
+    checkpoint-snapshot resume.
+  - In-process `EventBus` with core execution and node lifecycle events.
+  - Ports (`NodeRunner`, `NodeRegistry`, `JobQueue`, `WorkflowProvider`) plus
+    the `MemoryJobQueue` in-memory at-least-once implementation and the
+    `core.noop` node plugin.
+  - Entry-point node registry that lazily discovers node plugins through
+    `importlib.metadata` (`flowforge.nodes` group).
+  - Scheduler dispatching jobs through the `JobQueue` port: submits
+    manual/cron/webhook-classified jobs, claims and runs them with the
+    executor, acknowledges terminal outcomes, requeues unexpected failures,
+    and publishes `job.*` lifecycle events.
+  - Repository adapter ports (`WorkflowRepository`, `ExecutionRepository`)
+    with in-memory implementations; the scheduler records the final execution
+    snapshot of every run when given an execution repository.
+- `flowforge-sdk` with `BaseNode`, `NodeContext`, `NodeResult`, `NodeManifest`,
+  and `NodeOutcome`, validated by a 15-test SDK suite.
 - **(Planned)** Persistence, authentication (JWT/OAuth2/Argon2), observability,
   REST API, WebSockets, and the React frontend.
 

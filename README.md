@@ -24,8 +24,8 @@ maintainability, extensibility, performance, correctness, and testability.
 - **First-class plugin SDK.** Every node is a plugin. `flowforge-sdk` exposes
   `BaseNode`, `NodeContext`, and a full `NodeManifest`; plugins are discovered via
   Python entry points — third-party plugins require zero core modifications.
-- **Decoupled queueing.** The engine depends only on a `JobQueue` port, implemented by
-  both an ARQ-backed queue and an in-memory queue for tests.
+- **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
+  in-memory queue for development and tests (ARQ-backed queue planned for production).
 - **Resilience built in.** Checkpointing, execution replay, and resume-from-failure come
   with the engine, alongside retry policies, timeouts, and cancellation.
 
@@ -60,8 +60,8 @@ flowforge/
 | ----- | ----------------------------------------------- | ------ |
 | 0     | Repository, documentation, license, CI skeleton | ✅ Done |
 | 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
-| 2     | Domain: workflow, nodes, graph, policies, RBAC  | ⏳ Next |
-| 3     | Compiler, engine, expressions, scheduler, SDK   | ⬜ Planned |
+| 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
+| 3     | Compiler, engine, expressions, scheduler, SDK   | ⏳ In progress |
 | 4     | Persistence, queue, auth, observability         | ⬜ Planned |
 | 5     | REST API, WebSockets, webhooks, audit           | ⬜ Planned |
 | 6     | Frontend                                        | ⬜ Planned |
