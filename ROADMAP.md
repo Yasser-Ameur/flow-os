@@ -85,8 +85,8 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 ## Phase 5 — API
 
 - [ ] Auth endpoints
-- [ ] Workflow CRUD
-- [ ] Executions and history
+- [x] Workflow CRUD
+- [x] Executions and history
 - [ ] Credentials
 - [ ] Node registry endpoints
 - [ ] Webhook trigger endpoints
@@ -94,7 +94,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [ ] Audit logs
 - [ ] Rate limiting
 
-**Status:** ⬜ Planned
+**Status:** ⏳ In progress
 
 ## Phase 6 — Frontend
 

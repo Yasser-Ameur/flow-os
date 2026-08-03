@@ -1,0 +1,140 @@
+"""Tests for the execution history endpoints."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from flowforge.domain.execution import (
+    ErrorKind,
+    ExecutionError,
+    ExecutionState,
+    ExecutionStatus,
+)
+from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
+from flowforge.domain.workflow import Node, Workflow
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+    from httpx import AsyncClient
+
+    from flowforge.infrastructure.repositories import (
+        InMemoryExecutionRepository,
+        InMemoryWorkflowRepository,
+    )
+
+
+def _workflow(*, workflow_id: WorkflowId | None = None) -> Workflow:
+    node = Node(id=NodeId("a"), node_type="a", name="start")
+    return Workflow.create(
+        workflow_id=workflow_id or WorkflowId(uuid4()),
+        name="wf",
+        nodes=[node],
+        edges=[],
+    )
+
+
+def _state(
+    *,
+    workflow_id: WorkflowId | None = None,
+    status: ExecutionStatus = ExecutionStatus.SUCCEEDED,
+    error: ExecutionError | None = None,
+) -> ExecutionState:
+    return ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=workflow_id or WorkflowId(uuid4()),
+        status=status,
+        started_at=datetime.now(UTC),
+        finished_at=datetime.now(UTC),
+        error=error,
+    )
+
+
+async def test_list_executions_is_empty_by_default(api: tuple[FastAPI, AsyncClient]) -> None:
+    _, client = api
+
+    response = await client.get("/executions")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+async def test_list_executions_returns_saved_snapshots(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state()
+    await executions.save(state)
+
+    response = await client.get("/executions")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload) == 1
+    assert payload[0]["execution_id"] == str(state.execution_id)
+    assert payload[0]["workflow_id"] == str(state.workflow_id)
+    assert payload[0]["status"] == "succeeded"
+
+
+async def test_list_executions_filters_by_workflow(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    workflow_id = WorkflowId(uuid4())
+    await executions.save(_state(workflow_id=workflow_id))
+    await executions.save(_state())
+
+    response = await client.get(f"/executions?workflow_id={workflow_id}")
+
+    assert response.status_code == 200
+    assert [item["workflow_id"] for item in response.json()] == [str(workflow_id)]
+
+
+async def test_get_execution_returns_snapshot(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(
+        status=ExecutionStatus.FAILED,
+        error=ExecutionError(kind=ErrorKind.RUNTIME, message="boom"),
+    )
+    await executions.save(state)
+
+    response = await client.get(f"/executions/{state.execution_id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["execution_id"] == str(state.execution_id)
+    assert payload["status"] == "failed"
+    assert payload["error"]["kind"] == "runtime"
+    assert payload["error"]["message"] == "boom"
+
+
+async def test_get_unknown_execution_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
+    _, client = api
+
+    response = await client.get(f"/executions/{uuid4()}")
+
+    assert response.status_code == 404
+
+
+async def test_workflow_executions_lists_history(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    workflow_id = WorkflowId(uuid4())
+    workflows: InMemoryWorkflowRepository = app.state.workflows
+    await workflows.save(_workflow(workflow_id=workflow_id))
+    executions: InMemoryExecutionRepository = app.state.executions
+    await executions.save(_state(workflow_id=workflow_id))
+
+    response = await client.get(f"/workflows/{workflow_id}/executions")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+
+
+async def test_workflow_executions_unknown_workflow_returns_404(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    _, client = api
+
+    response = await client.get(f"/workflows/{uuid4()}/executions")
+
+    assert response.status_code == 404

@@ -1,0 +1,31 @@
+"""Workflow run trigger endpoints."""
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from flowforge.application.ports import WorkflowRepository
+from flowforge.application.scheduler import Scheduler
+from flowforge.domain.ids import WorkflowId
+from flowforge.presentation.api.dependencies import get_scheduler, get_workflow_repository
+from flowforge.presentation.api.schemas import RunRead, RunRequest
+
+router = APIRouter(prefix="/workflows/{workflow_id}/runs", tags=["runs"])
+
+
+@router.post("", response_model=RunRead, status_code=status.HTTP_202_ACCEPTED)
+async def trigger_workflow(
+    workflow_id: WorkflowId,
+    body: RunRequest | None = None,
+    workflows: WorkflowRepository = Depends(get_workflow_repository),
+    scheduler: Scheduler = Depends(get_scheduler),
+) -> RunRead:
+    """Queue a manual run of the workflow and return its job id."""
+    try:
+        await workflows.get(workflow_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="workflow not found") from None
+    job_id = await scheduler.submit(
+        workflow_id=workflow_id,
+        payload=body.payload if body is not None else {},
+        trigger="manual",
+    )
+    return RunRead(job_id=job_id, workflow_id=workflow_id)

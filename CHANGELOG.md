@@ -53,8 +53,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     snapshot of every run when given an execution repository.
 - `flowforge-sdk` with `BaseNode`, `NodeContext`, `NodeResult`, `NodeManifest`,
   and `NodeOutcome`, validated by a 15-test SDK suite.
+- REST API foundation.
+  - FastAPI application assembled in a composition root
+    (`flowforge.presentation.main`) with in-memory repositories and the
+    scheduler injectable for tests or alternate deployments.
+  - Workflow CRUD endpoints (list, create, get, delete) with structural
+    validation mapped to 422 responses.
+  - Execution history endpoints (filter by workflow) and a manual run trigger
+    that queues jobs through the scheduler and returns a 202 acknowledgment.
+  - Pydantic request/response models and an 18-test presentation suite
+    exercising the HTTP layer end-to-end.
 - **(Planned)** Persistence, authentication (JWT/OAuth2/Argon2), observability,
-  REST API, WebSockets, and the React frontend.
+  the remaining REST endpoints, WebSockets, and the React frontend.
 
 ## [0.1.0] - Planned
 
