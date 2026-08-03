@@ -18,6 +18,7 @@ from fastapi import Depends, Header, HTTPException, Request
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
 from flowforge.application.ports import (
+    CredentialRepository,
     ExecutionRepository,
     NodeRegistry,
     WorkflowRepository,
@@ -55,6 +56,11 @@ def get_auth_service(request: Request) -> AuthService:
 def get_audit_service(request: Request) -> AuditService:
     """Return the configured audit service."""
     return cast("AuditService", request.app.state.audit)
+
+
+def get_credential_repository(request: Request) -> CredentialRepository:
+    """Return the configured credential repository."""
+    return cast("CredentialRepository", request.app.state.credentials)
 
 
 async def get_current_user(

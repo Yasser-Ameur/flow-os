@@ -12,6 +12,7 @@ from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
+    InMemoryCredentialRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
@@ -22,6 +23,7 @@ __all__ = [
     "EntryPointNodeRegistry",
     "HmacTokenService",
     "InMemoryAuditLogRepository",
+    "InMemoryCredentialRepository",
     "InMemoryExecutionRepository",
     "InMemoryUserRepository",
     "InMemoryWorkflowRepository",

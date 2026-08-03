@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `GET /audit` endpoint (filters for action/actor/resource, RBAC-gated on
     `audit.read`). Successful and failed logins plus permission denials are
     recorded automatically.
+  - Credential CRUD endpoints (`GET/POST /credentials`,
+    `GET/DELETE /credentials/{id}`) with immutable `Credential` value objects,
+    a `CredentialRepository` port and in-memory adapter, and masked payloads
+    (`***`) on every response so secret material never crosses the API
+    boundary; creation and deletion are audited.
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.

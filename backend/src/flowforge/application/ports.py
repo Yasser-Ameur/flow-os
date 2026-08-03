@@ -11,6 +11,7 @@ infrastructure implements:
 * :class:`UserRepository`, :class:`PasswordHasher`, and :class:`TokenService`
   — accounts, credential hashing, and signed bearer tokens.
 * :class:`AuditLogRepository` — an append-only security audit trail.
+* :class:`CredentialRepository` — storage of workflow credentials.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -25,9 +26,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from flowforge.domain.audit import AuditAction, AuditEvent
+    from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
-    from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
+    from flowforge.domain.ids import CredentialId, ExecutionId, UserId, WorkflowId
     from flowforge.domain.workflow import Workflow
     from flowforge_sdk import NodeContext, NodeManifest, NodeResult
 
@@ -212,6 +214,39 @@ class UserRepository(Protocol):
 
     async def list(self) -> Sequence[User]:
         """Return every stored user, in insertion order."""
+        ...
+
+
+class CredentialRepository(Protocol):
+    """Stores and resolves workflow credentials.
+
+    Credentials hold secret material; adapters should never log or expose
+    payload values, and serialization must go through
+    :func:`flowforge.domain.credentials.mask`.
+    """
+
+    async def save(self, credential: Credential) -> None:
+        """Upsert ``credential``; later versions replace earlier ones."""
+        ...
+
+    async def get(self, credential_id: CredentialId) -> Credential:
+        """Return the credential with the given id.
+
+        Raises:
+            KeyError: If the credential is unknown.
+        """
+        ...
+
+    async def delete(self, credential_id: CredentialId) -> None:
+        """Remove the credential with the given id.
+
+        Raises:
+            KeyError: If the credential is unknown.
+        """
+        ...
+
+    async def list(self) -> Sequence[Credential]:
+        """Return every stored credential, in insertion order."""
         ...
 
 

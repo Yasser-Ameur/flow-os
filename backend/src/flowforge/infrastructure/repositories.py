@@ -15,9 +15,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from flowforge.domain.audit import AuditAction, AuditEvent
+    from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
-    from flowforge.domain.ids import ExecutionId, UserId, WorkflowId
+    from flowforge.domain.ids import CredentialId, ExecutionId, UserId, WorkflowId
     from flowforge.domain.workflow import Workflow
 
 
@@ -125,6 +126,35 @@ class InMemoryUserRepository:
     async def list(self) -> Sequence[User]:
         """Return every stored user, in insertion order."""
         return tuple(self._users.values())
+
+
+class InMemoryCredentialRepository:
+    """A dict-backed store of workflow credentials.
+
+    Implements :class:`CredentialRepository`. ``list`` returns credentials in
+    insertion order; ``get`` and ``delete`` raise ``KeyError`` for unknown ids.
+    Payloads are never logged here and the adapter exposes them only through
+    the stored value object.
+    """
+
+    def __init__(self) -> None:
+        self._credentials: dict[CredentialId, Credential] = {}
+
+    async def save(self, credential: Credential) -> None:
+        """Upsert ``credential``; later versions replace earlier ones."""
+        self._credentials[credential.credential_id] = credential
+
+    async def get(self, credential_id: CredentialId) -> Credential:
+        """Return the credential with the given id, or raise ``KeyError``."""
+        return self._credentials[credential_id]
+
+    async def delete(self, credential_id: CredentialId) -> None:
+        """Remove the credential with the given id, or raise ``KeyError``."""
+        del self._credentials[credential_id]
+
+    async def list(self) -> Sequence[Credential]:
+        """Return every stored credential, in insertion order."""
+        return tuple(self._credentials.values())
 
 
 class InMemoryAuditLogRepository:

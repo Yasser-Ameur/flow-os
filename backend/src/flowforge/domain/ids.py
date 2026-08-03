@@ -28,3 +28,6 @@ UserId = NewType("UserId", UUID)
 
 AuditId = NewType("AuditId", UUID)
 """Identifier of an audit log entry."""
+
+CredentialId = NewType("CredentialId", UUID)
+"""Identifier of a stored credential."""

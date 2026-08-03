@@ -10,13 +10,22 @@ import pytest
 
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
+from flowforge.domain.credentials import Credential, CredentialType
 from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role, User
-from flowforge.domain.ids import AuditId, ExecutionId, NodeId, UserId, WorkflowId
+from flowforge.domain.ids import (
+    AuditId,
+    CredentialId,
+    ExecutionId,
+    NodeId,
+    UserId,
+    WorkflowId,
+)
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
+    InMemoryCredentialRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
@@ -295,6 +304,69 @@ async def test_scheduler_records_failed_execution() -> None:
     assert state.status is ExecutionStatus.FAILED
     assert state.error is not None
     assert "boom" in state.error.message
+
+
+def _credential(*, name: str = "github") -> Credential:
+    return Credential(
+        credential_id=CredentialId(uuid4()),
+        name=name,
+        credential_type=CredentialType.BEARER,
+        payload={"token": "s3cret"},
+    )
+
+
+async def test_credential_save_and_get_roundtrip() -> None:
+    repo = InMemoryCredentialRepository()
+    credential = _credential()
+
+    await repo.save(credential)
+
+    assert await repo.get(credential.credential_id) is credential
+
+
+async def test_credential_get_missing_raises_key_error() -> None:
+    repo = InMemoryCredentialRepository()
+
+    with pytest.raises(KeyError):
+        await repo.get(CredentialId(uuid4()))
+
+
+async def test_credential_save_replaces_by_id() -> None:
+    repo = InMemoryCredentialRepository()
+    credential = _credential()
+    replacement = Credential(
+        credential_id=credential.credential_id,
+        name="github-v2",
+        credential_type=credential.credential_type,
+        payload={"token": "new"},
+    )
+
+    await repo.save(credential)
+    await repo.save(replacement)
+
+    assert await repo.get(credential.credential_id) is replacement
+
+
+async def test_credential_delete_removes_and_missing_raises() -> None:
+    repo = InMemoryCredentialRepository()
+    credential = _credential()
+    await repo.save(credential)
+
+    await repo.delete(credential.credential_id)
+
+    assert await repo.list() == ()
+    with pytest.raises(KeyError):
+        await repo.delete(credential.credential_id)
+
+
+async def test_credential_list_returns_insertion_order() -> None:
+    repo = InMemoryCredentialRepository()
+    first = _credential()
+    second = _credential(name="slack")
+    await repo.save(first)
+    await repo.save(second)
+
+    assert await repo.list() == (first, second)
 
 
 def _audit_event(*, action: AuditAction = AuditAction.LOGIN) -> AuditEvent:

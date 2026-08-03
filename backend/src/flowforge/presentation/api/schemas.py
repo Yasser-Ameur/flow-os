@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from flowforge.domain.credentials import CredentialType
 from flowforge.domain.identity import Role
 
 
@@ -88,6 +89,37 @@ class RunRead(BaseModel):
     job_id: str
     workflow_id: UUID
     status: Literal["queued"] = "queued"
+
+
+class CredentialCreate(BaseModel):
+    """Payload for storing a new credential.
+
+    ``payload`` carries the secret key/value pairs. The plaintext is accepted
+    only here; responses always return masked placeholders.
+    """
+
+    name: str = Field(min_length=1)
+    credential_type: CredentialType
+    payload: dict[str, str] = Field(min_length=1)
+
+
+class CredentialSummary(BaseModel):
+    """A compact credential listing entry (never contains secrets)."""
+
+    credential_id: UUID
+    name: str
+    credential_type: str
+
+
+class CredentialRead(BaseModel):
+    """A serialized credential with masked payload."""
+
+    credential_id: UUID
+    name: str
+    credential_type: str
+    payload: dict[str, str]
+    created_at: datetime
+    updated_at: datetime
 
 
 class AuditEventRead(BaseModel):
