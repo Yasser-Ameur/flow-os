@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that queues jobs through the scheduler and returns a 202 acknowledgment.
   - Pydantic request/response models and an 18-test presentation suite
     exercising the HTTP layer end-to-end.
+  - Node registry endpoints (`GET /nodes`, `GET /nodes/{node_type}`) exposing
+    plugin manifests; the `NodeRegistry` port and `EntryPointNodeRegistry`
+    gained a `list()` operation and the registry is injectable through
+    `create_app`.
 - **(Planned)** Persistence, authentication (JWT/OAuth2/Argon2), observability,
   the remaining REST endpoints, WebSockets, and the React frontend.
 

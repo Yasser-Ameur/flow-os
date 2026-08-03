@@ -111,6 +111,23 @@ def test_discovery_is_lazy_and_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == 1
 
 
+def test_list_returns_manifests_sorted_by_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [_FakeEntryPoint("noop", CountingNoop)])
+    registry = EntryPointNodeRegistry()
+
+    manifests = registry.list()
+
+    assert [manifest.node_type for manifest in manifests] == ["core.noop"]
+    assert manifests[0].display_name == "No-op"
+
+
+def test_list_empty_registry_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [])
+    registry = EntryPointNodeRegistry()
+
+    assert registry.list() == []
+
+
 def test_registry_only_uses_configured_group(monkeypatch: pytest.MonkeyPatch) -> None:
     entry = _FakeEntryPoint("noop", CountingNoop, group="custom.nodes")
     _patch_entry_points(monkeypatch, [entry])

@@ -61,6 +61,10 @@ class NodeRegistry(Protocol):
         """Return whether a runner is registered for ``node_type``."""
         ...
 
+    def list(self) -> Sequence[NodeManifest]:
+        """Return the manifest of every registered node type, in a stable order."""
+        ...
+
 
 class JobQueue(Protocol):
     """A durable queue of workflow jobs.

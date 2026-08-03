@@ -88,7 +88,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Workflow CRUD
 - [x] Executions and history
 - [ ] Credentials
-- [ ] Node registry endpoints
+- [x] Node registry endpoints
 - [ ] Webhook trigger endpoints
 - [ ] WebSocket execution streaming
 - [ ] Audit logs

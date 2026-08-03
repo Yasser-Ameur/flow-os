@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from flowforge.application.ports import NodeRunner
+    from flowforge_sdk import NodeManifest
 
 _ENTRY_POINT_GROUP = "flowforge.nodes"
 
@@ -46,6 +47,17 @@ class EntryPointNodeRegistry:
     def __contains__(self, node_type: object) -> bool:
         self._ensure_loaded()
         return node_type in self._runners
+
+    def list(self) -> list[NodeManifest]:
+        """Return the manifest of every registered node type, sorted by type."""
+        self._ensure_loaded()
+        return [
+            runner.manifest
+            for runner in sorted(
+                self._runners.values(),
+                key=lambda runner: runner.manifest.node_type,
+            )
+        ]
 
     def _ensure_loaded(self) -> None:
         if self._loaded:

@@ -22,11 +22,16 @@ from flowforge.infrastructure.repositories import (
 )
 from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
+from flowforge.presentation.api.nodes import router as nodes_router
 from flowforge.presentation.api.runs import router as runs_router
 from flowforge.presentation.api.workflows import router as workflows_router
 
 if TYPE_CHECKING:
-    from flowforge.application.ports import ExecutionRepository, WorkflowRepository
+    from flowforge.application.ports import (
+        ExecutionRepository,
+        NodeRegistry,
+        WorkflowRepository,
+    )
 
 
 def create_app(
@@ -34,6 +39,7 @@ def create_app(
     workflows: WorkflowRepository | None = None,
     executions: ExecutionRepository | None = None,
     scheduler: Scheduler | None = None,
+    registry: NodeRegistry | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -43,26 +49,31 @@ def create_app(
         scheduler: Job scheduler; defaults to one wired to the in-memory
             stores. When overridden, callers are responsible for keeping the
             scheduler's own dependencies consistent with the injected stores.
+        registry: Node registry used by the scheduler and exposed through
+            the ``/nodes`` endpoints; defaults to entry-point discovery.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
     """
     workflow_repository = workflows or InMemoryWorkflowRepository()
     execution_repository = executions or InMemoryExecutionRepository()
+    node_registry = registry or EntryPointNodeRegistry()
     app_scheduler = scheduler or Scheduler(
         queue=MemoryJobQueue(),
         provider=workflow_repository,
-        registry=EntryPointNodeRegistry(),
+        registry=node_registry,
         executions=execution_repository,
     )
     app = FastAPI(title="FlowForge API", version=__version__)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
+    app.state.registry = node_registry
     app.state.scheduler = app_scheduler
     app.include_router(health_router)
     app.include_router(workflows_router)
     app.include_router(executions_router)
     app.include_router(runs_router)
+    app.include_router(nodes_router)
     return app
 
 

@@ -86,3 +86,17 @@ class RunRead(BaseModel):
     job_id: str
     workflow_id: UUID
     status: Literal["queued"] = "queued"
+
+
+class NodeManifestRead(BaseModel):
+    """Serialized plugin manifest for a node type."""
+
+    node_type: str
+    display_name: str
+    description: str = ""
+    category: str = "core"
+    icon: str = ""
+    version: str = "1.0.0"
+    input_keys: list[str] = Field(default_factory=list)
+    output_keys: list[str] = Field(default_factory=list)
+    config_schema: dict[str, Any] = Field(default_factory=dict)
