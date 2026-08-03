@@ -90,7 +90,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Credentials
 - [x] Node registry endpoints
 - [x] Webhook trigger endpoints
-- [ ] WebSocket execution streaming
+- [x] WebSocket execution streaming
 - [x] Audit logs
 - [ ] Rate limiting
 

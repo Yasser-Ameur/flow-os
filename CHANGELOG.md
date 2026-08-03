@@ -90,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Unknown ids and non-webhook workflows both answer 404, secrets are never
     serialized (responses expose `webhook_enabled` only), and accepted or
     rejected webhook attempts are audited.
+  - WebSocket execution streaming (`GET /ws/executions/{execution_id}`):
+    connects and immediately receives a `snapshot` frame with the current
+    execution state, then a stream of `event` frames as the engine publishes
+    node and lifecycle events. The connection closes cleanly once the
+    execution reaches a terminal state, subscriptions are torn down on
+    disconnect, and unknown or malformed ids answer an error frame and a
+    1008 close.
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.

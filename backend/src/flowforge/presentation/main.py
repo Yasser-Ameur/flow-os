@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from flowforge import __version__
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
+from flowforge.application.events import EventBus
 from flowforge.application.scheduler import Scheduler
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
@@ -34,6 +35,7 @@ from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
 from flowforge.presentation.api.runs import router as runs_router
+from flowforge.presentation.api.streams import router as streams_router
 from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
 
@@ -69,11 +71,13 @@ def create_app(
     workflow_repository = workflows or InMemoryWorkflowRepository()
     execution_repository = executions or InMemoryExecutionRepository()
     node_registry = registry or EntryPointNodeRegistry()
+    event_bus = EventBus()
     app_scheduler = scheduler or Scheduler(
         queue=MemoryJobQueue(),
         provider=workflow_repository,
         registry=node_registry,
         executions=execution_repository,
+        bus=event_bus,
     )
     user_repository = InMemoryUserRepository()
     auth_service = AuthService(
@@ -91,6 +95,7 @@ def create_app(
     app.state.executions = execution_repository
     app.state.registry = node_registry
     app.state.scheduler = app_scheduler
+    app.state.bus = event_bus
     app.state.users = user_repository
     app.state.auth = auth_service
     app.state.audit = audit_service
@@ -104,6 +109,7 @@ def create_app(
     app.include_router(runs_router)
     app.include_router(nodes_router)
     app.include_router(webhooks_router)
+    app.include_router(streams_router)
     return app
 
 

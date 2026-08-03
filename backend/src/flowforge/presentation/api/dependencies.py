@@ -17,6 +17,7 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
+from flowforge.application.events import EventBus
 from flowforge.application.ports import (
     CredentialRepository,
     ExecutionRepository,
@@ -41,6 +42,11 @@ def get_execution_repository(request: Request) -> ExecutionRepository:
 def get_scheduler(request: Request) -> Scheduler:
     """Return the configured job scheduler."""
     return cast("Scheduler", request.app.state.scheduler)
+
+
+def get_event_bus(request: Request) -> EventBus:
+    """Return the execution event bus shared with the scheduler."""
+    return cast("EventBus", request.app.state.bus)
 
 
 def get_node_registry(request: Request) -> NodeRegistry:
