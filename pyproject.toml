@@ -1,0 +1,86 @@
+[tool.uv.workspace]
+members = ["backend", "sdk"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["backend/src", "sdk/src", "backend/tests"]
+extend-exclude = [
+  "frontend",
+  "docs",
+  ".github",
+  ".venv",
+]
+
+[tool.ruff.lint]
+select = [
+  "A",
+  "ASYNC",
+  "B",
+  "C4",
+  "E",
+  "F",
+  "FURB",
+  "I",
+  "N",
+  "PERF",
+  "PIE",
+  "PT",
+  "RET",
+  "RUF",
+  "SIM",
+  "TCH",
+  "UP",
+  "W",
+]
+ignore = [
+  "B008",
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+  "fastapi.Body",
+  "fastapi.Cookie",
+  "fastapi.Depends",
+  "fastapi.File",
+  "fastapi.Form",
+  "fastapi.Header",
+  "fastapi.Path",
+  "fastapi.Query",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["flowforge", "flowforge_sdk"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.13"
+files = ["backend/src", "sdk/src"]
+strict = true
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+asyncio_mode = "auto"
+addopts = "-ra --strict-markers"
+markers = [
+  "integration: requires Docker-backed PostgreSQL and Redis",
+]
+
+[tool.coverage.run]
+source = ["backend/src/flowforge"]
+omit = ["*/tests/*"]
+
+[tool.coverage.report]
+fail_under = 95
+exclude_also = [
+  "if TYPE_CHECKING:",
+  "def __repr__",
+  "if __name__ == \"__main__\":",
+]
