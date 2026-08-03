@@ -1,0 +1,116 @@
+"""Tests for the flowforge-sdk node authoring primitives."""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+import pytest
+
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeOutcome, NodeResult
+
+
+class EchoNode(BaseNode):
+    manifest = NodeManifest(node_type="test.echo", display_name="Echo")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.success({**context.config, "attempt": context.attempt})
+
+
+def _context(**overrides: object) -> NodeContext:
+    values: dict[str, object] = {
+        "workflow_id": uuid4(),
+        "execution_id": uuid4(),
+        "node_id": "n1",
+        "node_name": "Echo",
+        "attempt": 1,
+    }
+    values.update(overrides)
+    return NodeContext(**values)
+
+
+def test_manifest_defaults() -> None:
+    manifest = NodeManifest(node_type="core.noop", display_name="Noop")
+    assert manifest.description == ""
+    assert manifest.category == "core"
+    assert manifest.version == "1.0.0"
+    assert manifest.input_keys == ()
+    assert manifest.output_keys == ()
+    assert manifest.config_schema == {}
+
+
+@pytest.mark.parametrize(
+    ("node_type", "display_name"),
+    [("", "X"), ("   ", "X"), ("core.x", ""), ("core.x", "   ")],
+)
+def test_manifest_rejects_blank_fields(node_type: str, display_name: str) -> None:
+    with pytest.raises(ValueError, match="blank"):
+        NodeManifest(node_type=node_type, display_name=display_name)
+
+
+def test_result_success() -> None:
+    result = NodeResult.success({"a": 1})
+    assert result.succeeded
+    assert result.error is None
+    assert dict(result.outputs) == {"a": 1}
+
+
+def test_result_failure() -> None:
+    result = NodeResult.failure("boom")
+    assert not result.succeeded
+    assert result.error == "boom"
+    assert result.outputs == {}
+
+
+def test_result_outputs_are_read_only() -> None:
+    result = NodeResult.success({"a": 1})
+    with pytest.raises(TypeError):
+        result.outputs["b"] = 2  # type: ignore[index]
+    assert dict(result.outputs) == {"a": 1}
+
+
+def test_context_attempt_validation() -> None:
+    with pytest.raises(ValueError, match="attempt"):
+        _context(attempt=0)
+
+
+def test_context_views_are_read_only() -> None:
+    context = _context(config={"x": 1}, inputs={"y": 2})
+    with pytest.raises(TypeError):
+        context.config["z"] = 3  # type: ignore[index]
+    with pytest.raises(TypeError):
+        context.inputs["w"] = 4  # type: ignore[index]
+    assert dict(context.config) == {"x": 1}
+    assert dict(context.inputs) == {"y": 2}
+
+
+def test_base_node_cannot_be_instantiated() -> None:
+    with pytest.raises(TypeError, match="abstract"):
+        BaseNode()  # type: ignore[abstract]
+
+
+def test_subclass_requires_manifest() -> None:
+    with pytest.raises(TypeError, match="NodeManifest"):
+
+        class MissingManifest(BaseNode):
+            async def run(self, context: NodeContext) -> NodeResult:
+                return NodeResult.success()
+
+
+def test_subclass_requires_manifest_not_inherited() -> None:
+    with pytest.raises(TypeError, match="NodeManifest"):
+
+        class InheritsManifest(EchoNode):
+            pass
+
+
+async def test_node_run_round_trip() -> None:
+    node = EchoNode()
+    result = await node.run(_context(config={"greeting": "hi"}, attempt=2))
+    assert result.succeeded
+    assert result.outputs["greeting"] == "hi"
+    assert result.outputs["attempt"] == 2
+
+
+def test_outcome_enum_values() -> None:
+    assert NodeOutcome.SUCCEEDED.value == "succeeded"
+    assert NodeOutcome.FAILED.value == "failed"

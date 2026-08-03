@@ -66,7 +66,7 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests"]
+testpaths = ["backend/tests", "sdk/tests"]
 asyncio_mode = "auto"
 addopts = "-ra --strict-markers"
 markers = [
