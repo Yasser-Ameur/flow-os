@@ -16,25 +16,25 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, CHANGELOG
 - [x] ROADMAP (this file)
 - [x] `.gitignore`
-- [ ] CI skeleton (GitHub Actions lint/type/test placeholders)
-- [ ] Push initial history to GitHub
+- [x] `chore(repo)` commit history pushed to GitHub
+- [x] CI skeleton (GitHub Actions repository verification)
 
-**Status:** ⏳ In progress
+**Status:** ✅ Done
 
 ## Phase 1 — Tooling
 
 > Build and quality tooling: lint, typing, testing, Docker, health endpoint.
 
-- [ ] uv workspace with `backend` and `sdk` members
-- [ ] Ruff (format + lint) configuration
-- [ ] mypy strict configuration
-- [ ] pytest, pytest-asyncio, factory_boy, fakeredis configuration
-- [ ] Frontend scaffold (Vite + React + TypeScript + Tailwind)
-- [ ] Makefile with common targets
-- [ ] docker-compose (PostgreSQL, Redis, API, worker, frontend)
-- [ ] Health endpoints (liveness/readiness) with tests
+- [x] uv workspace with `backend` and `sdk` members
+- [x] Ruff (format + lint) configuration
+- [x] mypy strict configuration
+- [x] pytest, pytest-asyncio, coverage configuration
+- [x] Frontend scaffold (Vite + React + TypeScript + Tailwind)
+- [x] Makefile with common targets
+- [x] docker-compose (PostgreSQL, Redis, API) and Dockerfiles
+- [x] Health endpoints (liveness/readiness) with tests
 
-**Status:** ⬜ Planned
+**Status:** ✅ Done
 
 ## Phase 2 — Domain
 

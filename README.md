@@ -59,8 +59,8 @@ flowforge/
 | Phase | Scope                                           | Status |
 | ----- | ----------------------------------------------- | ------ |
 | 0     | Repository, documentation, license, CI skeleton | ✅ Done |
-| 1     | Tooling, lint, typing, testing, Docker          | ⏳ In progress |
-| 2     | Domain: workflow, nodes, graph, policies, RBAC  | ⬜ Planned |
+| 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
+| 2     | Domain: workflow, nodes, graph, policies, RBAC  | ⏳ Next |
 | 3     | Compiler, engine, expressions, scheduler, SDK   | ⬜ Planned |
 | 4     | Persistence, queue, auth, observability         | ⬜ Planned |
 | 5     | REST API, WebSockets, webhooks, audit           | ⬜ Planned |
@@ -71,7 +71,7 @@ Tracked live in [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 
-> Prerequisites: Python 3.13+, uv, Node.js 20+, Docker (for PostgreSQL and Redis).
+> Prerequisites: Python 3.13+, uv, Node.js 20+.
 
 ```bash
 # 1. Clone and install backend + SDK
@@ -79,19 +79,18 @@ git clone https://github.com/Yasser-Ameur-Dev/flowforge.git
 cd flowforge
 uv sync --all-packages
 
-# 2. Start PostgreSQL and Redis
-docker compose up -d postgres redis
+# 2. Install and start the frontend (http://localhost:5173)
+cd frontend
+npm install
+npm run dev
 
-# 3. Run migrations and start the API
-make migrate
+# 3. In a second terminal, start the API (http://localhost:8000)
 make dev-api
-
-# 4. In a second terminal, start the worker
-make dev-worker
 ```
 
 The API is served at `http://localhost:8000` with interactive docs at
-`http://localhost:8000/docs`.
+`http://localhost:8000/docs`. PostgreSQL/Redis and the execution worker are
+wired in with the persistence and queueing phases.
 
 ## Documentation
 

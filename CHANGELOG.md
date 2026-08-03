@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - MIT license, README, contributing guide, code of conduct, security policy,
     changelog, and roadmap.
   - CI skeleton with GitHub Actions.
-- **(Planned)** Tooling: uv workspace, Ruff formatting/linting, mypy strict,
-  pytest with 95%+ coverage, Docker, health endpoints.
+- Tooling and quality gates.
+  - uv workspace for `backend` and `flowforge-sdk` with a single lockfile.
+  - Ruff formatting/linting, mypy strict, pytest with 95%+ coverage.
+  - Frontend scaffold: Vite, React, TypeScript, Tailwind.
+  - Makefile, docker-compose stack (PostgreSQL, Redis, API), and Dockerfiles.
+  - Liveness and readiness endpoints with tests.
 - **(Planned)** Domain: workflow aggregate, nodes, edges, graph validation,
   retry/timeout policies, RBAC.
 - **(Planned)** Compiler and execution engine with parallel batch planning,
