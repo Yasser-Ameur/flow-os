@@ -26,6 +26,7 @@ from flowforge.application.events import (
     EventBus,
     ExecutionEvent,
 )
+from flowforge.domain.execution import ExecutionStatus
 from flowforge.domain.ids import ExecutionId
 
 if TYPE_CHECKING:
@@ -36,6 +37,10 @@ router = APIRouter(prefix="/ws", tags=["streams"])
 
 TERMINAL_EVENT_KINDS = frozenset(
     {KIND_EXECUTION_CANCELLED, KIND_EXECUTION_FAILED, KIND_EXECUTION_SUCCEEDED}
+)
+
+TERMINAL_EXECUTION_STATUSES = frozenset(
+    {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
 )
 
 
@@ -73,6 +78,9 @@ async def stream_execution(websocket: WebSocket, execution_id: str) -> None:
     bus.subscribe(forward)
     try:
         await websocket.send_json({"type": "snapshot", "state": _state_json(state)})
+        if state.status in TERMINAL_EXECUTION_STATUSES:
+            await websocket.close(code=1000)
+            return
         while True:
             if not incoming.empty():
                 event = incoming.get_nowait()

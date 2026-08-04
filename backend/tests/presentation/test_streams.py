@@ -20,13 +20,16 @@ from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.presentation.main import create_app
 
 
-def _state() -> ExecutionState:
+def _state(*, status: ExecutionStatus = ExecutionStatus.SUCCEEDED) -> ExecutionState:
+    finished_at = None
+    if status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED):
+        finished_at = datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
     return ExecutionState(
         execution_id=ExecutionId(uuid4()),
         workflow_id=WorkflowId(uuid4()),
-        status=ExecutionStatus.SUCCEEDED,
+        status=status,
         started_at=datetime(2026, 1, 1, tzinfo=UTC),
-        finished_at=datetime(2026, 1, 1, 0, 1, tzinfo=UTC),
+        finished_at=finished_at,
     )
 
 
@@ -58,6 +61,22 @@ def test_stream_sends_snapshot_on_connect() -> None:
     assert payload["finished_at"] is not None
 
 
+def test_stream_terminal_snapshot_closes_immediately() -> None:
+    app = create_app()
+    state = _state()
+    asyncio.run(app.state.executions.save(state))
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(f"/ws/executions/{state.execution_id}") as ws,
+    ):
+        frame = ws.receive_json()
+        assert frame["type"] == "snapshot"
+        assert frame["state"]["status"] == "succeeded"
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
 def test_stream_unknown_execution_closes() -> None:
     app = create_app()
 
@@ -80,7 +99,7 @@ def test_stream_invalid_id_closes() -> None:
 
 def test_stream_relays_live_events_and_closes_on_terminal() -> None:
     app = create_app()
-    state = _state()
+    state = _state(status=ExecutionStatus.RUNNING)
     asyncio.run(app.state.executions.save(state))
     bus = app.state.bus
 
@@ -107,7 +126,7 @@ def test_stream_relays_live_events_and_closes_on_terminal() -> None:
 
 def test_stream_ignores_other_executions() -> None:
     app = create_app()
-    state = _state()
+    state = _state(status=ExecutionStatus.RUNNING)
     other = _state()
     asyncio.run(app.state.executions.save(state))
     bus = app.state.bus
