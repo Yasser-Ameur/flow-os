@@ -80,6 +80,38 @@ async def get_workflow(
     return _read(workflow)
 
 
+@router.put("/{workflow_id}", response_model=WorkflowRead)
+async def update_workflow(
+    workflow_id: WorkflowId,
+    body: WorkflowCreate,
+    _: User = Depends(require_permission(Permission.WORKFLOW_WRITE)),
+    repo: WorkflowRepository = Depends(get_workflow_repository),
+) -> WorkflowRead:
+    """Replace the definition of the workflow with the given id.
+
+    The id is preserved and the version is incremented, so every stored
+    definition is a monotonic revision of the workflow.
+    """
+    try:
+        existing = await repo.get(workflow_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="workflow not found") from None
+    try:
+        workflow = Workflow.create(
+            workflow_id=workflow_id,
+            name=body.name,
+            description=body.description,
+            nodes=[_to_node(node) for node in body.nodes],
+            edges=[_to_edge(edge) for edge in body.edges],
+            webhook_secret=body.webhook_secret,
+            version=existing.version + 1,
+        )
+    except WorkflowValidationError as exc:
+        raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
+    await repo.save(workflow)
+    return _read(workflow)
+
+
 @router.delete("/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workflow(
     workflow_id: WorkflowId,

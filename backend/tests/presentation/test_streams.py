@@ -212,9 +212,10 @@ def test_stream_accepts_token_query_parameter() -> None:
     asyncio.run(app.state.executions.save(state))
     token = _token(app, roles=[Role.ADMIN])
 
-    with TestClient(app) as client, client.websocket_connect(
-        f"/ws/executions/{state.execution_id}?token={token}"
-    ) as ws:
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(f"/ws/executions/{state.execution_id}?token={token}") as ws,
+    ):
         frame = ws.receive_json()
 
     assert frame["type"] == "snapshot"
