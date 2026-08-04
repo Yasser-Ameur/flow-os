@@ -74,6 +74,7 @@ async def test_trigger_queues_manual_run(api: tuple[FastAPI, AsyncClient]) -> No
     assert payload["workflow_id"] == str(workflow.id)
     assert payload["status"] == "queued"
     assert payload["job_id"]
+    assert payload["execution_id"]
 
 
 async def test_trigger_unknown_workflow_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
@@ -105,10 +106,12 @@ async def test_trigger_end_to_end_records_execution() -> None:
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(f"/workflows/{workflow.id}/runs")
         assert response.status_code == 202
+        execution_id = response.json()["execution_id"]
         await scheduler.run_one()
 
         (state,) = await executions.list()
         assert state.workflow_id == workflow.id
+        assert str(state.execution_id) == execution_id
         assert state.status is ExecutionStatus.SUCCEEDED
 
         history = await client.get(f"/workflows/{workflow.id}/executions")

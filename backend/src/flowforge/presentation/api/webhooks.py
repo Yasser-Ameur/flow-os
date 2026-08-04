@@ -9,6 +9,7 @@ and never exposed by any endpoint.
 
 import hmac
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 
@@ -16,7 +17,7 @@ from flowforge.application.audit import AuditService
 from flowforge.application.ports import WorkflowRepository
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditOutcome
-from flowforge.domain.ids import WorkflowId
+from flowforge.domain.ids import ExecutionId, WorkflowId
 from flowforge.presentation.api.dependencies import (
     get_audit_service,
     get_scheduler,
@@ -66,10 +67,12 @@ async def trigger_webhook(
             detail={"reason": "invalid webhook secret"},
         )
         raise HTTPException(status_code=401, detail="invalid webhook secret")
+    execution_id = ExecutionId(uuid4())
     job_id = await scheduler.submit(
         workflow_id=workflow_id,
         payload=body or {},
         trigger="webhook",
+        execution_id=execution_id,
     )
     await audit.record(
         action=AuditAction.WEBHOOK_TRIGGER,
@@ -78,4 +81,4 @@ async def trigger_webhook(
         resource_id=str(workflow_id),
         outcome=AuditOutcome.SUCCESS,
     )
-    return RunRead(job_id=job_id, workflow_id=workflow_id)
+    return RunRead(job_id=job_id, workflow_id=workflow_id, execution_id=execution_id)

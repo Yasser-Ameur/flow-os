@@ -94,6 +94,7 @@ class RunRead(BaseModel):
 
     job_id: str
     workflow_id: UUID
+    execution_id: UUID
     status: Literal["queued"] = "queued"
 
 

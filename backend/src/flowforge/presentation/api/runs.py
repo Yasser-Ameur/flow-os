@@ -1,10 +1,12 @@
 """Workflow run trigger endpoints."""
 
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from flowforge.application.ports import WorkflowRepository
 from flowforge.application.scheduler import Scheduler
-from flowforge.domain.ids import WorkflowId
+from flowforge.domain.ids import ExecutionId, WorkflowId
 from flowforge.presentation.api.dependencies import get_scheduler, get_workflow_repository
 from flowforge.presentation.api.schemas import RunRead, RunRequest
 
@@ -23,9 +25,11 @@ async def trigger_workflow(
         await workflows.get(workflow_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="workflow not found") from None
+    execution_id = ExecutionId(uuid4())
     job_id = await scheduler.submit(
         workflow_id=workflow_id,
         payload=body.payload if body is not None else {},
         trigger="manual",
+        execution_id=execution_id,
     )
-    return RunRead(job_id=job_id, workflow_id=workflow_id)
+    return RunRead(job_id=job_id, workflow_id=workflow_id, execution_id=execution_id)

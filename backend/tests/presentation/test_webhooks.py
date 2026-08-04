@@ -99,6 +99,7 @@ async def test_webhook_queues_run_with_secret(api: tuple[FastAPI, AsyncClient]) 
     assert payload["workflow_id"] == str(workflow.id)
     assert payload["status"] == "queued"
     assert payload["job_id"]
+    assert payload["execution_id"]
 
 
 async def test_webhook_rejects_wrong_secret(api: tuple[FastAPI, AsyncClient]) -> None:
@@ -167,11 +168,13 @@ async def test_webhook_end_to_end_records_execution_and_audit() -> None:
         json={"event": "deploy"},
     )
     assert response.status_code == 202
+    execution_id = response.json()["execution_id"]
 
     scheduler: Scheduler = app.state.scheduler
     await scheduler.run_one()
 
     (state,) = await executions.list()
+    assert str(state.execution_id) == execution_id
     assert state.status is ExecutionStatus.SUCCEEDED
 
     audit = await client.get(
