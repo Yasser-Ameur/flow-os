@@ -1,6 +1,6 @@
-# Contributing to FlowForge
+# Contributing to FlowOS
 
-Thanks for your interest in FlowForge! This project aims to be a production-grade
+Thanks for your interest in FlowOS! This project aims to be a production-grade
 workflow automation platform with clean architecture, rigorous testing, and a healthy
 community. The guidelines below keep the codebase consistent, reviewable, and shippable.
 
@@ -20,7 +20,7 @@ Please also read our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Ways to contribute
 
-- Report bugs and request features via [issues](https://github.com/Yasser-Ameur-Dev/flowforge/issues).
+- Report bugs and request features via [issues](https://github.com/Yasser-Ameur-Dev/flow-os/issues).
 - Fix bugs, add features, and improve tests via pull requests.
 - Improve documentation in `docs/` and the repository guides.
 - Review open pull requests and answer questions in issues.
@@ -38,7 +38,7 @@ Prerequisites:
 Setup:
 
 ```bash
-git clone https://github.com/Yasser-Ameur-Dev/flowforge.git
+git clone https://github.com/Yasser-Ameur-Dev/flow-os.git
 cd flowforge
 uv sync --all-packages          # install backend + SDK dependencies
 docker compose up -d postgres redis
@@ -66,7 +66,7 @@ examples/      # sample workflows and reference plugin
 
 ## Architecture rules
 
-FlowForge follows Clean Architecture with a strict dependency rule:
+FlowOS follows Clean Architecture with a strict dependency rule:
 
 ```
 domain/         pure Python (stdlib only) — no framework imports
@@ -115,7 +115,7 @@ There is a `make check` target that runs the backend gates in one command.
 
 ## Commit conventions
 
-FlowForge uses [Conventional Commits](https://www.conventionalcommits.org/).
+FlowOS uses [Conventional Commits](https://www.conventionalcommits.org/).
 
 ```
 <type>(<scope>): <subject>
@@ -161,5 +161,5 @@ chore(ci): add GitHub Actions
 
 ## Questions?
 
-Open a [discussion](https://github.com/Yasser-Ameur-Dev/flowforge/discussions) or reach
+Open a [discussion](https://github.com/Yasser-Ameur-Dev/flow-os/discussions) or reach
 out via the project issues. Maintainers and contributors will do their best to help.

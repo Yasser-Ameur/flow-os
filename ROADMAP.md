@@ -1,4 +1,4 @@
-# FlowForge Roadmap
+# FlowOS Roadmap
 
 This roadmap tracks implementation progress against the phases defined in the
 project plan. Completed phases and milestones are marked, upcoming work is
@@ -10,7 +10,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 > Foundation: repository, documentation, license, CI skeleton.
 
-- [x] Initialize `flowforge` monorepo and public GitHub repository
+- [x] Initialize `flow-os` monorepo and public GitHub repository
 - [x] MIT license
 - [x] README with project overview and status table
 - [x] CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, CHANGELOG

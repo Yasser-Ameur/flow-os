@@ -4,6 +4,7 @@
 [![Ruff](https://img.shields.io/badge/ruff-ok-brightgreen)](https://docs.astral.sh/ruff)
 [![mypy](https://img.shields.io/badge/mypy-strict-brightgreen)](https://mypy-lang.org)
 [![coverage](https://img.shields.io/badge/coverage-98%25-brightgreen)](https://coverage.readthedocs.io)
+[![CI](https://github.com/Yasser-Ameur-Dev/flow-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-Ameur-Dev/flow-os/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 > A production-grade, event-driven workflow automation platform — inspired by n8n,
@@ -116,7 +117,7 @@ Tracked live in [ROADMAP.md](ROADMAP.md).
 
 ```bash
 # 1. Clone and install backend + SDK
-git clone https://github.com/Yasser-Ameur-Dev/flowforge.git
+git clone https://github.com/Yasser-Ameur-Dev/flow-os.git
 cd flowforge
 uv sync --all-packages
 

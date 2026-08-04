@@ -1,6 +1,6 @@
 # Security Policy
 
-FlowForge takes security seriously. This document describes how security
+FlowOS takes security seriously. This document describes how security
 vulnerabilities are handled and how they should be reported.
 
 ## Supported versions
@@ -41,15 +41,15 @@ disclosing publicly, so that a fix can be released.
 
 In scope:
 
-- The FlowForge backend (`backend/`) and SDK (`sdk/`).
-- The FlowForge frontend (`frontend/`).
+- The FlowOS backend (`backend/`) and SDK (`sdk/`).
+- The FlowOS frontend (`frontend/`).
 - Official Docker images and the docker-compose deployment.
 
 Out of scope:
 
 - Dependencies already covered by their own disclosure processes.
 - Third-party plugin nodes (report them to the plugin author).
-- Infrastructure configured by the user outside FlowForge's control.
+- Infrastructure configured by the user outside FlowOS's control.
 
 ## Security-sensitive areas
 
