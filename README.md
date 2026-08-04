@@ -64,7 +64,7 @@ flowforge/
 | 0     | Repository, documentation, license, CI skeleton | ✅ Done |
 | 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
 | 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
-| 3     | Compiler, engine, expressions, scheduler, SDK   | ⏳ In progress |
+| 3     | Compiler, engine, expressions, scheduler, SDK   | ✅ Done |
 | 4     | Persistence, queue, auth, observability         | ⬜ Planned |
 | 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
 | 6     | Frontend                                        | ⬜ Planned |

@@ -66,7 +66,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] `JobQueue` port with `MemoryJobQueue`
 - [x] Core node types (`core.noop`)
 
-**Status:** ⏳ In progress
+**Status:** ✅ Done
 
 ## Phase 4 — Persistence and infrastructure
 
