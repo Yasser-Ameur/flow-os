@@ -22,6 +22,11 @@ COPY sdk/pyproject.toml sdk/pyproject.toml
 COPY backend/src backend/src
 COPY sdk/src sdk/src
 
+# Copy the Alembic migration environment so the runtime image can run
+# `alembic upgrade head` against the configured database at startup.
+COPY backend/alembic.ini /app/alembic.ini
+COPY backend/migrations /app/migrations
+
 # Install workspace members without development dependencies.
 RUN uv sync --frozen --no-dev
 
@@ -36,4 +41,6 @@ COPY --from=builder /app/.venv /app/.venv
 
 EXPOSE 8000
 
-CMD ["uvicorn", "flowforge.presentation.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Apply pending migrations, then serve the API. `alembic upgrade head` is
+# idempotent, so restarts and multi-replica deploys are safe.
+CMD ["sh", "-c", "alembic upgrade head && uvicorn flowforge.presentation.main:app --host 0.0.0.0 --port 8000"]

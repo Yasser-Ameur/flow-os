@@ -36,6 +36,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     environment:
+      FLOWFORGE_ENV: production
       FLOWFORGE_DATABASE_URL: postgresql+asyncpg://flowforge:flowforge@postgres:5432/flowforge
       FLOWFORGE_REDIS_URL: redis://redis:6379/0
     ports:

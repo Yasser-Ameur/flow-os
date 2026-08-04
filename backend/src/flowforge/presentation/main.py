@@ -3,25 +3,38 @@
 This module is the single place where the FastAPI application is assembled.
 Routers and dependency providers are wired together here; individual routers
 must never construct the application themselves. Concrete services default to
-in-memory adapters and can be overridden for tests or alternate deployments.
+in-memory adapters and can be overridden for tests or alternate deployments;
+a non-development environment (see :mod:`flowforge.config`) selects the
+SQLAlchemy repositories and the ARQ-backed job queue instead.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+from arq.connections import ArqRedis
 from fastapi import FastAPI
+from redis.asyncio import ConnectionPool
 
 from flowforge import __version__
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
 from flowforge.application.events import EventBus
 from flowforge.application.scheduler import Scheduler
+from flowforge.config import Settings
+from flowforge.infrastructure.db import create_engine, create_session_factory
 from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.persistence import (
+    SqlAuditLogRepository,
+    SqlCredentialRepository,
+    SqlExecutionRepository,
+    SqlUserRepository,
+    SqlWorkflowRepository,
+)
+from flowforge.infrastructure.queue_arq import ArqJobQueue
 from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
@@ -47,12 +60,48 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from flowforge.application.ports import (
+        AuditLogRepository,
+        CredentialRepository,
         ExecutionRepository,
+        JobQueue,
         NodeRegistry,
+        UserRepository,
         WorkflowRepository,
     )
 
 WORKER_POLL_INTERVAL_SECONDS = 0.05
+
+
+class _ProductionResources:
+    """Owns the database engine and Redis pool of the production wiring.
+
+    The engine and connection pool are constructed eagerly but neither connects
+    until first use, so the application can be assembled synchronously; both
+    are released when the FastAPI lifespan shuts down. An injected queue is
+    owned by the caller and left untouched.
+    """
+
+    def __init__(self, settings: Settings, queue: JobQueue | None) -> None:
+        database_url = settings.database_url
+        redis_url = settings.redis_url
+        if not database_url:
+            raise ValueError("FLOWFORGE_DATABASE_URL is required in a non-development environment")
+        if not redis_url:
+            raise ValueError("FLOWFORGE_REDIS_URL is required in a non-development environment")
+        self._engine = create_engine(database_url)
+        self.session_factory = create_session_factory(self._engine)
+        self._redis: ArqRedis | None = None
+        if queue is None:
+            self._redis = ArqRedis(pool_or_conn=ConnectionPool.from_url(redis_url))
+            self.queue: JobQueue = ArqJobQueue(self._redis)
+        else:
+            self.queue = queue
+
+    async def close(self) -> None:
+        """Release the database engine and, if owned, the Redis pool."""
+        if self._redis is not None:
+            await self._redis.aclose(close_connection_pool=True)
+        await self._engine.dispose()
 
 
 def create_app(
@@ -61,47 +110,74 @@ def create_app(
     executions: ExecutionRepository | None = None,
     scheduler: Scheduler | None = None,
     registry: NodeRegistry | None = None,
+    queue: JobQueue | None = None,
     start_worker: bool = False,
+    settings: Settings | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
     Args:
-        workflows: Workflow repository; defaults to an in-memory store.
-        executions: Execution repository; defaults to an in-memory store.
-        scheduler: Job scheduler; defaults to one wired to the in-memory
+        workflows: Workflow repository; defaults to an in-memory store in
+            development and the SQLAlchemy adapter in production.
+        executions: Execution repository; defaults to an in-memory store in
+            development and the SQLAlchemy adapter in production.
+        scheduler: Job scheduler; defaults to one wired to the configured
             stores. When overridden, callers are responsible for keeping the
             scheduler's own dependencies consistent with the injected stores.
         registry: Node registry used by the scheduler and exposed through
             the ``/nodes`` endpoints; defaults to entry-point discovery.
+        queue: Job queue used by the scheduler; defaults to the in-memory
+            queue in development and the ARQ-backed queue in production.
         start_worker: When true, the application lifespan runs the job
             scheduler in the background until shutdown. Keep disabled in
             tests that drive the scheduler manually to avoid races.
+        settings: Runtime settings; defaults to :meth:`Settings.from_env`.
+            Non-development settings select the SQLAlchemy repositories and
+            the ARQ-backed queue.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
+
+    Raises:
+        ValueError: Production settings are missing ``FLOWFORGE_DATABASE_URL``
+            or ``FLOWFORGE_REDIS_URL``.
     """
-    workflow_repository = workflows or InMemoryWorkflowRepository()
-    execution_repository = executions or InMemoryExecutionRepository()
+    settings = settings if settings is not None else Settings.from_env()
     node_registry = registry or EntryPointNodeRegistry()
     event_bus = EventBus()
+    resources: _ProductionResources | None = None
+    user_repository: UserRepository
+    audit_log: AuditLogRepository
+    credential_repository: CredentialRepository
+    if settings.use_production_infrastructure:
+        resources = _ProductionResources(settings, queue)
+        session_factory = resources.session_factory
+        workflow_repository = workflows or SqlWorkflowRepository(session_factory)
+        execution_repository = executions or SqlExecutionRepository(session_factory)
+        user_repository = SqlUserRepository(session_factory)
+        audit_log = SqlAuditLogRepository(session_factory)
+        credential_repository = SqlCredentialRepository(session_factory)
+        job_queue = resources.queue
+    else:
+        workflow_repository = workflows or InMemoryWorkflowRepository()
+        execution_repository = executions or InMemoryExecutionRepository()
+        user_repository = InMemoryUserRepository()
+        audit_log = InMemoryAuditLogRepository()
+        credential_repository = InMemoryCredentialRepository()
+        job_queue = queue if queue is not None else MemoryJobQueue()
     app_scheduler = scheduler or Scheduler(
-        queue=MemoryJobQueue(),
+        queue=job_queue,
         provider=workflow_repository,
         registry=node_registry,
         executions=execution_repository,
         bus=event_bus,
     )
-    user_repository = InMemoryUserRepository()
     auth_service = AuthService(
         users=user_repository,
         hasher=Pbkdf2PasswordHasher(),
-        tokens=HmacTokenService(
-            secret=os.environ.get("FLOWFORGE_TOKEN_SECRET", "dev-secret-change-me"),
-        ),
+        tokens=HmacTokenService(secret=settings.token_secret),
     )
-    audit_log = InMemoryAuditLogRepository()
     audit_service = AuditService(log=audit_log)
-    credential_repository = InMemoryCredentialRepository()
     rate_limiter = SlidingWindowRateLimiter()
 
     @asynccontextmanager
@@ -112,21 +188,27 @@ def create_app(
                 app_scheduler.run_forever(poll_interval=WORKER_POLL_INTERVAL_SECONDS),
                 name="flowforge-job-worker",
             )
-        yield
-        if worker_task is not None:
-            worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await worker_task
+        try:
+            yield
+        finally:
+            if worker_task is not None:
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
+            if resources is not None:
+                await resources.close()
 
     app = FastAPI(title="FlowForge API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
     app.state.registry = node_registry
     app.state.scheduler = app_scheduler
+    app.state.queue = job_queue
     app.state.bus = event_bus
     app.state.users = user_repository
     app.state.auth = auth_service
     app.state.audit = audit_service
+    app.state.audit_log = audit_log
     app.state.credentials = credential_repository
     app.state.rate_limiter = rate_limiter
     app.include_router(health_router)

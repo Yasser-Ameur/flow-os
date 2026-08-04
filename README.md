@@ -25,7 +25,7 @@ maintainability, extensibility, performance, correctness, and testability.
   `BaseNode`, `NodeContext`, and a full `NodeManifest`; plugins are discovered via
   Python entry points — third-party plugins require zero core modifications.
 - **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
-  in-memory queue for development and tests (ARQ-backed queue planned for production).
+  in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
 - **Resilience built in.** Checkpointing, execution replay, and resume-from-failure come
   with the engine, alongside retry policies, timeouts, and cancellation.
 
@@ -34,8 +34,8 @@ maintainability, extensibility, performance, correctness, and testability.
 | Layer       | Technology                                                                 |
 | ----------- | -------------------------------------------------------------------------- |
 | Backend     | Python 3.13 · FastAPI · asyncio · Pydantic v2                              |
-| Queue       | in-memory `JobQueue` implementation; ARQ-backed queue planned (Phase 4)     |
-| Storage     | in-memory repositories; PostgreSQL · Redis planned (Phase 4)                |
+| Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
+| Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
 | Auth        | HMAC-signed bearer tokens · PBKDF2 hashing · RBAC; OAuth2/Argon2/Fernet planned (Phase 4) |
 | Observability | planned (Phase 4): structlog · OpenTelemetry · Prometheus                 |
 | Frontend    | React · TypeScript · Vite · TailwindCSS (scaffold); React Flow · Monaco · Zustand planned (Phase 6) |
@@ -65,7 +65,7 @@ flowforge/
 | 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
 | 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
 | 3     | Compiler, engine, expressions, scheduler, SDK   | ✅ Done |
-| 4     | Persistence, queue, auth, observability         | ⬜ Planned |
+| 4     | Persistence, queue, auth, observability         | ⏳ In progress |
 | 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
 | 6     | Frontend                                        | ⬜ Planned |
 | 7     | Docs, examples, optimization, release           | ⬜ Planned |
@@ -92,8 +92,10 @@ make dev-api
 ```
 
 The API is served at `http://localhost:8000` with interactive docs at
-`http://localhost:8000/docs`. PostgreSQL/Redis and the execution worker are
-wired in with the persistence and queueing phases.
+`http://localhost:8000/docs`. The API runs on in-memory adapters by default;
+set `FLOWFORGE_ENV`, `FLOWFORGE_DATABASE_URL`, and `FLOWFORGE_REDIS_URL` (see
+`.env.example`) or use `docker compose up --build` for the full PostgreSQL,
+Redis, and production-infrastructure stack.
 
 ## Documentation
 

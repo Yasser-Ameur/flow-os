@@ -70,17 +70,18 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 ## Phase 4 — Persistence and infrastructure
 
-- [ ] SQLAlchemy 2 models
-- [ ] Alembic migrations
-- [x] Repository adapter ports (`WorkflowRepository`, `ExecutionRepository`)
-  with in-memory implementations; SQL-backed adapters pending
-- [ ] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
+- [x] SQLAlchemy 2 models
+- [x] Alembic migrations
+- [x] Repository adapters (`WorkflowRepository`, `ExecutionRepository`,
+  `UserRepository`, `CredentialRepository`, `AuditLogRepository`) — in-memory
+  and SQL-backed
+- [x] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
 - [ ] Fernet-encrypted secret storage
 - [ ] JWT and OAuth2 authentication
 - [ ] RBAC enforcement
 - [ ] structlog, Prometheus, OpenTelemetry
 
-**Status:** ⬜ Planned
+**Status:** ⏳ In progress
 
 ## Phase 5 — API
 
