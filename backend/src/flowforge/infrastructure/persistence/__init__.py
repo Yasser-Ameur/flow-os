@@ -6,6 +6,7 @@ between rows and the immutable domain objects happens in these adapters only;
 the domain and application layers remain unaware of the database.
 """
 
+from flowforge.infrastructure.persistence.executions import SqlExecutionRepository
 from flowforge.infrastructure.persistence.workflows import SqlWorkflowRepository
 
-__all__ = ["SqlWorkflowRepository"]
+__all__ = ["SqlExecutionRepository", "SqlWorkflowRepository"]
