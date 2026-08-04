@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM models for FlowForge persistence.
+"""SQLAlchemy ORM models for FlowOS persistence.
 
 Tables mirror the domain aggregates (workflows, executions, users,
 credentials, audit events). Rows are dumb storage: every value that reaches a

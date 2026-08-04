@@ -1,4 +1,4 @@
-"""Runtime configuration for the FlowForge service.
+"""Runtime configuration for the FlowOS service.
 
 A lightweight, stdlib-only settings object built from the ``FLOWFORGE_*``
 environment variables. The composition root (:func:`flowforge.presentation.main.create_app`)

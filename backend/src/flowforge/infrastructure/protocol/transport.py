@@ -1,6 +1,6 @@
 """Newline-delimited JSON transport for the plugin protocol.
 
-The FlowForge plugin protocol exchanges JSON-RPC messages over a byte stream
+The FlowOS plugin protocol exchanges JSON-RPC messages over a byte stream
 (stdio, TCP, or Unix socket). :class:`MessageTransport` is the framing layer:
 it writes one JSON object per line and reads frames back, enforcing the
 :data:`~flowforge_contracts.protocol.MAX_MESSAGE_SIZE_BYTES` bound and

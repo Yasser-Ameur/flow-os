@@ -1,4 +1,4 @@
-"""Alembic migration environment for FlowForge.
+"""Alembic migration environment for FlowOS.
 
 Uses the async SQLAlchemy engine so one environment serves local SQLite
 (``aiosqlite``) and production PostgreSQL (``asyncpg``). The database URL is

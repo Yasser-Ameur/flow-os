@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---------------------------------------------------------------------------
-# FlowForge backend image
+# FlowOS backend image
 # Builds the `flowforge` package and its `flowforge-sdk` dependency into a
 # minimal runtime image using uv.
 # ---------------------------------------------------------------------------

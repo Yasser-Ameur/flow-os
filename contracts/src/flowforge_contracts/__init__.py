@@ -1,4 +1,4 @@
-"""FlowForge Contracts — language-neutral execution contracts for the platform.
+"""FlowOS Contracts — language-neutral execution contracts for the platform.
 
 Every public type in this package is stable and versioned: the JSON
 representation of a type is its public contract, and backwards-compatible

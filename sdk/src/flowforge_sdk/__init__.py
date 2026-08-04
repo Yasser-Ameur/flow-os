@@ -1,4 +1,4 @@
-"""FlowForge plugin SDK package.
+"""FlowOS plugin SDK package.
 
 Third-party plugins implement :class:`BaseNode` and are discovered by the core
 via ``importlib.metadata`` entry points. This package has no runtime

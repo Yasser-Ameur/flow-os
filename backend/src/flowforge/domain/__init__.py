@@ -1,4 +1,4 @@
-"""FlowForge domain layer.
+"""FlowOS domain layer.
 
 Pure business entities and rules implemented with the Python standard library
 only — no frameworks. The dependency rule guarantees this package never imports

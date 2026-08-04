@@ -32,7 +32,7 @@ DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///flowforge.db"
 
 
 class Base(DeclarativeBase):
-    """Declarative base for all FlowForge ORM models."""
+    """Declarative base for all FlowOS ORM models."""
 
 
 def database_url() -> str:

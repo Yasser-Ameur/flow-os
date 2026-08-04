@@ -1,4 +1,4 @@
-# FlowForge development Makefile
+# FlowOS development Makefile
 # Targets are designed for POSIX environments (CI, macOS, Linux).
 # Use `uv` (and npm) for a fully reproducible build.
 

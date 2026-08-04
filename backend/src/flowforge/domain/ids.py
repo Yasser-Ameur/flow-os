@@ -1,4 +1,4 @@
-"""Typed identifiers for FlowForge domain entities.
+"""Typed identifiers for FlowOS domain entities.
 
 NewType-based identifiers give the type checker a precise view of which
 identifier a value represents while adding zero runtime overhead. They live in

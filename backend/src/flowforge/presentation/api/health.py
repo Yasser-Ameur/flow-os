@@ -1,4 +1,4 @@
-"""Health check endpoints for the FlowForge API."""
+"""Health check endpoints for the FlowOS API."""
 
 from __future__ import annotations
 

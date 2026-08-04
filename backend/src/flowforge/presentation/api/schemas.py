@@ -1,4 +1,4 @@
-"""Request and response models for the FlowForge API."""
+"""Request and response models for the FlowOS API."""
 
 from datetime import datetime
 from typing import Any, Literal

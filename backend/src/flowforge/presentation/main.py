@@ -1,4 +1,4 @@
-"""Composition root for the FlowForge API.
+"""Composition root for the FlowOS API.
 
 This module is the single place where the FastAPI application is assembled.
 Routers and dependency providers are wired together here; individual routers
@@ -198,7 +198,7 @@ def create_app(
             if resources is not None:
                 await resources.close()
 
-    app = FastAPI(title="FlowForge API", version=__version__, lifespan=_lifespan)
+    app = FastAPI(title="FlowOS API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
     app.state.registry = node_registry

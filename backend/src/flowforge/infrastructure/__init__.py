@@ -1,4 +1,4 @@
-"""FlowForge infrastructure.
+"""FlowOS infrastructure.
 
 Adapters for the application layer ports (``flowforge.application.ports``):
 concrete implementations of durable scheduling, node registration, and other

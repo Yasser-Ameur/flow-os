@@ -1,4 +1,4 @@
-"""Node authoring primitives for FlowForge plugins.
+"""Node authoring primitives for FlowOS plugins.
 
 Third-party plugins subclass :class:`BaseNode`, declare a :class:`NodeManifest`,
 and are executed with a :class:`NodeContext`, returning a :class:`NodeResult`.
@@ -127,7 +127,7 @@ class NodeContext:
 
 
 class BaseNode(ABC):
-    """Abstract base class every FlowForge node implements.
+    """Abstract base class every FlowOS node implements.
 
     Subclasses must declare a ``manifest`` class attribute and implement
     :meth:`run`. Instances are stateless and short-lived: the core creates a

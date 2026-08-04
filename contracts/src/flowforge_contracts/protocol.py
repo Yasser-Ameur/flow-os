@@ -1,6 +1,6 @@
-"""The FlowForge plugin protocol: message envelopes, RPC methods, notifications.
+"""The FlowOS plugin protocol: message envelopes, RPC methods, notifications.
 
-This is the wire contract every FlowForge host and plugin speaks over its
+This is the wire contract every FlowOS host and plugin speaks over its
 transport (stdio, TCP, or Unix socket). A message is a JSON object on a line
 (newline-delimited); the JSON Schema documents in
 :mod:`flowforge_contracts.schemas` describe each shape.

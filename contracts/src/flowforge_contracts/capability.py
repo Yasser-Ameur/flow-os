@@ -1,7 +1,7 @@
 """Capability manifests and typed node contracts.
 
 A :class:`CapabilityManifest` is the language-neutral self-description every
-FlowForge plugin publishes: what the plugin is, which node types it exposes,
+FlowOS plugin publishes: what the plugin is, which node types it exposes,
 which credentials it needs, and how the runtime should host it. It is the
 substrate future applications (MiniGoogle, Sage X3, Kaky AI, ...) publish
 against so they become reusable platform capabilities instead of hardcoded

@@ -1,4 +1,4 @@
-"""FlowForge application services.
+"""FlowOS application services.
 
 Contains use-case orchestration: expression evaluation, workflow compilation,
 execution planning, credential resolution, contract validation, plugin

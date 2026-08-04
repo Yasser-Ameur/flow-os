@@ -1,4 +1,4 @@
-"""Core node plugins shipped with FlowForge.
+"""Core node plugins shipped with FlowOS.
 
 These are plain ``flowforge_sdk`` plugins: each class declares a manifest and
 implements ``run``, so the entry-point registry can load them without any

@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for the FlowForge backend test suite."""
+"""Shared pytest fixtures for the FlowOS backend test suite."""
 
 from __future__ import annotations
 

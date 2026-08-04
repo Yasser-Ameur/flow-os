@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---------------------------------------------------------------------------
-# FlowForge frontend image
+# FlowOS frontend image
 # Builds the static bundle and serves it with nginx.
 # ---------------------------------------------------------------------------
 

@@ -1,4 +1,4 @@
-"""FlowForge backend package.
+"""FlowOS backend package.
 
 This package follows Clean Architecture with a strict dependency rule:
 

@@ -1,6 +1,6 @@
 """Helpers that convert contract values to and from JSON-compatible data.
 
-The wire representation is the language-neutral contract every FlowForge
+The wire representation is the language-neutral contract every FlowOS
 plugin speaks. This module defines the canonical encoding of leaf values so
 every contract type's ``to_mapping``/``from_mapping`` stays consistent:
 

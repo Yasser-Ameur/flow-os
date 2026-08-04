@@ -1,7 +1,7 @@
 [project]
 name = "flowforge-contracts"
 version = "0.1.0"
-description = "Language-neutral execution contracts for the FlowForge platform."
+description = "Language-neutral execution contracts for the FlowOS platform."
 requires-python = ">=3.13"
 
 [build-system]
