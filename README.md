@@ -1,17 +1,23 @@
-# FlowForge
+# FlowOS
+
+[![Python 3.13](https://img.shields.io/badge/python-3.13-blue)](https://www.python.org)
+[![Ruff](https://img.shields.io/badge/ruff-ok-brightgreen)](https://docs.astral.sh/ruff)
+[![mypy](https://img.shields.io/badge/mypy-strict-brightgreen)](https://mypy-lang.org)
+[![coverage](https://img.shields.io/badge/coverage-98%25-brightgreen)](https://coverage.readthedocs.io)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 > A production-grade, event-driven workflow automation platform — inspired by n8n,
 > rebuilt from scratch with clean architecture, a compiled execution engine, and a
 > first-class plugin SDK.
 
-FlowForge lets you build and run automation workflows as visual DAGs: trigger nodes,
+FlowOS lets you build and run automation workflows as visual DAGs: trigger nodes,
 conditional branches, loops, and parallel execution — orchestrated by an asyncio engine
 that compiles each workflow once and executes a validated plan, never raw JSON.
 
 **This is not a clone of n8n.** The concepts are reimplemented with a focus on
 maintainability, extensibility, performance, correctness, and testability.
 
-## Why FlowForge
+## Why FlowOS
 
 - **Clean Architecture, strictly enforced.** `domain/` is pure Python (stdlib only) —
   no framework imports. Business logic never depends on FastAPI, SQLAlchemy, Redis,
@@ -21,13 +27,44 @@ maintainability, extensibility, performance, correctness, and testability.
 - **Compiled execution.** A workflow is compiled once into a `CompiledExecutionPlan`
   (validated graph, topological order, parallel batches, resolved node types). The
   engine executes the plan — it never interprets raw workflow JSON at runtime.
-- **First-class plugin SDK.** Every node is a plugin. `flowforge-sdk` exposes
+- **First-class plugin SDK.** Every node is a plugin. The FlowOS SDK exposes
   `BaseNode`, `NodeContext`, and a full `NodeManifest`; plugins are discovered via
   Python entry points — third-party plugins require zero core modifications.
 - **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
   in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
 - **Resilience built in.** Checkpointing, execution replay, and resume-from-failure come
   with the engine, alongside retry policies, timeouts, and cancellation.
+
+## Architecture
+
+FlowOS is built as a layered system with strict dependency rules: the domain layer
+has no framework imports, the application layer speaks only to ports, and every
+adapter is swappable.
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                          Presentation                             │
+│        REST API · WebSockets · Webhooks · Management UI            │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │
+┌───────────────────────────────▼────────────────────────────────────┐
+│                          Application                               │
+│        workflow orchestration · plugin lifecycle · auth · RBAC      │
+└───────────────────────┬───────────────────────┬────────────────────┘
+                        │                       │
+          ┌─────────────▼───────────┐  ┌────────▼─────────────────┐
+          │         Domain          │  │         Ports             │
+          │  workflow · nodes ·     │  │  JobQueue · Credentials · │
+          │  graph · policies ·     │  │  PluginHost · Stores      │
+          │  capabilities · RBAC    │  │                            │
+          └─────────────▲───────────┘  └────────▲─────────────────┘
+                        │                       │
+┌───────────────────────▼───────────────────────▼────────────────────┐
+│                        Infrastructure                               │
+│   SQLAlchemy · Redis/ARQ · protocol transport · plugin hosts ·       │
+│   discovery · rate limiting · security                              │
+└────────────────────────────────────────────────────────────────────┘
+```
 
 ## Tech stack
 
@@ -47,9 +84,10 @@ maintainability, extensibility, performance, correctness, and testability.
 ## Repository layout
 
 ```
-flowforge/
+flowos/
 ├── backend/        # Python service — domain, application, infrastructure, presentation
-├── sdk/            # flowforge-sdk — plugin authoring package (zero core deps)
+├── sdk/            # FlowOS SDK — plugin authoring package (zero core deps)
+├── contracts/      # Language-neutral wire contracts for the plugin protocol
 ├── frontend/       # React + TypeScript graph editor and management UI
 ├── docs/           # architecture, database, SDK, engine, API, deployment, developer (Phase 7)
 ├── examples/       # sample workflows and a reference plugin (Phase 7)
@@ -96,6 +134,13 @@ The API is served at `http://localhost:8000` with interactive docs at
 set `FLOWFORGE_ENV`, `FLOWFORGE_DATABASE_URL`, and `FLOWFORGE_REDIS_URL` (see
 `.env.example`) or use `docker compose up --build` for the full PostgreSQL,
 Redis, and production-infrastructure stack.
+
+## Roadmap
+
+The project is organized into phases that each land a coherent slice of the
+platform — from repository skeleton through engine, persistence, API, and a
+management UI. See [ROADMAP.md](ROADMAP.md) for the full plan and the current
+implementation status table above.
 
 ## Documentation
 
