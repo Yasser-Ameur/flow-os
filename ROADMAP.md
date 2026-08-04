@@ -94,7 +94,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Audit logs
 - [x] Rate limiting
 
-**Status:** ⏳ In progress
+**Status:** ✅ Done
 
 ## Phase 6 — Frontend
 

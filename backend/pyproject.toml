@@ -6,13 +6,15 @@ requires-python = ">=3.13"
 dependencies = [
   "fastapi>=0.115,<1",
   "pydantic>=2.10,<3",
-  "pydantic-settings>=2.6,<3",
   "uvicorn[standard]>=0.32,<1",
   "flowforge-sdk",
 ]
 
 [project.entry-points."flowforge.nodes"]
 "core.noop" = "flowforge.infrastructure.nodes.noop:NoopNode"
+
+[tool.uv.sources]
+flowforge-sdk = { workspace = true }
 
 [dependency-groups]
 dev = [

@@ -33,13 +33,16 @@ maintainability, extensibility, performance, correctness, and testability.
 
 | Layer       | Technology                                                                 |
 | ----------- | -------------------------------------------------------------------------- |
-| Backend     | Python 3.13 · FastAPI · asyncio · Pydantic v2 · SQLAlchemy 2 · Alembic     |
-| Queue       | ARQ (job queue) with a `JobQueue` port abstraction                          |
-| Storage     | PostgreSQL · Redis                                                          |
-| Auth        | JWT · OAuth2 · Argon2 · RBAC · Fernet-encrypted secrets                    |
-| Observability | structlog · OpenTelemetry · Prometheus                                   |
-| Frontend    | React · TypeScript · Vite · React Flow · TailwindCSS · Monaco · Zustand     |
+| Backend     | Python 3.13 · FastAPI · asyncio · Pydantic v2                              |
+| Queue       | in-memory `JobQueue` implementation; ARQ-backed queue planned (Phase 4)     |
+| Storage     | in-memory repositories; PostgreSQL · Redis planned (Phase 4)                |
+| Auth        | HMAC-signed bearer tokens · PBKDF2 hashing · RBAC; OAuth2/Argon2/Fernet planned (Phase 4) |
+| Observability | planned (Phase 4): structlog · OpenTelemetry · Prometheus                 |
+| Frontend    | React · TypeScript · Vite · TailwindCSS (scaffold); React Flow · Monaco · Zustand planned (Phase 6) |
 | Tooling     | uv · Ruff · mypy (strict) · pytest (95%+ coverage) · GitHub Actions         |
+
+> Entries marked *planned* land in the phases tracked on [ROADMAP.md](ROADMAP.md);
+> the current codebase is intentionally stdlib-first in the domain layer.
 
 ## Repository layout
 
@@ -48,8 +51,8 @@ flowforge/
 ├── backend/        # Python service — domain, application, infrastructure, presentation
 ├── sdk/            # flowforge-sdk — plugin authoring package (zero core deps)
 ├── frontend/       # React + TypeScript graph editor and management UI
-├── docs/           # architecture, database, SDK, engine, API, deployment, developer
-├── examples/       # sample workflows and a reference plugin
+├── docs/           # architecture, database, SDK, engine, API, deployment, developer (Phase 7)
+├── examples/       # sample workflows and a reference plugin (Phase 7)
 ├── .github/        # GitHub Actions CI/CD
 └── docker-compose.yml
 ```
@@ -63,7 +66,7 @@ flowforge/
 | 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
 | 3     | Compiler, engine, expressions, scheduler, SDK   | ⏳ In progress |
 | 4     | Persistence, queue, auth, observability         | ⬜ Planned |
-| 5     | REST API, WebSockets, webhooks, audit           | ⬜ Planned |
+| 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
 | 6     | Frontend                                        | ⬜ Planned |
 | 7     | Docs, examples, optimization, release           | ⬜ Planned |
 
@@ -94,14 +97,10 @@ wired in with the persistence and queueing phases.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [Database schema](docs/database.md)
-- [Plugin SDK](docs/sdk.md)
-- [Execution engine](docs/engine.md)
-- [Workflow format](docs/workflow.md)
-- [API reference](docs/api.md)
-- [Deployment guide](docs/deployment.md)
-- [Developer guide](docs/developer.md)
+Guides for the architecture, database schema, plugin SDK, execution engine,
+workflow format, API reference, deployment, and developer onboarding are
+written during Phase 7 and will land under `docs/`. The live API reference is
+served at `/docs` when the API is running.
 
 ## Contributing
 

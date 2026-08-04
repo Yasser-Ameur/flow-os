@@ -37,3 +37,28 @@ jobs:
             test -f "$file" || { echo "Missing required file: $file"; exit 1; }
           done
           echo "Repository scaffolding OK."
+
+  quality-gates:
+    name: Quality gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --all-packages
+
+      - name: Lint
+        run: uv run --package flowforge ruff check .
+
+      - name: Format
+        run: uv run --package flowforge ruff format --check .
+
+      - name: Type check
+        run: uv run --package flowforge mypy
+
+      - name: Test with coverage
+        run: uv run --package flowforge pytest --cov --cov-fail-under=95

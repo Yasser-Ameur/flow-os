@@ -108,6 +108,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.
 
+### Changed
+
+- CI now enforces the full quality gate (Ruff lint and format, mypy strict,
+  pytest with 95% coverage) on every push and pull request.
+- Repository hygiene: dropped the unused `pydantic-settings` dependency,
+  removed the orphaned `get_event_bus` provider, aligned `.env.example` with
+  the token secret actually read at startup, and brought the README's layout,
+  status table, and documentation links in line with the roadmap.
+
 ## [0.1.0] - Planned
 
 First public release. Scope and release date to be finalized on the roadmap.
