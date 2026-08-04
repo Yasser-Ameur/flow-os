@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from flowforge.domain.identity import Role
 from flowforge.domain.ids import NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.presentation.api.auth import (
@@ -23,14 +24,15 @@ if TYPE_CHECKING:
 
 
 async def _create_user(
-    client: AsyncClient,
+    app: FastAPI,
     *,
     email: str = "alice@example.com",
-    roles: list[str] | None = None,
+    roles: list[Role] | None = None,
 ) -> None:
-    await client.post(
-        "/auth/users",
-        json={"email": email, "password": "s3cret-password", **({"roles": roles} if roles else {})},
+    await app.state.auth.create_user(
+        email=email,
+        password="s3cret-password",
+        roles=roles or [],
     )
 
 
@@ -55,16 +57,16 @@ def _webhook() -> Workflow:
 
 
 async def test_login_accepted_up_to_limit(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)
+    app, client = api
+    await _create_user(app)
     for _ in range(LOGIN_RATE_LIMIT):
         response = await _login(client)
         assert response.status_code == 200
 
 
 async def test_login_throttled_past_limit(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)
+    app, client = api
+    await _create_user(app)
     for _ in range(LOGIN_RATE_LIMIT):
         await _login(client)
 
@@ -76,8 +78,8 @@ async def test_login_throttled_past_limit(api: tuple[FastAPI, AsyncClient]) -> N
 
 
 async def test_login_throttle_counts_failures_too(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)
+    app, client = api
+    await _create_user(app)
     for _ in range(LOGIN_RATE_LIMIT):
         response = await _login(client, password="wrong-password")
         assert response.status_code == 401
@@ -87,8 +89,8 @@ async def test_login_throttle_counts_failures_too(api: tuple[FastAPI, AsyncClien
 
 
 async def test_rate_limited_login_denial_is_audited(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["admin"])
+    app, client = api
+    await _create_user(app, roles=[Role.ADMIN])
     token = (await _login(client)).json()["token"]
     for _ in range(LOGIN_RATE_LIMIT - 1):
         await _login(client, password="wrong-password")

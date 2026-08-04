@@ -79,9 +79,8 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Fernet-encrypted secret storage
 - [x] JWT (PyJWT) and OAuth2 password-flow authentication, Argon2id password hashing
 - [x] RBAC enforcement (workflow, execution, run, node registry, WebSocket stream)
-- [ ] Admin-seeded user bootstrap: replace the open `POST /auth/users` with a
-  first-account bootstrap flow and protect subsequent user creation behind
-  admin permissions
+- [x] Admin-seeded user bootstrap (`POST /auth/bootstrap` seeds the admin
+  account; `POST /auth/users` is protected behind `user.manage`)
 - [ ] structlog, Prometheus, OpenTelemetry
 
 **Status:** ⏳ In progress

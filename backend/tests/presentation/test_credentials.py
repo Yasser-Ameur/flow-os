@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from flowforge.domain.identity import Role
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from httpx import AsyncClient
 
-from uuid import uuid4
-
 
 async def _create_user(
-    client: AsyncClient,
+    app: FastAPI,
     *,
     email: str = "alice@example.com",
-    roles: list[str] | None = None,
+    roles: list[Role] | None = None,
 ) -> None:
-    await client.post(
-        "/auth/users",
-        json={"email": email, "password": "s3cret-password", **({"roles": roles} if roles else {})},
+    await app.state.auth.create_user(
+        email=email,
+        password="s3cret-password",
+        roles=roles or [],
     )
 
 
@@ -52,8 +54,8 @@ async def _create_credential(
 async def test_operator_can_create_and_read_masked_credential(
     api: tuple[FastAPI, AsyncClient],
 ) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
 
     created = await _create_credential(client, token)
@@ -74,8 +76,8 @@ async def test_operator_can_create_and_read_masked_credential(
 
 
 async def test_credential_list_is_summaries(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
     await _create_credential(client, token)
     await _create_credential(client, token, name="slack", payload={"key": "k"})
@@ -91,8 +93,8 @@ async def test_credential_list_is_summaries(api: tuple[FastAPI, AsyncClient]) ->
 async def test_credential_create_validates_payload(
     api: tuple[FastAPI, AsyncClient],
 ) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
 
     empty = await client.post(
@@ -105,8 +107,8 @@ async def test_credential_create_validates_payload(
 
 
 async def test_credential_get_missing_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
 
     response = await client.get(
@@ -118,8 +120,8 @@ async def test_credential_get_missing_returns_404(api: tuple[FastAPI, AsyncClien
 
 
 async def test_operator_can_delete_credential(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
     created = await _create_credential(client, token)
     credential_id = created.json()["credential_id"]
@@ -138,8 +140,8 @@ async def test_operator_can_delete_credential(api: tuple[FastAPI, AsyncClient]) 
 
 
 async def test_credential_delete_missing_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
 
     response = await client.delete(
@@ -159,8 +161,8 @@ async def test_credentials_require_authentication(api: tuple[FastAPI, AsyncClien
 
 
 async def test_viewer_cannot_read_credentials(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)  # viewer lacks credential.read
+    app, client = api
+    await _create_user(app)  # viewer lacks credential.read
     token = await _token(client)
 
     response = await client.get("/credentials", headers={"Authorization": f"Bearer {token}"})
@@ -170,8 +172,8 @@ async def test_viewer_cannot_read_credentials(api: tuple[FastAPI, AsyncClient]) 
 
 
 async def test_viewer_cannot_write_credentials(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)  # viewer lacks credential.write
+    app, client = api
+    await _create_user(app)  # viewer lacks credential.write
     token = await _token(client)
 
     response = await _create_credential(client, token)
@@ -181,8 +183,8 @@ async def test_viewer_cannot_write_credentials(api: tuple[FastAPI, AsyncClient])
 
 
 async def test_credential_changes_are_audited(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["operator"])
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
     token = await _token(client)
     created = await _create_credential(client, token)
     credential_id = created.json()["credential_id"]

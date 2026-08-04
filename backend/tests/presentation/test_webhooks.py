@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.execution import ExecutionStatus
+from flowforge.domain.identity import Role
 from flowforge.domain.ids import NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
@@ -198,7 +199,7 @@ async def test_webhook_end_to_end_records_execution_and_audit() -> None:
     audit = await client.get(
         "/audit",
         params={"action": "webhook.trigger"},
-        headers={"Authorization": f"Bearer {await _admin_token(client)}"},
+        headers={"Authorization": f"Bearer {await _admin_token(app)}"},
     )
     entries = audit.json()
     assert any(
@@ -207,13 +208,11 @@ async def test_webhook_end_to_end_records_execution_and_audit() -> None:
     )
 
 
-async def _admin_token(client: AsyncClient) -> str:
-    await client.post(
-        "/auth/users",
-        json={"email": "admin@example.com", "password": "s3cret-password", "roles": ["admin"]},
+async def _admin_token(app: FastAPI) -> str:
+    auth = app.state.auth
+    user = await auth.create_user(
+        email="admin@example.com",
+        password="s3cret-password",
+        roles=[Role.ADMIN],
     )
-    login = await client.post(
-        "/auth/login",
-        json={"email": "admin@example.com", "password": "s3cret-password"},
-    )
-    return login.json()["token"]
+    return auth.issue_token(user_id=user.id)

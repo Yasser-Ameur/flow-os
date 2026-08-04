@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from flowforge.domain.audit import AuditAction
+from flowforge.domain.identity import Role
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -16,14 +17,15 @@ AUDITOR = "viewer"
 
 
 async def _create_user(
-    client: AsyncClient,
+    app: FastAPI,
     *,
     email: str = "alice@example.com",
-    roles: list[str] | None = None,
+    roles: list[Role] | None = None,
 ) -> None:
-    await client.post(
-        "/auth/users",
-        json={"email": email, "password": "s3cret-password", **({"roles": roles} if roles else {})},
+    await app.state.auth.create_user(
+        email=email,
+        password="s3cret-password",
+        roles=roles or [],
     )
 
 
@@ -49,8 +51,8 @@ async def _get_audit(
 
 
 async def test_audit_requires_permission(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)  # default role: viewer (no audit.read)
+    app, client = api
+    await _create_user(app)  # default role: viewer (no audit.read)
     token = await _token(client)
 
     response = await _get_audit(client, token)
@@ -69,7 +71,7 @@ async def test_audit_requires_authentication(api: tuple[FastAPI, AsyncClient]) -
 
 async def test_admin_lists_audit_entries(api: tuple[FastAPI, AsyncClient]) -> None:
     app, client = api
-    await _create_user(client, roles=["admin"])
+    await _create_user(app, roles=[Role.ADMIN])
     token = await _token(client)
     audit: AuditService = app.state.audit
     actor = await audit.record(
@@ -93,7 +95,7 @@ async def test_admin_lists_audit_entries(api: tuple[FastAPI, AsyncClient]) -> No
 
 async def test_audit_filters_by_action(api: tuple[FastAPI, AsyncClient]) -> None:
     app, client = api
-    await _create_user(client, roles=["admin"])
+    await _create_user(app, roles=[Role.ADMIN])
     token = await _token(client)
     audit: AuditService = app.state.audit
     await audit.record(action=AuditAction.WORKFLOW_DELETE, resource_type="workflow")
@@ -109,7 +111,7 @@ async def test_audit_filters_by_action(api: tuple[FastAPI, AsyncClient]) -> None
 
 async def test_audit_filters_by_resource_type(api: tuple[FastAPI, AsyncClient]) -> None:
     app, client = api
-    await _create_user(client, roles=["admin"])
+    await _create_user(app, roles=[Role.ADMIN])
     token = await _token(client)
     audit: AuditService = app.state.audit
     await audit.record(action=AuditAction.WORKFLOW_CREATE, resource_type="workflow")
@@ -124,8 +126,8 @@ async def test_audit_filters_by_resource_type(api: tuple[FastAPI, AsyncClient]) 
 
 
 async def test_login_records_success_and_failure(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client, roles=["admin"])
+    app, client = api
+    await _create_user(app, roles=[Role.ADMIN])
     await client.post(
         "/auth/login",
         json={"email": "alice@example.com", "password": "wrong-password"},
@@ -141,10 +143,10 @@ async def test_login_records_success_and_failure(api: tuple[FastAPI, AsyncClient
 
 
 async def test_denied_request_is_recorded(api: tuple[FastAPI, AsyncClient]) -> None:
-    _, client = api
-    await _create_user(client)  # viewer cannot manage users
+    app, client = api
+    await _create_user(app)  # viewer cannot manage users
     viewer_token = await _token(client)
-    await _create_user(client, email="bob@example.com", roles=["admin"])
+    await _create_user(app, email="bob@example.com", roles=[Role.ADMIN])
     admin_token = await _token(client, email="bob@example.com")
 
     denied = await client.get("/auth/users", headers={"Authorization": f"Bearer {viewer_token}"})

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Admin-seeded user bootstrap.
+  - `POST /auth/bootstrap` seeds the first account, which is granted the
+    `admin` role. It only succeeds while the deployment has no accounts
+    (`409` otherwise), so it cannot be replayed to escalate privileges.
+  - `POST /auth/users` now requires the `user.manage` permission, so further
+    accounts are created by an admin instead of anonymously.
+
 - RBAC enforcement across the API.
   - Workflow endpoints are gated by permission: `WORKFLOW_READ` (list/get),
     `WORKFLOW_WRITE` (create), `WORKFLOW_DELETE` (delete), and `EXECUTION_READ`
@@ -18,8 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The WebSocket execution stream now authenticates the bearer token and
     requires `EXECUTION_READ`; unauthenticated or unauthorized connections are
     rejected with a policy-violation close code.
-  - `POST /auth/users` stays open so the first account can always be created;
-    admin-seeded bootstrap hardening is tracked on the roadmap.
 
 - JWT/OAuth2 authentication hardening.
   - Passwords are hashed with Argon2id via `argon2-cffi`

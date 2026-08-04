@@ -164,11 +164,18 @@ class LoginRequest(BaseModel):
 
 
 class UserCreate(BaseModel):
-    """Payload for creating a user account."""
+    """Payload for creating a user account (admin-only endpoint)."""
 
     email: str
     password: str = Field(min_length=8)
     roles: list[Role] = Field(default_factory=list)
+
+
+class BootstrapRequest(BaseModel):
+    """Payload for seeding the first account on an empty deployment."""
+
+    email: str
+    password: str = Field(min_length=8)
 
 
 class UserRead(BaseModel):

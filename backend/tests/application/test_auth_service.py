@@ -72,6 +72,15 @@ async def test_create_user_rejects_duplicate_email() -> None:
         await service.create_user(email="a@b.com", password="s3cret-password")
 
 
+async def test_has_users_reports_empty_then_populated() -> None:
+    service = _service()
+    assert await service.has_users() is False
+
+    await service.create_user(email="a@b.com", password="s3cret-password")
+
+    assert await service.has_users() is True
+
+
 async def test_user_from_token_rejects_garbage() -> None:
     service = _service()
 

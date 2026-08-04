@@ -103,6 +103,14 @@ class AuthService:
             raise AuthenticationError("account is deactivated")
         return user
 
+    async def has_users(self) -> bool:
+        """Return ``True`` when at least one account exists.
+
+        The bootstrap flow uses this to keep ``POST /auth/users`` admin-only:
+        the first account is created through ``POST /auth/bootstrap`` instead.
+        """
+        return bool(await self._users.list())
+
     async def list_users(self) -> Sequence[User]:
         """Return every stored user, in insertion order."""
         return await self._users.list()
