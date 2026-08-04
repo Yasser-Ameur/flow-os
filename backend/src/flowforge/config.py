@@ -31,12 +31,15 @@ class Settings:
             for SQL-backed local runs.
         redis_url: ``redis://`` URL backing the ARQ job queue.
         token_secret: HMAC signing secret for bearer tokens.
+        secret_encryption_key: Base64 Fernet key used to encrypt credential
+            payloads at rest. Required in non-development environments.
     """
 
     env: str = ENV_DEVELOPMENT
     database_url: str | None = None
     redis_url: str | None = None
     token_secret: str = DEFAULT_TOKEN_SECRET
+    secret_encryption_key: str | None = None
 
     @property
     def use_production_infrastructure(self) -> bool:
@@ -55,6 +58,7 @@ class Settings:
             database_url=env_value("DATABASE_URL"),
             redis_url=env_value("REDIS_URL"),
             token_secret=env_value("TOKEN_SECRET") or DEFAULT_TOKEN_SECRET,
+            secret_encryption_key=env_value("SECRET_ENCRYPTION_KEY"),
         )
 
 

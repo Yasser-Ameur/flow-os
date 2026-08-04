@@ -76,7 +76,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
   `UserRepository`, `CredentialRepository`, `AuditLogRepository`) — in-memory
   and SQL-backed
 - [x] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
-- [ ] Fernet-encrypted secret storage
+- [x] Fernet-encrypted secret storage
 - [ ] JWT and OAuth2 authentication
 - [ ] RBAC enforcement
 - [ ] structlog, Prometheus, OpenTelemetry

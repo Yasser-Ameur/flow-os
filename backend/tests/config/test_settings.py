@@ -12,6 +12,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     )
     monkeypatch.setenv("FLOWOS_REDIS_URL", "redis://redis:6379/0")
     monkeypatch.setenv("FLOWOS_TOKEN_SECRET", "top-secret")
+    monkeypatch.setenv("FLOWOS_SECRET_ENCRYPTION_KEY", "dev-key")
 
     settings = Settings.from_env()
 
@@ -19,6 +20,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     assert settings.database_url == "postgresql+asyncpg://flowos:flowos@postgres:5432/flowos"
     assert settings.redis_url == "redis://redis:6379/0"
     assert settings.token_secret == "top-secret"
+    assert settings.secret_encryption_key == "dev-key"
     assert settings.use_production_infrastructure
 
 
@@ -49,7 +51,7 @@ def test_from_env_prefers_new_names_over_legacy(monkeypatch: object) -> None:
 
 
 def test_from_env_defaults_to_development(monkeypatch: object) -> None:
-    for name in ("ENV", "DATABASE_URL", "REDIS_URL", "TOKEN_SECRET"):
+    for name in ("ENV", "DATABASE_URL", "REDIS_URL", "TOKEN_SECRET", "SECRET_ENCRYPTION_KEY"):
         monkeypatch.delenv(f"FLOWOS_{name}", raising=False)
         monkeypatch.delenv(f"FLOWFORGE_{name}", raising=False)
 
@@ -59,6 +61,7 @@ def test_from_env_defaults_to_development(monkeypatch: object) -> None:
     assert settings.database_url is None
     assert settings.redis_url is None
     assert settings.token_secret == "dev-secret-change-me"
+    assert settings.secret_encryption_key is None
     assert settings.use_production_infrastructure is False
 
 

@@ -38,6 +38,8 @@ from flowforge.infrastructure.repositories import (
 from flowforge.presentation.main import create_app
 from flowforge_sdk import NodeContext, NodeResult
 
+ENCRYPTION_KEY = "4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M="
+
 
 def _workflow() -> Workflow:
     node = Node(id=NodeId("a"), node_type="a", name="start")
@@ -71,6 +73,7 @@ def test_production_settings_wire_sql_repositories_and_arq_queue() -> None:
             env="production",
             database_url="sqlite+aiosqlite://",
             redis_url="redis://localhost:6379/0",
+            secret_encryption_key=ENCRYPTION_KEY,
         )
     )
 
@@ -90,6 +93,17 @@ def test_production_settings_require_database_url() -> None:
 def test_production_settings_require_redis_url() -> None:
     with pytest.raises(ValueError, match="FLOWOS_REDIS_URL"):
         create_app(settings=Settings(env="production", database_url="sqlite+aiosqlite://"))
+
+
+def test_production_settings_require_encryption_key() -> None:
+    with pytest.raises(ValueError, match="FLOWOS_SECRET_ENCRYPTION_KEY"):
+        create_app(
+            settings=Settings(
+                env="production",
+                database_url="sqlite+aiosqlite://",
+                redis_url="redis://localhost:6379/0",
+            )
+        )
 
 
 def test_development_settings_keep_in_memory_defaults() -> None:
@@ -118,6 +132,7 @@ async def test_production_lifespan_owns_and_closes_queue() -> None:
             env="production",
             database_url="sqlite+aiosqlite://",
             redis_url="redis://localhost:6379/0",
+            secret_encryption_key=ENCRYPTION_KEY,
         )
     )
 
@@ -139,7 +154,12 @@ async def test_production_app_runs_workflow_end_to_end(tmp_path: object) -> None
     queue = ArqJobQueue(redis)
 
     app = create_app(
-        settings=Settings(env="production", database_url=url, redis_url="redis://localhost:6379/0"),
+        settings=Settings(
+            env="production",
+            database_url=url,
+            redis_url="redis://localhost:6379/0",
+            secret_encryption_key=ENCRYPTION_KEY,
+        ),
         queue=queue,
         registry=NoopRegistry(),
     )

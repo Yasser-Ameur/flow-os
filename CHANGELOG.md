@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fernet-encrypted secret storage: credential payloads are encrypted at rest
+  in the SQL adapter with a `FernetSecretCipher` keyed by
+  `FLOWOS_SECRET_ENCRYPTION_KEY`, so plaintext never reaches the database.
+  The key is required in non-development environments, reads fail closed when
+  the key does not match or the ciphertext was tampered with, and responses
+  stay masked at the API boundary.
+
 - Repository scaffolding and documentation.
   - MIT license, README, contributing guide, code of conduct, security policy,
     changelog, and roadmap.

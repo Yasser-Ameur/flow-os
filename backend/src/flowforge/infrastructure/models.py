@@ -68,7 +68,7 @@ class UserRow(Base):
 
 
 class CredentialRow(Base):
-    """A stored credential; the payload is secret material kept verbatim."""
+    """A stored credential; the payload is an encrypted envelope at rest."""
 
     __tablename__ = "credentials"
 

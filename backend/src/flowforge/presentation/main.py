@@ -44,6 +44,7 @@ from flowforge.infrastructure.repositories import (
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
 )
+from flowforge.infrastructure.secrets import FernetSecretCipher
 from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
 from flowforge.presentation.api.audit import router as audit_router
 from flowforge.presentation.api.auth import router as auth_router
@@ -73,7 +74,7 @@ WORKER_POLL_INTERVAL_SECONDS = 0.05
 
 
 class _ProductionResources:
-    """Owns the database engine and Redis pool of the production wiring.
+    """Owns the database engine, Redis pool, and secret cipher of the production wiring.
 
     The engine and connection pool are constructed eagerly but neither connects
     until first use, so the application can be assembled synchronously; both
@@ -88,8 +89,13 @@ class _ProductionResources:
             raise ValueError("FLOWOS_DATABASE_URL is required in a non-development environment")
         if not redis_url:
             raise ValueError("FLOWOS_REDIS_URL is required in a non-development environment")
+        if not settings.secret_encryption_key:
+            raise ValueError(
+                "FLOWOS_SECRET_ENCRYPTION_KEY is required in a non-development environment"
+            )
         self._engine = create_engine(database_url)
         self.session_factory = create_session_factory(self._engine)
+        self.secret_cipher = FernetSecretCipher(settings.secret_encryption_key)
         self._redis: ArqRedis | None = None
         if queue is None:
             self._redis = ArqRedis(pool_or_conn=ConnectionPool.from_url(redis_url))
@@ -156,7 +162,7 @@ def create_app(
         execution_repository = executions or SqlExecutionRepository(session_factory)
         user_repository = SqlUserRepository(session_factory)
         audit_log = SqlAuditLogRepository(session_factory)
-        credential_repository = SqlCredentialRepository(session_factory)
+        credential_repository = SqlCredentialRepository(session_factory, resources.secret_cipher)
         job_queue = resources.queue
     else:
         workflow_repository = workflows or InMemoryWorkflowRepository()

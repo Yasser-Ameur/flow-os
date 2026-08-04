@@ -39,6 +39,7 @@ services:
       FLOWOS_ENV: production
       FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@postgres:5432/flowos
       FLOWOS_REDIS_URL: redis://redis:6379/0
+      FLOWOS_SECRET_ENCRYPTION_KEY: 4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M=
     ports:
       - "8000:8000"
     depends_on:

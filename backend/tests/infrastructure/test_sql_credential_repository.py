@@ -2,8 +2,9 @@
 
 The port contract mirrors ``test_repositories.py`` while asserting value
 equality (the SQL adapter rebuilds fresh domain objects instead of returning
-stored references). Payload values are persisted verbatim and never masked
-here — masking belongs to the API boundary.
+stored references). Payloads are encrypted at rest with a
+:class:`FernetSecretCipher`, so the row never contains plaintext and reading
+fails closed when the decryption key does not match.
 """
 
 from __future__ import annotations
@@ -16,22 +17,37 @@ import pytest
 
 from flowforge.domain.credentials import Credential, CredentialType
 from flowforge.domain.ids import CredentialId
+from flowforge.infrastructure.models import CredentialRow
 from flowforge.infrastructure.persistence import SqlCredentialRepository
+from flowforge.infrastructure.secrets import (
+    CIPHERTEXT_FIELD,
+    FernetSecretCipher,
+    SecretEncryptionError,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+KEY = "4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M="
+OTHER_KEY = "MOwZkkuCjY_7etbaVuyKQpGyp3bRJW76D2pHUvceMRA="
+
+
+@pytest.fixture
+def cipher() -> FernetSecretCipher:
+    return FernetSecretCipher(KEY)
 
 
 def _credential(
     *,
     name: str = "github",
+    payload: dict[str, str] | None = None,
     created_at: datetime = datetime(2026, 1, 1, tzinfo=UTC),
 ) -> Credential:
     return Credential(
         credential_id=CredentialId(uuid4()),
         name=name,
         credential_type=CredentialType.BEARER,
-        payload={"token": "s3cret"},
+        payload=payload if payload is not None else {"token": "s3cret"},
         created_at=created_at,
         updated_at=created_at,
     )
@@ -39,8 +55,9 @@ def _credential(
 
 async def test_credential_save_and_get_roundtrip(
     session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
 ) -> None:
-    repo = SqlCredentialRepository(session_factory)
+    repo = SqlCredentialRepository(session_factory, cipher)
     credential = _credential()
 
     await repo.save(credential)
@@ -50,8 +67,9 @@ async def test_credential_save_and_get_roundtrip(
 
 async def test_credential_get_missing_raises_key_error(
     session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
 ) -> None:
-    repo = SqlCredentialRepository(session_factory)
+    repo = SqlCredentialRepository(session_factory, cipher)
 
     with pytest.raises(KeyError):
         await repo.get(CredentialId(uuid4()))
@@ -59,8 +77,9 @@ async def test_credential_get_missing_raises_key_error(
 
 async def test_credential_save_replaces_by_id(
     session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
 ) -> None:
-    repo = SqlCredentialRepository(session_factory)
+    repo = SqlCredentialRepository(session_factory, cipher)
     credential = _credential()
     replacement = Credential(
         credential_id=credential.credential_id,
@@ -81,8 +100,9 @@ async def test_credential_save_replaces_by_id(
 
 async def test_credential_delete_removes_and_missing_raises(
     session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
 ) -> None:
-    repo = SqlCredentialRepository(session_factory)
+    repo = SqlCredentialRepository(session_factory, cipher)
     credential = _credential()
     await repo.save(credential)
 
@@ -95,8 +115,9 @@ async def test_credential_delete_removes_and_missing_raises(
 
 async def test_credential_list_returns_creation_order(
     session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
 ) -> None:
-    repo = SqlCredentialRepository(session_factory)
+    repo = SqlCredentialRepository(session_factory, cipher)
     first = _credential(name="github")
     second = _credential(
         name="slack",
@@ -106,3 +127,35 @@ async def test_credential_list_returns_creation_order(
     await repo.save(second)
 
     assert await repo.list() == (first, second)
+
+
+async def test_credential_payload_is_encrypted_at_rest(
+    session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
+) -> None:
+    repo = SqlCredentialRepository(session_factory, cipher)
+    credential = _credential(payload={"token": "s3cret-value"})
+    await repo.save(credential)
+
+    async with session_factory() as session:
+        row = await session.get(CredentialRow, credential.credential_id)
+
+    assert row is not None
+    assert row.payload != {"token": "s3cret-value"}
+    assert CIPHERTEXT_FIELD in row.payload
+    assert all("s3cret-value" not in str(value) for value in row.payload.values())
+    assert cipher.decrypt_payload(row.payload) == {"token": "s3cret-value"}
+
+
+async def test_credential_read_fails_closed_with_wrong_key(
+    session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
+) -> None:
+    repo = SqlCredentialRepository(session_factory, cipher)
+    credential = _credential()
+    await repo.save(credential)
+
+    wrong_key_repo = SqlCredentialRepository(session_factory, FernetSecretCipher(OTHER_KEY))
+
+    with pytest.raises(SecretEncryptionError):
+        await wrong_key_repo.get(credential.credential_id)
