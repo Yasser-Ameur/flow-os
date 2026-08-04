@@ -9,6 +9,7 @@ resolution-markers = [
 [manifest]
 members = [
     "flowforge",
+    "flowforge-contracts",
     "flowforge-sdk",
 ]
 
@@ -233,6 +234,7 @@ dependencies = [
     { name = "arq" },
     { name = "asyncpg" },
     { name = "fastapi" },
+    { name = "flowforge-contracts" },
     { name = "flowforge-sdk" },
     { name = "pydantic" },
     { name = "redis" },
@@ -258,6 +260,7 @@ requires-dist = [
     { name = "arq", specifier = ">=0.28.0" },
     { name = "asyncpg", specifier = ">=0.29,<1" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "flowforge-contracts", editable = "contracts" },
     { name = "flowforge-sdk", editable = "sdk" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "redis", specifier = ">=5.3.1" },
@@ -275,6 +278,11 @@ dev = [
     { name = "pytest-cov", specifier = ">=6,<7" },
     { name = "ruff", specifier = ">=0.9,<1" },
 ]
+
+[[package]]
+name = "flowforge-contracts"
+version = "0.1.0"
+source = { editable = "contracts" }
 
 [[package]]
 name = "flowforge-sdk"

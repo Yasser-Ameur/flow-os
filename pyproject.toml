@@ -1,10 +1,10 @@
 [tool.uv.workspace]
-members = ["backend", "sdk"]
+members = ["backend", "sdk", "contracts"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-src = ["backend/src", "sdk/src", "backend/tests"]
+src = ["backend/src", "sdk/src", "contracts/src", "backend/tests"]
 extend-exclude = [
   "frontend",
   "docs",
@@ -50,7 +50,7 @@ extend-immutable-calls = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["flowforge", "flowforge_sdk"]
+known-first-party = ["flowforge", "flowforge_sdk", "flowforge_contracts"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -58,7 +58,7 @@ indent-style = "space"
 
 [tool.mypy]
 python_version = "3.13"
-files = ["backend/src", "sdk/src"]
+files = ["backend/src", "sdk/src", "contracts/src"]
 strict = true
 plugins = ["pydantic.mypy"]
 warn_unused_configs = true
@@ -66,7 +66,7 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests", "sdk/tests"]
+testpaths = ["backend/tests", "sdk/tests", "contracts/tests"]
 asyncio_mode = "auto"
 addopts = "-ra --strict-markers"
 markers = [
@@ -74,7 +74,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["backend/src/flowforge"]
+source = ["backend/src/flowforge", "contracts/src/flowforge_contracts"]
 omit = ["*/tests/*"]
 
 [tool.coverage.report]

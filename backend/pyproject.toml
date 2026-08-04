@@ -8,6 +8,7 @@ dependencies = [
   "pydantic>=2.10,<3",
   "uvicorn[standard]>=0.32,<1",
   "flowforge-sdk",
+  "flowforge-contracts",
   "sqlalchemy>=2.0,<3",
   "aiosqlite>=0.20,<1",
   "asyncpg>=0.29,<1",
@@ -21,6 +22,7 @@ dependencies = [
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }
+flowforge-contracts = { workspace = true }
 
 [dependency-groups]
 dev = [
