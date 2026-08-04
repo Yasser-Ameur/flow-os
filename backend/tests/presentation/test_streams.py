@@ -206,6 +206,34 @@ def test_stream_requires_authentication() -> None:
             ws.receive_json()
 
 
+def test_stream_accepts_token_query_parameter() -> None:
+    app = _app()
+    state = _state()
+    asyncio.run(app.state.executions.save(state))
+    token = _token(app, roles=[Role.ADMIN])
+
+    with TestClient(app) as client, client.websocket_connect(
+        f"/ws/executions/{state.execution_id}?token={token}"
+    ) as ws:
+        frame = ws.receive_json()
+
+    assert frame["type"] == "snapshot"
+    assert frame["state"]["execution_id"] == str(state.execution_id)
+
+
+def test_stream_rejects_invalid_token_query_parameter() -> None:
+    app = _app()
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(f"/ws/executions/{uuid4()}?token=not.a.token") as ws,
+    ):
+        frame = ws.receive_json()
+        assert frame == {"type": "error", "message": "invalid or expired token"}
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
 def test_stream_rejects_invalid_token() -> None:
     app = _app()
 

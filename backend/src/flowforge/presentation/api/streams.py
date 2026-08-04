@@ -112,10 +112,15 @@ def _bearer_token(authorization: str | None) -> str | None:
 async def _authorize(websocket: WebSocket) -> bool:
     """Authenticate the websocket and require ``execution.read``.
 
+    The token is read from the ``Authorization: Bearer`` header first, then
+    from the ``token`` query parameter. Browsers cannot attach request headers
+    to a WebSocket, so the query parameter is the standard way for a web
+    frontend to authenticate the stream.
+
     Sends an error frame before returning ``False`` so callers can close with
     code ``1008`` (policy violation) after the connection is accepted.
     """
-    token = _bearer_token(websocket.headers.get("authorization"))
+    token = _bearer_token(websocket.headers.get("authorization")) or websocket.query_params.get("token")
     if token is None:
         await websocket.send_json({"type": "error", "message": "missing bearer token"})
         return False
