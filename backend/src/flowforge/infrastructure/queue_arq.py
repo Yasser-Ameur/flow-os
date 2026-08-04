@@ -25,7 +25,7 @@ from redis.exceptions import WatchError
 
 from flowforge.application.ports import Job
 
-FUNCTION = "flowforge.execute_workflow"
+FUNCTION = "flowos.execute_workflow"
 
 CLAIM_BATCH = 100
 
