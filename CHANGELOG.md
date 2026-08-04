@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- JWT/OAuth2 authentication hardening.
+  - Passwords are hashed with Argon2id via `argon2-cffi`
+    (`Argon2PasswordHasher`), replacing PBKDF2. Legacy `pbkdf2$` hashes keep
+    verifying so existing accounts upgrade in place; the hasher accepts
+    cost-tuning parameters for tests and memory-constrained deployments.
+  - Bearer tokens are standard HS256 JWTs issued through PyJWT
+    (`JwtTokenService`) with allow-listed algorithms and required
+    `exp`/`sub` claims. Tokens signed by the previous stdlib service keep
+    verifying because both produce standard HS256 JWTs with the same key.
+  - `POST /auth/token` implements the OAuth2 password flow
+    (`OAuth2PasswordRequestForm`), and `get_current_user` now reads the
+    `Authorization` header through `OAuth2PasswordBearer`, so the interactive
+    API docs can sign in. Failed and successful logins stay rate-limited and
+    audited as before.
+  - The default development token secret was strengthened to meet PyJWT's
+    32-byte key-length guidance for HS256.
+
 - Fernet-encrypted secret storage: credential payloads are encrypted at rest
   in the SQL adapter with a `FernetSecretCipher` keyed by
   `FLOWOS_SECRET_ENCRYPTION_KEY`, so plaintext never reaches the database.

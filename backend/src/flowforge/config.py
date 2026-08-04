@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 ENV_DEVELOPMENT = "development"
 
-DEFAULT_TOKEN_SECRET = "dev-secret-change-me"
+DEFAULT_TOKEN_SECRET = "dev-secret-change-me-0123456789abcdef"
 
 
 @dataclass(frozen=True, slots=True)

@@ -77,7 +77,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
   and SQL-backed
 - [x] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
 - [x] Fernet-encrypted secret storage
-- [ ] JWT and OAuth2 authentication
+- [x] JWT (PyJWT) and OAuth2 password-flow authentication, Argon2id password hashing
 - [ ] RBAC enforcement
 - [ ] structlog, Prometheus, OpenTelemetry
 

@@ -74,7 +74,7 @@ adapter is swappable.
 | Backend     | Python 3.13 · FastAPI · asyncio · Pydantic v2                              |
 | Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
 | Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
-| Auth        | HMAC-signed bearer tokens · PBKDF2 hashing · RBAC; OAuth2/Argon2/Fernet planned (Phase 4) |
+| Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |
 | Observability | planned (Phase 4): structlog · OpenTelemetry · Prometheus                 |
 | Frontend    | React · TypeScript · Vite · TailwindCSS (scaffold); React Flow · Monaco · Zustand planned (Phase 6) |
 | Tooling     | uv · Ruff · mypy (strict) · pytest (95%+ coverage) · GitHub Actions         |

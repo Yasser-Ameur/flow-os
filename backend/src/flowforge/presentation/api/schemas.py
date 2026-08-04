@@ -185,3 +185,10 @@ class TokenRead(BaseModel):
     token: str
     token_type: Literal["bearer"] = "bearer"
     user: UserRead
+
+
+class OAuth2TokenRead(BaseModel):
+    """The OAuth2 password-flow token response."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"

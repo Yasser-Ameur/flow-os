@@ -13,7 +13,8 @@ annotation.
 from collections.abc import Awaitable, Callable
 from typing import cast
 
-from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import OAuth2PasswordBearer
 
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
@@ -27,6 +28,8 @@ from flowforge.application.ports import (
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditOutcome
 from flowforge.domain.identity import Permission, User
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
 def get_workflow_repository(request: Request) -> WorkflowRepository:
@@ -70,22 +73,20 @@ def get_rate_limiter(request: Request) -> RateLimiter:
 
 
 async def get_current_user(
-    authorization: str | None = Header(default=None),
+    token: str = Depends(oauth2_scheme),
     auth: AuthService = Depends(get_auth_service),
 ) -> User:
-    """Resolve the ``Authorization`` header to an authenticated user.
+    """Resolve the presented bearer token to an authenticated user.
+
+    The OAuth2 password-bearer scheme extracts the ``Authorization: Bearer``
+    header and answers missing credentials with a ``401`` plus a
+    ``WWW-Authenticate`` header. A present but invalid token is rejected
+    here.
 
     Raises:
-        HTTPException: 401 when the header is missing or the token does not
-            resolve to a current, active user.
+        HTTPException: 401 when the token is absent or does not resolve to a
+            current, active user.
     """
-    if authorization is None or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="missing or invalid token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    token = authorization.removeprefix("Bearer ").strip()
     try:
         return await auth.user_from_token(token)
     except AuthenticationError:

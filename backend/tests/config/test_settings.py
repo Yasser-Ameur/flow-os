@@ -60,7 +60,7 @@ def test_from_env_defaults_to_development(monkeypatch: object) -> None:
     assert settings.env == ENV_DEVELOPMENT
     assert settings.database_url is None
     assert settings.redis_url is None
-    assert settings.token_secret == "dev-secret-change-me"
+    assert settings.token_secret == "dev-secret-change-me-0123456789abcdef"
     assert settings.secret_encryption_key is None
     assert settings.use_production_infrastructure is False
 

@@ -45,7 +45,7 @@ from flowforge.infrastructure.repositories import (
     InMemoryWorkflowRepository,
 )
 from flowforge.infrastructure.secrets import FernetSecretCipher
-from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
+from flowforge.infrastructure.security import Argon2PasswordHasher, JwtTokenService
 from flowforge.presentation.api.audit import router as audit_router
 from flowforge.presentation.api.auth import router as auth_router
 from flowforge.presentation.api.credentials import router as credentials_router
@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         ExecutionRepository,
         JobQueue,
         NodeRegistry,
+        PasswordHasher,
         UserRepository,
         WorkflowRepository,
     )
@@ -119,6 +120,7 @@ def create_app(
     queue: JobQueue | None = None,
     start_worker: bool = False,
     settings: Settings | None = None,
+    hasher: PasswordHasher | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -140,6 +142,9 @@ def create_app(
         settings: Runtime settings; defaults to :meth:`Settings.from_env`.
             Non-development settings select the SQLAlchemy repositories and
             the ARQ-backed queue.
+        hasher: Password hasher; defaults to :class:`Argon2PasswordHasher`.
+            Tests and memory-constrained deployments can supply a tuned
+            instance.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
@@ -180,8 +185,8 @@ def create_app(
     )
     auth_service = AuthService(
         users=user_repository,
-        hasher=Pbkdf2PasswordHasher(),
-        tokens=HmacTokenService(secret=settings.token_secret),
+        hasher=hasher or Argon2PasswordHasher(),
+        tokens=JwtTokenService(secret=settings.token_secret),
     )
     audit_service = AuditService(log=audit_log)
     rate_limiter = SlidingWindowRateLimiter()

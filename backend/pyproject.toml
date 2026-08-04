@@ -16,6 +16,9 @@ dependencies = [
   "arq>=0.28.0",
   "redis>=5.3.1",
   "cryptography>=44.0,<47",
+  "argon2-cffi>=23.1,<25",
+  "pyjwt>=2.10,<3",
+  "python-multipart>=0.0.9,<1",
 ]
 
 [project.entry-points."flowforge.nodes"]
