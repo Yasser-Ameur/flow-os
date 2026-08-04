@@ -31,3 +31,9 @@ AuditId = NewType("AuditId", UUID)
 
 CredentialId = NewType("CredentialId", UUID)
 """Identifier of a stored credential."""
+
+CapabilityId = NewType("CapabilityId", str)
+"""Dotted identifier of a loaded capability (for example ``"mini.google"``)."""
+
+PluginId = NewType("PluginId", UUID)
+"""Unique identifier of a loaded plugin instance."""

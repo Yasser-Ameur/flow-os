@@ -8,6 +8,7 @@ from ``application``, ``infrastructure``, or ``presentation``.
 from __future__ import annotations
 
 from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
+from flowforge.domain.capability import CapabilityIdentity
 from flowforge.domain.credentials import Credential, CredentialType, mask
 from flowforge.domain.errors import (
     DomainError,
@@ -37,12 +38,18 @@ from flowforge.domain.graph import (
 from flowforge.domain.identity import ROLE_PERMISSIONS, Permission, Role, User, can
 from flowforge.domain.ids import (
     AuditId,
+    CapabilityId,
     CredentialId,
     EdgeId,
     ExecutionId,
     NodeId,
+    PluginId,
     UserId,
     WorkflowId,
+)
+from flowforge.domain.plugin import (
+    PluginState,
+    PluginStatus,
 )
 from flowforge.domain.policies import BackoffStrategy, RetryPolicy, TimeoutPolicy
 from flowforge.domain.workflow import Edge, Node, Workflow
@@ -54,6 +61,8 @@ __all__ = [
     "AuditId",
     "AuditOutcome",
     "BackoffStrategy",
+    "CapabilityId",
+    "CapabilityIdentity",
     "Credential",
     "CredentialId",
     "CredentialType",
@@ -74,6 +83,9 @@ __all__ = [
     "NodeId",
     "NodeStatus",
     "Permission",
+    "PluginId",
+    "PluginState",
+    "PluginStatus",
     "RetryPolicy",
     "Role",
     "TimeoutPolicy",
