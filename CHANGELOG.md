@@ -124,6 +124,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Brand transition: FlowForge is now FlowOS.** All user-facing branding
+  (docs, README, docker-compose project/credentials, environment variables,
+  the webhook secret header, and the job worker task name) uses the FlowOS
+  name. The rename is cosmetic: no platform behavior or API contract changed.
+- Backwards compatibility is preserved for stable identifiers:
+  - Python package and distribution names stay as `flowforge`,
+    `flowforge-sdk`, and `flowforge-contracts` so existing imports,
+    `uv run --package flowforge` invocations, and plugin entry points keep
+    working; the `flowforge.nodes` and `flowforge.capabilities` entry-point
+    groups are unchanged.
+  - Environment variables accept the new `FLOWOS_*` names with the legacy
+    `FLOWFORGE_*` names still honored as a fallback.
+  - The webhook secret header is now `X-FlowOS-Webhook-Secret`, with the
+    legacy `X-FlowForge-Webhook-Secret` header still accepted.
 - CI now enforces the full quality gate (Ruff lint and format, mypy strict,
   pytest with 95% coverage) on every push and pull request.
 - Repository hygiene: dropped the unused `pydantic-settings` dependency,
