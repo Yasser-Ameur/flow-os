@@ -19,6 +19,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, WebSocket
 
+from flowforge.application.auth import AuthenticationError
 from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
@@ -27,6 +28,7 @@ from flowforge.application.events import (
     ExecutionEvent,
 )
 from flowforge.domain.execution import ExecutionStatus
+from flowforge.domain.identity import Permission
 from flowforge.domain.ids import ExecutionId
 
 if TYPE_CHECKING:
@@ -48,14 +50,18 @@ TERMINAL_EXECUTION_STATUSES = frozenset(
 async def stream_execution(websocket: WebSocket, execution_id: str) -> None:
     """Stream ``snapshot`` then live ``event`` frames for an execution.
 
-    Services are resolved from the application state on the websocket (the
-    shared event bus and execution repository) instead of FastAPI
-    dependencies, which do not support ``Request``-based providers on
-    WebSocket routes.
+    The endpoint authenticates the bearer token directly from the websocket
+    headers and requires the ``execution.read`` permission. Services are
+    resolved from the application state on the websocket (the shared event bus,
+    execution repository, and auth service) instead of FastAPI dependencies,
+    which do not support ``Request``-based providers on WebSocket routes.
     """
     executions: ExecutionRepository = websocket.app.state.executions
     bus: EventBus = websocket.app.state.bus
     await websocket.accept()
+    if not await _authorize(websocket):
+        await websocket.close(code=1008)
+        return
     try:
         parsed = ExecutionId(UUID(execution_id))
     except ValueError:
@@ -91,6 +97,39 @@ async def stream_execution(websocket: WebSocket, execution_id: str) -> None:
             await asyncio.sleep(0.02)
     finally:
         bus.unsubscribe(forward)
+
+
+def _bearer_token(authorization: str | None) -> str | None:
+    """Return the token from an ``Authorization: Bearer`` header, if present."""
+    if authorization is None:
+        return None
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+    return token
+
+
+async def _authorize(websocket: WebSocket) -> bool:
+    """Authenticate the websocket and require ``execution.read``.
+
+    Sends an error frame before returning ``False`` so callers can close with
+    code ``1008`` (policy violation) after the connection is accepted.
+    """
+    token = _bearer_token(websocket.headers.get("authorization"))
+    if token is None:
+        await websocket.send_json({"type": "error", "message": "missing bearer token"})
+        return False
+    try:
+        user = await websocket.app.state.auth.user_from_token(token)
+    except AuthenticationError:
+        await websocket.send_json({"type": "error", "message": "invalid or expired token"})
+        return False
+    if not user.has_permission(Permission.EXECUTION_READ):
+        await websocket.send_json(
+            {"type": "error", "message": f"missing permission: {Permission.EXECUTION_READ.value}"}
+        )
+        return False
+    return True
 
 
 def _state_json(state: ExecutionState) -> dict[str, object]:

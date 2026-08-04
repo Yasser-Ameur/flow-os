@@ -78,7 +78,10 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] `ARQJobQueue` (durable; `MemoryJobQueue` landed in Phase 3)
 - [x] Fernet-encrypted secret storage
 - [x] JWT (PyJWT) and OAuth2 password-flow authentication, Argon2id password hashing
-- [ ] RBAC enforcement
+- [x] RBAC enforcement (workflow, execution, run, node registry, WebSocket stream)
+- [ ] Admin-seeded user bootstrap: replace the open `POST /auth/users` with a
+  first-account bootstrap flow and protect subsequent user creation behind
+  admin permissions
 - [ ] structlog, Prometheus, OpenTelemetry
 
 **Status:** ⏳ In progress

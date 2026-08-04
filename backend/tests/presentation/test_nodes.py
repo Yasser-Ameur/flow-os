@@ -6,14 +6,18 @@ from typing import TYPE_CHECKING
 
 from httpx import ASGITransport, AsyncClient
 
+from flowforge.domain.identity import Role
 from flowforge.infrastructure import registry as registry_module
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
+from flowforge.infrastructure.security import Argon2PasswordHasher
 from flowforge.presentation.main import create_app
 from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 
 if TYPE_CHECKING:
     import pytest
     from fastapi import FastAPI
+
+    from flowforge.application.auth import AuthService
 
 _DEFAULT_GROUP = "flowforge.nodes"
 
@@ -75,15 +79,30 @@ def _client(app: FastAPI) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
+async def _admin_headers(app: FastAPI) -> dict[str, str]:
+    auth: AuthService = app.state.auth
+    user = await auth.create_user(
+        email="admin@example.com",
+        password="s3cret-password",
+        roles=[Role.ADMIN],
+    )
+    return {"Authorization": f"Bearer {auth.issue_token(user_id=user.id)}"}
+
+
+def _hasher() -> Argon2PasswordHasher:
+    return Argon2PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+
+
 async def test_list_nodes_returns_manifests(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _registry(
         monkeypatch,
         [_FakeEntryPoint("email", EmailNode), _FakeEntryPoint("sleep", SleepNode)],
     )
-    app = create_app(registry=registry)
+    app = create_app(registry=registry, hasher=_hasher())
+    headers = await _admin_headers(app)
 
     async with _client(app) as client:
-        response = await client.get("/nodes")
+        response = await client.get("/nodes", headers=headers)
 
     assert response.status_code == 200
     payload = response.json()
@@ -104,20 +123,22 @@ async def test_list_nodes_is_sorted_by_type(monkeypatch: pytest.MonkeyPatch) -> 
         monkeypatch,
         [_FakeEntryPoint("sleep", SleepNode), _FakeEntryPoint("email", EmailNode)],
     )
-    app = create_app(registry=registry)
+    app = create_app(registry=registry, hasher=_hasher())
+    headers = await _admin_headers(app)
 
     async with _client(app) as client:
-        payload = (await client.get("/nodes")).json()
+        payload = (await client.get("/nodes", headers=headers)).json()
 
     assert [node["node_type"] for node in payload] == ["core.email", "core.sleep"]
 
 
 async def test_get_node_returns_manifest(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _registry(monkeypatch, [_FakeEntryPoint("email", EmailNode)])
-    app = create_app(registry=registry)
+    app = create_app(registry=registry, hasher=_hasher())
+    headers = await _admin_headers(app)
 
     async with _client(app) as client:
-        response = await client.get("/nodes/core.email")
+        response = await client.get("/nodes/core.email", headers=headers)
 
     assert response.status_code == 200
     assert response.json()["node_type"] == "core.email"
@@ -125,20 +146,32 @@ async def test_get_node_returns_manifest(monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def test_get_unknown_node_returns_404(monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _registry(monkeypatch, [_FakeEntryPoint("email", EmailNode)])
-    app = create_app(registry=registry)
+    app = create_app(registry=registry, hasher=_hasher())
+    headers = await _admin_headers(app)
 
     async with _client(app) as client:
-        response = await client.get("/nodes/core.nope")
+        response = await client.get("/nodes/core.nope", headers=headers)
 
     assert response.status_code == 404
     assert response.json()["detail"] == "node not found"
 
 
 async def test_default_app_serves_node_listing() -> None:
-    app = create_app()
+    app = create_app(hasher=_hasher())
+    headers = await _admin_headers(app)
+
+    async with _client(app) as client:
+        response = await client.get("/nodes", headers=headers)
+
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
+
+
+async def test_nodes_require_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = _registry(monkeypatch, [_FakeEntryPoint("email", EmailNode)])
+    app = create_app(registry=registry, hasher=_hasher())
 
     async with _client(app) as client:
         response = await client.get("/nodes")
 
-    assert response.status_code == 200
-    assert isinstance(response.json(), list)
+    assert response.status_code == 401

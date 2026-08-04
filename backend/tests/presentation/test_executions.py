@@ -51,22 +51,28 @@ def _state(
     )
 
 
-async def test_list_executions_is_empty_by_default(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_list_executions_is_empty_by_default(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     _, client = api
 
-    response = await client.get("/executions")
+    response = await client.get("/executions", headers=auth_headers)
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-async def test_list_executions_returns_saved_snapshots(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_list_executions_returns_saved_snapshots(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     app, client = api
     executions: InMemoryExecutionRepository = app.state.executions
     state = _state()
     await executions.save(state)
 
-    response = await client.get("/executions")
+    response = await client.get("/executions", headers=auth_headers)
 
     assert response.status_code == 200
     payload = response.json()
@@ -76,20 +82,26 @@ async def test_list_executions_returns_saved_snapshots(api: tuple[FastAPI, Async
     assert payload[0]["status"] == "succeeded"
 
 
-async def test_list_executions_filters_by_workflow(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_list_executions_filters_by_workflow(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     app, client = api
     executions: InMemoryExecutionRepository = app.state.executions
     workflow_id = WorkflowId(uuid4())
     await executions.save(_state(workflow_id=workflow_id))
     await executions.save(_state())
 
-    response = await client.get(f"/executions?workflow_id={workflow_id}")
+    response = await client.get(f"/executions?workflow_id={workflow_id}", headers=auth_headers)
 
     assert response.status_code == 200
     assert [item["workflow_id"] for item in response.json()] == [str(workflow_id)]
 
 
-async def test_get_execution_returns_snapshot(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_get_execution_returns_snapshot(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     app, client = api
     executions: InMemoryExecutionRepository = app.state.executions
     state = _state(
@@ -98,7 +110,7 @@ async def test_get_execution_returns_snapshot(api: tuple[FastAPI, AsyncClient]) 
     )
     await executions.save(state)
 
-    response = await client.get(f"/executions/{state.execution_id}")
+    response = await client.get(f"/executions/{state.execution_id}", headers=auth_headers)
 
     assert response.status_code == 200
     payload = response.json()
@@ -108,15 +120,21 @@ async def test_get_execution_returns_snapshot(api: tuple[FastAPI, AsyncClient]) 
     assert payload["error"]["message"] == "boom"
 
 
-async def test_get_unknown_execution_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_get_unknown_execution_returns_404(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     _, client = api
 
-    response = await client.get(f"/executions/{uuid4()}")
+    response = await client.get(f"/executions/{uuid4()}", headers=auth_headers)
 
     assert response.status_code == 404
 
 
-async def test_workflow_executions_lists_history(api: tuple[FastAPI, AsyncClient]) -> None:
+async def test_workflow_executions_lists_history(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
     app, client = api
     workflow_id = WorkflowId(uuid4())
     workflows: InMemoryWorkflowRepository = app.state.workflows
@@ -124,7 +142,7 @@ async def test_workflow_executions_lists_history(api: tuple[FastAPI, AsyncClient
     executions: InMemoryExecutionRepository = app.state.executions
     await executions.save(_state(workflow_id=workflow_id))
 
-    response = await client.get(f"/workflows/{workflow_id}/executions")
+    response = await client.get(f"/workflows/{workflow_id}/executions", headers=auth_headers)
 
     assert response.status_code == 200
     assert len(response.json()) == 1
@@ -132,9 +150,29 @@ async def test_workflow_executions_lists_history(api: tuple[FastAPI, AsyncClient
 
 async def test_workflow_executions_unknown_workflow_returns_404(
     api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
 ) -> None:
     _, client = api
 
-    response = await client.get(f"/workflows/{uuid4()}/executions")
+    response = await client.get(f"/workflows/{uuid4()}/executions", headers=auth_headers)
 
     assert response.status_code == 404
+
+
+async def test_executions_require_authentication(api: tuple[FastAPI, AsyncClient]) -> None:
+    _, client = api
+
+    response = await client.get("/executions")
+
+    assert response.status_code == 401
+
+
+async def test_executions_denied_without_any_role(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    auth = app.state.auth
+    user = await auth.create_user(email="nobody@example.com", password="s3cret-password")
+    headers = {"Authorization": f"Bearer {auth.issue_token(user_id=user.id)}"}
+
+    response = await client.get("/executions", headers=headers)
+
+    assert response.status_code == 403

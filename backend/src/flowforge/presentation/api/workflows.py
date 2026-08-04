@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from flowforge.application.ports import ExecutionRepository, WorkflowRepository
 from flowforge.domain.errors import WorkflowValidationError
 from flowforge.domain.execution import ExecutionState
+from flowforge.domain.identity import Permission, User
 from flowforge.domain.ids import EdgeId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge.presentation.api.dependencies import (
     get_execution_repository,
     get_workflow_repository,
+    require_permission,
 )
 from flowforge.presentation.api.schemas import (
     EdgeModel,
@@ -28,6 +30,7 @@ router = APIRouter(prefix="/workflows", tags=["workflows"])
 
 @router.get("", response_model=list[WorkflowSummary])
 async def list_workflows(
+    _: User = Depends(require_permission(Permission.WORKFLOW_READ)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
 ) -> list[WorkflowSummary]:
     """List every stored workflow."""
@@ -44,6 +47,7 @@ async def list_workflows(
 )
 async def create_workflow(
     body: WorkflowCreate,
+    _: User = Depends(require_permission(Permission.WORKFLOW_WRITE)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
 ) -> WorkflowRead:
     """Create a new workflow from its node/edge definition."""
@@ -65,6 +69,7 @@ async def create_workflow(
 @router.get("/{workflow_id}", response_model=WorkflowRead)
 async def get_workflow(
     workflow_id: WorkflowId,
+    _: User = Depends(require_permission(Permission.WORKFLOW_READ)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
 ) -> WorkflowRead:
     """Return the workflow with the given id."""
@@ -78,6 +83,7 @@ async def get_workflow(
 @router.delete("/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workflow(
     workflow_id: WorkflowId,
+    _: User = Depends(require_permission(Permission.WORKFLOW_DELETE)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
 ) -> None:
     """Delete the workflow with the given id."""
@@ -90,6 +96,7 @@ async def delete_workflow(
 @router.get("/{workflow_id}/executions", response_model=list[ExecutionRead])
 async def list_workflow_executions(
     workflow_id: WorkflowId,
+    _: User = Depends(require_permission(Permission.EXECUTION_READ)),
     workflows: WorkflowRepository = Depends(get_workflow_repository),
     executions: ExecutionRepository = Depends(get_execution_repository),
 ) -> list[ExecutionRead]:

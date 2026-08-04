@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from flowforge.domain.identity import Role
 from flowforge.infrastructure.security import Argon2PasswordHasher
 from flowforge.presentation.main import create_app
 
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from fastapi import FastAPI
+
+    from flowforge.application.auth import AuthService
 
 
 @pytest.fixture
@@ -29,3 +32,27 @@ async def api() -> AsyncIterator[tuple[FastAPI, AsyncClient]]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as test_client:
         yield app, test_client
+
+
+@pytest.fixture
+async def auth_headers(api: tuple[FastAPI, AsyncClient]) -> dict[str, str]:
+    """Authorization header for an admin account on the fixture application."""
+    app, _ = api
+    auth: AuthService = app.state.auth
+    user = await auth.create_user(
+        email="admin@example.com",
+        password="s3cret-password",
+        roles=[Role.ADMIN],
+    )
+    return {"Authorization": f"Bearer {auth.issue_token(user_id=user.id)}"}
+
+
+async def admin_headers(app: FastAPI) -> dict[str, str]:
+    """Return admin authorization headers for a custom-built application."""
+    auth: AuthService = app.state.auth
+    user = await auth.create_user(
+        email="admin@example.com",
+        password="s3cret-password",
+        roles=[Role.ADMIN],
+    )
+    return {"Authorization": f"Bearer {auth.issue_token(user_id=user.id)}"}

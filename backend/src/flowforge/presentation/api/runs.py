@@ -6,8 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from flowforge.application.ports import WorkflowRepository
 from flowforge.application.scheduler import Scheduler
+from flowforge.domain.identity import Permission, User
 from flowforge.domain.ids import ExecutionId, WorkflowId
-from flowforge.presentation.api.dependencies import get_scheduler, get_workflow_repository
+from flowforge.presentation.api.dependencies import (
+    get_scheduler,
+    get_workflow_repository,
+    require_permission,
+)
 from flowforge.presentation.api.schemas import RunRead, RunRequest
 
 router = APIRouter(prefix="/workflows/{workflow_id}/runs", tags=["runs"])
@@ -17,6 +22,7 @@ router = APIRouter(prefix="/workflows/{workflow_id}/runs", tags=["runs"])
 async def trigger_workflow(
     workflow_id: WorkflowId,
     body: RunRequest | None = None,
+    _: User = Depends(require_permission(Permission.WORKFLOW_EXECUTE)),
     workflows: WorkflowRepository = Depends(get_workflow_repository),
     scheduler: Scheduler = Depends(get_scheduler),
 ) -> RunRead:

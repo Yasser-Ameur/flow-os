@@ -17,18 +17,24 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from flowforge.domain.execution import ExecutionStatus
+from flowforge.domain.identity import Role
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
     InMemoryWorkflowRepository,
 )
+from flowforge.infrastructure.security import Argon2PasswordHasher
 from flowforge.presentation.main import create_app
 from flowforge_sdk import NodeContext, NodeResult
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
+
+    from fastapi import FastAPI
+
+    from flowforge.application.auth import AuthService
 
 
 class Runner:
@@ -67,6 +73,22 @@ def _workflow() -> Workflow:
     )
 
 
+def _admin_token(app: FastAPI) -> str:
+    auth: AuthService = app.state.auth
+    user = asyncio.run(
+        auth.create_user(
+            email="admin@example.com",
+            password="s3cret-password",
+            roles=[Role.ADMIN],
+        )
+    )
+    return auth.issue_token(user_id=user.id)
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _await_terminal(
     executions: InMemoryExecutionRepository,
     execution_id: ExecutionId,
@@ -94,18 +116,22 @@ def test_worker_lifecycle_processes_submitted_run() -> None:
         executions=executions,
         registry=StubRegistry({"a": noop}),
         start_worker=True,
+        hasher=Argon2PasswordHasher(time_cost=1, memory_cost=8, parallelism=1),
     )
     workflow = _workflow()
     asyncio.run(workflows.save(workflow))
+    headers = _headers(_admin_token(app))
 
     with TestClient(app) as client:
-        response = client.post(f"/workflows/{workflow.id}/runs", json={"payload": {"x": 1}})
+        response = client.post(
+            f"/workflows/{workflow.id}/runs", json={"payload": {"x": 1}}, headers=headers
+        )
         assert response.status_code == 202
         execution_id = ExecutionId(UUID(response.json()["execution_id"]))
 
         _await_terminal(executions, execution_id)
 
-        history = client.get(f"/workflows/{workflow.id}/executions")
+        history = client.get(f"/workflows/{workflow.id}/executions", headers=headers)
         assert history.status_code == 200
         assert history.json()[0]["status"] == "succeeded"
 
@@ -130,16 +156,20 @@ def test_stream_observes_live_worker_run() -> None:
         executions=executions,
         registry=StubRegistry({"a": gate}),
         start_worker=True,
+        hasher=Argon2PasswordHasher(time_cost=1, memory_cost=8, parallelism=1),
     )
     workflow = _workflow()
     asyncio.run(workflows.save(workflow))
+    token = _admin_token(app)
+    headers = _headers(token)
+    ws_headers = {"authorization": f"Bearer {token}"}
 
     with TestClient(app) as client:
-        response = client.post(f"/workflows/{workflow.id}/runs")
+        response = client.post(f"/workflows/{workflow.id}/runs", headers=headers)
         assert response.status_code == 202
         execution_id = response.json()["execution_id"]
 
-        with client.websocket_connect(f"/ws/executions/{execution_id}") as ws:
+        with client.websocket_connect(f"/ws/executions/{execution_id}", headers=ws_headers) as ws:
             snapshot = ws.receive_json()
             assert snapshot["type"] == "snapshot"
             assert snapshot["state"]["status"] in ("pending", "running")

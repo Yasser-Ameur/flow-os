@@ -4,8 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from flowforge.application.ports import ExecutionRepository
 from flowforge.domain.execution import ExecutionState
+from flowforge.domain.identity import Permission, User
 from flowforge.domain.ids import ExecutionId, WorkflowId
-from flowforge.presentation.api.dependencies import get_execution_repository
+from flowforge.presentation.api.dependencies import (
+    get_execution_repository,
+    require_permission,
+)
 from flowforge.presentation.api.schemas import ErrorRead, ExecutionRead
 
 router = APIRouter(prefix="/executions", tags=["executions"])
@@ -14,6 +18,7 @@ router = APIRouter(prefix="/executions", tags=["executions"])
 @router.get("", response_model=list[ExecutionRead])
 async def list_executions(
     workflow_id: WorkflowId | None = None,
+    _: User = Depends(require_permission(Permission.EXECUTION_READ)),
     repo: ExecutionRepository = Depends(get_execution_repository),
 ) -> list[ExecutionRead]:
     """List execution snapshots, optionally filtered by workflow."""
@@ -24,6 +29,7 @@ async def list_executions(
 @router.get("/{execution_id}", response_model=ExecutionRead)
 async def get_execution(
     execution_id: ExecutionId,
+    _: User = Depends(require_permission(Permission.EXECUTION_READ)),
     repo: ExecutionRepository = Depends(get_execution_repository),
 ) -> ExecutionRead:
     """Return the latest snapshot for the given execution."""

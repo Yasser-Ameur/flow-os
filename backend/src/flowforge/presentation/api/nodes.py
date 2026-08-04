@@ -3,7 +3,11 @@
 from fastapi import APIRouter, Depends, HTTPException
 
 from flowforge.application.ports import NodeRegistry
-from flowforge.presentation.api.dependencies import get_node_registry
+from flowforge.domain.identity import Permission, User
+from flowforge.presentation.api.dependencies import (
+    get_node_registry,
+    require_permission,
+)
 from flowforge.presentation.api.schemas import NodeManifestRead
 from flowforge_sdk import NodeManifest
 
@@ -12,6 +16,7 @@ router = APIRouter(prefix="/nodes", tags=["nodes"])
 
 @router.get("", response_model=list[NodeManifestRead])
 async def list_nodes(
+    _: User = Depends(require_permission(Permission.SYSTEM_READ)),
     registry: NodeRegistry = Depends(get_node_registry),
 ) -> list[NodeManifestRead]:
     """List every registered node type and its manifest."""
@@ -21,6 +26,7 @@ async def list_nodes(
 @router.get("/{node_type}", response_model=NodeManifestRead)
 async def get_node(
     node_type: str,
+    _: User = Depends(require_permission(Permission.SYSTEM_READ)),
     registry: NodeRegistry = Depends(get_node_registry),
 ) -> NodeManifestRead:
     """Return the manifest for the given node type."""
