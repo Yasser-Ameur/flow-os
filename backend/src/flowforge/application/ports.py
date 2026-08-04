@@ -13,6 +13,11 @@ infrastructure implements:
 * :class:`AuditLogRepository` — an append-only security audit trail.
 * :class:`CredentialRepository` — storage of workflow credentials.
 * :class:`RateLimiter` — throttling of public and authentication endpoints.
+* :class:`PluginDiscovery` — finding plugin entry points on disk.
+* :class:`PluginHost` — starting, stopping, and communicating with plugins.
+* :class:`CapabilityExecutor` — dispatching execution requests to a plugin.
+* :class:`CredentialProvider` — resolving scoped credentials for a node.
+* :class:`SecretStore` — storing and retrieving secret material.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -30,8 +35,20 @@ if TYPE_CHECKING:
     from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
-    from flowforge.domain.ids import CredentialId, ExecutionId, UserId, WorkflowId
+    from flowforge.domain.ids import (
+        CredentialId,
+        ExecutionId,
+        PluginId,
+        UserId,
+        WorkflowId,
+    )
     from flowforge.domain.workflow import Workflow
+    from flowforge_contracts.capability import CapabilityManifest
+    from flowforge_contracts.protocol import (
+        ExecuteRequest,
+        ExecuteResult,
+        HandshakeResult,
+    )
     from flowforge_sdk import NodeContext, NodeManifest, NodeResult
 
 
@@ -284,6 +301,137 @@ class RateLimiter(Protocol):
         A ``True`` result consumes one hit from the caller's budget; a
         ``False`` result leaves the budget untouched.
         """
+        ...
+
+
+class PluginDiscovery(Protocol):
+    """Finds available plugin packages by scanning configured directories.
+
+    Implementations scan filesystem paths (or remote registries) for
+    packages that declare ``flowforge.capabilities`` entry points and
+    return their manifests. The application layer uses this to populate
+    the plugin registry at startup.
+    """
+
+    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
+        """Scan *directories* for plugin entry points and return their manifests.
+
+        Each returned manifest must be fully self-describing: the application
+        layer validates it before registering the capability.
+        """
+        ...
+
+
+class PluginHost(Protocol):
+    """Manages the lifecycle of a single plugin process.
+
+    The host is responsible for starting the plugin transport (stdio, TCP,
+    or Unix socket), sending the ``initialize`` handshake, routing
+    requests, and shutting the plugin down. The application layer owns the
+    state machine; the host is the transport adapter.
+    """
+
+    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
+        """Start the plugin process and begin the transport session.
+
+        Raises:
+            OSError: If the transport cannot be established.
+        """
+        ...
+
+    async def initialize(
+        self, plugin_id: PluginId, manifest: CapabilityManifest
+    ) -> HandshakeResult:
+        """Send the ``initialize`` handshake and return the plugin's response.
+
+        The host must have been started via :meth:`start` first.
+        """
+        ...
+
+    async def execute(self, plugin_id: PluginId, request: ExecuteRequest) -> ExecuteResult:
+        """Send an ``execute`` request to the plugin and await its result."""
+        ...
+
+    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
+        """Ask the plugin to cancel the given execution."""
+        ...
+
+    async def shutdown(self, plugin_id: PluginId) -> None:
+        """Send ``shutdown`` and wait for the plugin to exit cleanly."""
+        ...
+
+    async def is_alive(self, plugin_id: PluginId) -> bool:
+        """Return whether the plugin process is still running."""
+        ...
+
+
+class CapabilityExecutor(Protocol):
+    """Dispatches an execution request to the correct plugin.
+
+    This port abstracts the routing layer between the workflow executor and
+    the plugin host. The executor asks for a capability by node type; the
+    implementation resolves the correct plugin and forwards the request.
+    """
+
+    async def execute(self, node_type: str, request: ExecuteRequest) -> ExecuteResult:
+        """Run *request* on the plugin that provides *node_type*.
+
+        Raises:
+            KeyError: If no plugin provides *node_type*.
+        """
+        ...
+
+
+class CredentialProvider(Protocol):
+    """Resolves scoped credentials for a node at execution time.
+
+    Implementations look up the node's ``CredentialRequirement``, find the
+    matching stored credential, and return only the fields the node is
+    allowed to see (per the ``scopes`` list). The provider never exposes
+    the full credential payload to the node.
+    """
+
+    async def resolve(
+        self, credential_name: str, *, scopes: Sequence[str] = ()
+    ) -> Mapping[str, str]:
+        """Return the scoped credential payload for *credential_name*.
+
+        Raises:
+            KeyError: If no credential is available for *credential_name*.
+        """
+        ...
+
+
+class SecretStore(Protocol):
+    """Stores and retrieves secret material (API keys, tokens, passwords).
+
+    Adapters must encrypt secrets at rest and never log or expose payload
+    values. The application layer accesses secrets only through this port;
+    it has no knowledge of the underlying storage mechanism.
+    """
+
+    async def put(self, key: str, value: bytes) -> None:
+        """Store *value* under *key*, encrypting at rest."""
+        ...
+
+    async def get(self, key: str) -> bytes:
+        """Retrieve the secret stored under *key*.
+
+        Raises:
+            KeyError: If no secret is stored under *key*.
+        """
+        ...
+
+    async def delete(self, key: str) -> None:
+        """Remove the secret stored under *key*.
+
+        Raises:
+            KeyError: If no secret is stored under *key*.
+        """
+        ...
+
+    async def list_keys(self) -> Sequence[str]:
+        """Return every stored key, in a stable order."""
         ...
 
 

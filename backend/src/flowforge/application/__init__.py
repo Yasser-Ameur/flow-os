@@ -1,7 +1,8 @@
 """FlowForge application services.
 
 Contains use-case orchestration: expression evaluation, workflow compilation,
-execution planning, and the internal event bus. Depends only on the domain
+execution planning, credential resolution, contract validation, plugin
+lifecycle management, and the internal event bus. Depends only on the domain
 layer and the standard library; never imports infrastructure.
 """
 
@@ -15,6 +16,17 @@ from flowforge.application.compiler import (
     CompiledNode,
     compile_workflow,
 )
+from flowforge.application.contracts import (
+    ContractError,
+    ContractViolation,
+    ManifestValidationError,
+    manifest_to_identity,
+    validate_manifest,
+)
+from flowforge.application.credentials import (
+    CredentialResolutionError,
+    resolve_credentials,
+)
 from flowforge.application.events import EventBus, ExecutionEvent
 from flowforge.application.executor import WorkflowExecutor
 from flowforge.application.expressions import (
@@ -22,6 +34,11 @@ from flowforge.application.expressions import (
     evaluate,
     interpolate,
     satisfies,
+)
+from flowforge.application.lifecycle import (
+    LifecycleError,
+    PluginLifecycleService,
+    PluginRecord,
 )
 from flowforge.application.scheduler import Scheduler
 
@@ -32,13 +49,23 @@ __all__ = [
     "CompiledEdge",
     "CompiledExecutionPlan",
     "CompiledNode",
+    "ContractError",
+    "ContractViolation",
+    "CredentialResolutionError",
     "EventBus",
     "ExecutionEvent",
     "ExpressionError",
+    "LifecycleError",
+    "ManifestValidationError",
+    "PluginLifecycleService",
+    "PluginRecord",
     "Scheduler",
     "WorkflowExecutor",
     "compile_workflow",
     "evaluate",
     "interpolate",
+    "manifest_to_identity",
+    "resolve_credentials",
     "satisfies",
+    "validate_manifest",
 ]
