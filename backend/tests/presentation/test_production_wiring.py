@@ -83,12 +83,12 @@ def test_production_settings_wire_sql_repositories_and_arq_queue() -> None:
 
 
 def test_production_settings_require_database_url() -> None:
-    with pytest.raises(ValueError, match="FLOWFORGE_DATABASE_URL"):
+    with pytest.raises(ValueError, match="FLOWOS_DATABASE_URL"):
         create_app(settings=Settings(env="production"))
 
 
 def test_production_settings_require_redis_url() -> None:
-    with pytest.raises(ValueError, match="FLOWFORGE_REDIS_URL"):
+    with pytest.raises(ValueError, match="FLOWOS_REDIS_URL"):
         create_app(settings=Settings(env="production", database_url="sqlite+aiosqlite://"))
 
 

@@ -2,7 +2,7 @@
 
 Alembic drives its own event loop, so these are synchronous tests that run
 ``upgrade``/``downgrade`` against a temporary SQLite file. The
-``FLOWFORGE_DATABASE_URL`` environment variable is pointed at the temporary
+``FLOWOS_DATABASE_URL`` environment variable is pointed at the temporary
 database so the migration environment resolves its URL through
 :func:`flowforge.infrastructure.db.database_url` exactly as production does.
 """
@@ -35,7 +35,7 @@ def _alembic_config() -> Config:
 def _migrated_sqlite_url(tmp_path: Path, monkeypatch: object) -> str:
     database_file = tmp_path / "migrated.db"
     url = f"sqlite+aiosqlite:///{str(database_file).replace(os.sep, '/')}"
-    monkeypatch.setenv("FLOWFORGE_DATABASE_URL", url)
+    monkeypatch.setenv("FLOWOS_DATABASE_URL", url)
     return url
 
 

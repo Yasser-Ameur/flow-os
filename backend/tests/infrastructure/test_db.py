@@ -148,19 +148,27 @@ async def test_audit_row_round_trips(session_factory: async_sessionmaker[AsyncSe
 
 
 def test_database_url_falls_back_to_sqlite(monkeypatch: object) -> None:
+    monkeypatch.delenv("FLOWOS_DATABASE_URL", raising=False)
     monkeypatch.delenv("FLOWFORGE_DATABASE_URL", raising=False)
 
-    assert database_url() == "sqlite+aiosqlite:///flowforge.db"
+    assert database_url() == "sqlite+aiosqlite:///flowos.db"
 
 
 def test_database_url_reads_environment(monkeypatch: object) -> None:
-    monkeypatch.setenv("FLOWFORGE_DATABASE_URL", "postgresql+asyncpg://db")
+    monkeypatch.setenv("FLOWOS_DATABASE_URL", "postgresql+asyncpg://db")
 
     assert database_url() == "postgresql+asyncpg://db"
 
 
+def test_database_url_falls_back_to_legacy_name(monkeypatch: object) -> None:
+    monkeypatch.delenv("FLOWOS_DATABASE_URL", raising=False)
+    monkeypatch.setenv("FLOWFORGE_DATABASE_URL", "postgresql+asyncpg://legacy-db")
+
+    assert database_url() == "postgresql+asyncpg://legacy-db"
+
+
 async def test_create_engine_falls_back_to_configured_url(monkeypatch: object) -> None:
-    monkeypatch.setenv("FLOWFORGE_DATABASE_URL", "sqlite+aiosqlite://")
+    monkeypatch.setenv("FLOWOS_DATABASE_URL", "sqlite+aiosqlite://")
 
     engine = create_engine()
 

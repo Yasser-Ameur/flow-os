@@ -85,9 +85,9 @@ class _ProductionResources:
         database_url = settings.database_url
         redis_url = settings.redis_url
         if not database_url:
-            raise ValueError("FLOWFORGE_DATABASE_URL is required in a non-development environment")
+            raise ValueError("FLOWOS_DATABASE_URL is required in a non-development environment")
         if not redis_url:
-            raise ValueError("FLOWFORGE_REDIS_URL is required in a non-development environment")
+            raise ValueError("FLOWOS_REDIS_URL is required in a non-development environment")
         self._engine = create_engine(database_url)
         self.session_factory = create_session_factory(self._engine)
         self._redis: ArqRedis | None = None
@@ -139,8 +139,8 @@ def create_app(
         A fully assembled FastAPI application with all routers registered.
 
     Raises:
-        ValueError: Production settings are missing ``FLOWFORGE_DATABASE_URL``
-            or ``FLOWFORGE_REDIS_URL``.
+        ValueError: Production settings are missing ``FLOWOS_DATABASE_URL``
+            or ``FLOWOS_REDIS_URL``.
     """
     settings = settings if settings is not None else Settings.from_env()
     node_registry = registry or EntryPointNodeRegistry()
@@ -186,7 +186,7 @@ def create_app(
         if start_worker:
             worker_task = asyncio.create_task(
                 app_scheduler.run_forever(poll_interval=WORKER_POLL_INTERVAL_SECONDS),
-                name="flowforge-job-worker",
+                name="flowos-job-worker",
             )
         try:
             yield

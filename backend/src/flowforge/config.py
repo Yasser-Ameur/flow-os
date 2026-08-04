@@ -1,9 +1,11 @@
 """Runtime configuration for the FlowOS service.
 
-A lightweight, stdlib-only settings object built from the ``FLOWFORGE_*``
-environment variables. The composition root (:func:`flowforge.presentation.main.create_app`)
-decides which adapters to wire based on :attr:`Settings.use_production_infrastructure`;
-nothing in the domain or application layers reads these settings.
+A lightweight, stdlib-only settings object built from the ``FLOWOS_*``
+environment variables. The legacy ``FLOWFORGE_*`` names remain accepted as a
+fallback so existing deployments keep working. The composition root
+(:func:`flowforge.presentation.main.create_app`) decides which adapters to wire
+based on :attr:`Settings.use_production_infrastructure`; nothing in the domain
+or application layers reads these settings.
 """
 
 from __future__ import annotations
@@ -43,13 +45,30 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
-        """Build settings from the ``FLOWFORGE_*`` environment variables."""
+        """Build settings from the ``FLOWOS_*`` environment variables.
+
+        The legacy ``FLOWFORGE_*`` names are honored as a fallback for
+        existing deployments.
+        """
         return cls(
-            env=os.environ.get("FLOWFORGE_ENV", ENV_DEVELOPMENT),
-            database_url=os.environ.get("FLOWFORGE_DATABASE_URL"),
-            redis_url=os.environ.get("FLOWFORGE_REDIS_URL"),
-            token_secret=os.environ.get("FLOWFORGE_TOKEN_SECRET", DEFAULT_TOKEN_SECRET),
+            env=env_value("ENV") or ENV_DEVELOPMENT,
+            database_url=env_value("DATABASE_URL"),
+            redis_url=env_value("REDIS_URL"),
+            token_secret=env_value("TOKEN_SECRET") or DEFAULT_TOKEN_SECRET,
         )
 
 
-__all__ = ["ENV_DEVELOPMENT", "Settings"]
+def env_value(name: str, default: str | None = None) -> str | None:
+    """Read environment variable *name*, preferring the ``FLOWOS_`` prefix.
+
+    Falls back to the legacy ``FLOWFORGE_`` prefix so existing deployments
+    keep working during the brand transition.
+    """
+    for prefix in ("FLOWOS_", "FLOWFORGE_"):
+        value = os.environ.get(f"{prefix}{name}")
+        if value is not None:
+            return value
+    return default
+
+
+__all__ = ["ENV_DEVELOPMENT", "Settings", "env_value"]

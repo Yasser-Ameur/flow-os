@@ -132,7 +132,7 @@ make dev-api
 
 The API is served at `http://localhost:8000` with interactive docs at
 `http://localhost:8000/docs`. The API runs on in-memory adapters by default;
-set `FLOWFORGE_ENV`, `FLOWFORGE_DATABASE_URL`, and `FLOWFORGE_REDIS_URL` (see
+set `FLOWOS_ENV`, `FLOWOS_DATABASE_URL`, and `FLOWOS_REDIS_URL` (see
 `.env.example`) or use `docker compose up --build` for the full PostgreSQL,
 Redis, and production-infrastructure stack.
 

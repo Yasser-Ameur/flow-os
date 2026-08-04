@@ -7,13 +7,12 @@ package translate between ORM rows and the domain objects the application
 layer owns.
 
 Local development and tests default to a file-backed SQLite database through
-``aiosqlite``; deployments override ``FLOWFORGE_DATABASE_URL`` with a
-PostgreSQL URL (``postgresql+asyncpg://...``).
+``aiosqlite``; deployments override ``FLOWOS_DATABASE_URL`` (or the legacy
+``FLOWFORGE_DATABASE_URL``) with a PostgreSQL URL (``postgresql+asyncpg://...``).
 """
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -25,10 +24,12 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
+from flowforge.config import env_value
+
 if TYPE_CHECKING:
     from sqlalchemy import Pool
 
-DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///flowforge.db"
+DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///flowos.db"
 
 
 class Base(DeclarativeBase):
@@ -38,10 +39,11 @@ class Base(DeclarativeBase):
 def database_url() -> str:
     """Return the configured database URL.
 
-    Reads ``FLOWFORGE_DATABASE_URL`` and falls back to a local SQLite file so
-    the application works out of the box without a database server.
+    Reads ``FLOWOS_DATABASE_URL`` (or the legacy ``FLOWFORGE_DATABASE_URL``)
+    and falls back to a local SQLite file so the application works out of the
+    box without a database server.
     """
-    return os.environ.get("FLOWFORGE_DATABASE_URL", DEFAULT_DATABASE_URL)
+    return env_value("DATABASE_URL") or DEFAULT_DATABASE_URL
 
 
 def create_engine(url: str | None = None, *, poolclass: type[Pool] | None = None) -> AsyncEngine:
