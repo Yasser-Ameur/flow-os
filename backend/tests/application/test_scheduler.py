@@ -17,10 +17,11 @@ from flowforge.application.events import (
     ExecutionEvent,
 )
 from flowforge.application.scheduler import Scheduler
-from flowforge.domain.execution import ErrorKind
+from flowforge.domain.execution import ErrorKind, ExecutionStatus
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.repositories import InMemoryExecutionRepository
 from flowforge_sdk import NodeContext, NodeResult
 
 if TYPE_CHECKING:
@@ -123,8 +124,15 @@ def _make_scheduler(
     workflows: Mapping[WorkflowId, DomainWorkflow],
     registry: StubRegistry,
     bus: EventBus | None = None,
+    executions: InMemoryExecutionRepository | None = None,
 ) -> Scheduler:
-    return Scheduler(queue=queue, provider=StubProvider(workflows), registry=registry, bus=bus)
+    return Scheduler(
+        queue=queue,
+        provider=StubProvider(workflows),
+        registry=registry,
+        bus=bus,
+        executions=executions,
+    )
 
 
 async def test_submit_enqueues_job_and_returns_id() -> None:
@@ -165,6 +173,58 @@ async def test_run_one_reuses_job_execution_id() -> None:
     succeeded = await _wait_for(recorder, KIND_JOB_SUCCEEDED)
     assert started.execution_id == execution_id
     assert succeeded.execution_id == execution_id
+
+
+async def test_submit_records_pending_snapshot() -> None:
+    executions = InMemoryExecutionRepository()
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    snapshot = await executions.get(execution_id)
+    assert snapshot.status is ExecutionStatus.PENDING
+    assert snapshot.workflow_id == workflow.id
+    assert snapshot.error is None
+
+
+async def test_submit_skips_snapshot_without_repository() -> None:
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+    )
+    await scheduler.submit(workflow_id=workflow.id, execution_id=ExecutionId(uuid4()))
+
+    job = await scheduler._queue.claim()  # type: ignore[attr-defined]
+    assert job is not None
+
+
+async def test_missing_workflow_records_failed_execution() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={},
+        registry=StubRegistry({}),
+        executions=executions,
+    )
+    missing = WorkflowId(uuid4())
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=missing, execution_id=execution_id)
+
+    assert await scheduler.run_one() is True
+
+    snapshot = await executions.get(execution_id)
+    assert snapshot.status is ExecutionStatus.FAILED
+    assert snapshot.error is not None
+    assert snapshot.error.kind is ErrorKind.CONFIGURATION
+    assert str(missing) in snapshot.error.message
 
 
 async def test_run_one_returns_false_when_queue_empty() -> None:

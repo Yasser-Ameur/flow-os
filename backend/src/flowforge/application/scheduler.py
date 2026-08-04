@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -29,7 +30,12 @@ from flowforge.application.events import (
 )
 from flowforge.application.executor import WorkflowExecutor
 from flowforge.application.ports import Job
-from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionStatus
+from flowforge.domain.execution import (
+    ErrorKind,
+    ExecutionError,
+    ExecutionState,
+    ExecutionStatus,
+)
 from flowforge.domain.ids import ExecutionId, WorkflowId
 
 if TYPE_CHECKING:
@@ -92,6 +98,12 @@ class Scheduler:
             execution_id=execution_id,
         )
         await self._queue.enqueue(job)
+        if execution_id is not None:
+            await self._record_snapshot(
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                status=ExecutionStatus.PENDING,
+            )
         return job.job_id
 
     async def run_one(self) -> bool:
@@ -134,11 +146,23 @@ class Scheduler:
         except KeyError:
             error = ExecutionError(ErrorKind.CONFIGURATION, f"workflow {job.workflow_id} not found")
             await self._queue.ack(job.job_id)
+            await self._record_snapshot(
+                execution_id=execution_id,
+                workflow_id=job.workflow_id,
+                status=ExecutionStatus.FAILED,
+                error=error,
+            )
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
             return
         except ValueError as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
             await self._queue.ack(job.job_id)
+            await self._record_snapshot(
+                execution_id=execution_id,
+                workflow_id=job.workflow_id,
+                status=ExecutionStatus.FAILED,
+                error=error,
+            )
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
             return
 
@@ -154,6 +178,34 @@ class Scheduler:
                 ErrorKind.RUNTIME, f"execution {state.status.value}"
             )
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+
+    async def _record_snapshot(
+        self,
+        *,
+        execution_id: ExecutionId,
+        workflow_id: WorkflowId,
+        status: ExecutionStatus,
+        error: ExecutionError | None = None,
+    ) -> None:
+        """Persist a fresh snapshot of ``status`` for the execution, if wired.
+
+        Run-lifecycle recording (PENDING on submit, FAILED on configuration
+        errors) is distinct from checkpoint persistence: it keeps the
+        executions store observable from the moment a run is accepted until
+        its final state lands.
+        """
+        if self._executions is None:
+            return
+        await self._executions.save(
+            ExecutionState(
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                status=status,
+                started_at=datetime.now(UTC),
+                finished_at=datetime.now(UTC) if status is ExecutionStatus.FAILED else None,
+                error=error,
+            )
+        )
 
     async def _publish(
         self,
