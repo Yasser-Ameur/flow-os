@@ -16,7 +16,10 @@ from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
     InMemoryWorkflowRepository,
 )
-from flowforge.presentation.api.webhooks import WEBHOOK_SECRET_HEADER
+from flowforge.presentation.api.webhooks import (
+    LEGACY_WEBHOOK_SECRET_HEADER,
+    WEBHOOK_SECRET_HEADER,
+)
 from flowforge.presentation.main import create_app
 from flowforge_sdk import NodeContext, NodeResult
 
@@ -115,6 +118,21 @@ async def test_webhook_rejects_wrong_secret(api: tuple[FastAPI, AsyncClient]) ->
     )
 
     assert response.status_code == 401
+
+
+async def test_webhook_accepts_legacy_header(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    workflow = _workflow(webhook_secret="w3bh00k")
+    workflows: InMemoryWorkflowRepository = app.state.workflows
+    await workflows.save(workflow)
+
+    response = await client.post(
+        f"/webhooks/{workflow.id}",
+        headers={LEGACY_WEBHOOK_SECRET_HEADER: "w3bh00k"},
+        json={},
+    )
+
+    assert response.status_code == 202
 
 
 async def test_webhook_missing_secret_header_rejected(api: tuple[FastAPI, AsyncClient]) -> None:

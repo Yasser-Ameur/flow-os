@@ -3,8 +3,9 @@
 Webhooks let external systems start a workflow without bearer credentials. A
 workflow is webhook-enabled only when it has a configured
 ``webhook_secret``; callers must present the matching value in the
-``X-FlowForge-Webhook-Secret`` header. Secrets are compared in constant time
-and never exposed by any endpoint.
+``X-FlowOS-Webhook-Secret`` header. The legacy ``X-FlowForge-Webhook-Secret``
+header remains accepted for backwards compatibility. Secrets are compared in
+constant time and never exposed by any endpoint.
 """
 
 import hmac
@@ -28,7 +29,8 @@ from flowforge.presentation.api.schemas import RunRead
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
-WEBHOOK_SECRET_HEADER = "X-FlowForge-Webhook-Secret"
+WEBHOOK_SECRET_HEADER = "X-FlowOS-Webhook-Secret"
+LEGACY_WEBHOOK_SECRET_HEADER = "X-FlowForge-Webhook-Secret"
 
 WEBHOOK_RATE_LIMIT = 10
 WEBHOOK_RATE_WINDOW_SECONDS = 60
@@ -44,6 +46,7 @@ async def trigger_webhook(
     scheduler: Scheduler = Depends(get_scheduler),
     audit: AuditService = Depends(get_audit_service),
     webhook_secret: str | None = Header(default=None, alias=WEBHOOK_SECRET_HEADER),
+    legacy_webhook_secret: str | None = Header(default=None, alias=LEGACY_WEBHOOK_SECRET_HEADER),
     body: dict[str, Any] | None = None,
 ) -> RunRead:
     """Start the webhook-enabled workflow and return its job id.
@@ -57,7 +60,8 @@ async def trigger_webhook(
         raise HTTPException(status_code=404, detail="workflow not found") from None
     if workflow.webhook_secret is None:
         raise HTTPException(status_code=404, detail="workflow not found") from None
-    if webhook_secret is None or not hmac.compare_digest(webhook_secret, workflow.webhook_secret):
+    provided = webhook_secret if webhook_secret is not None else legacy_webhook_secret
+    if provided is None or not hmac.compare_digest(provided, workflow.webhook_secret):
         await audit.record(
             action=AuditAction.WEBHOOK_TRIGGER,
             resource_type="workflow",
