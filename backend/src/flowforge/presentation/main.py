@@ -8,7 +8,10 @@ in-memory adapters and can be overridden for tests or alternate deployments.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
@@ -41,11 +44,15 @@ from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from flowforge.application.ports import (
         ExecutionRepository,
         NodeRegistry,
         WorkflowRepository,
     )
+
+WORKER_POLL_INTERVAL_SECONDS = 0.05
 
 
 def create_app(
@@ -54,6 +61,7 @@ def create_app(
     executions: ExecutionRepository | None = None,
     scheduler: Scheduler | None = None,
     registry: NodeRegistry | None = None,
+    start_worker: bool = False,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -65,6 +73,9 @@ def create_app(
             scheduler's own dependencies consistent with the injected stores.
         registry: Node registry used by the scheduler and exposed through
             the ``/nodes`` endpoints; defaults to entry-point discovery.
+        start_worker: When true, the application lifespan runs the job
+            scheduler in the background until shutdown. Keep disabled in
+            tests that drive the scheduler manually to avoid races.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
@@ -92,7 +103,22 @@ def create_app(
     audit_service = AuditService(log=audit_log)
     credential_repository = InMemoryCredentialRepository()
     rate_limiter = SlidingWindowRateLimiter()
-    app = FastAPI(title="FlowForge API", version=__version__)
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+        worker_task: asyncio.Task[None] | None = None
+        if start_worker:
+            worker_task = asyncio.create_task(
+                app_scheduler.run_forever(poll_interval=WORKER_POLL_INTERVAL_SECONDS),
+                name="flowforge-job-worker",
+            )
+        yield
+        if worker_task is not None:
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
+
+    app = FastAPI(title="FlowForge API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
     app.state.registry = node_registry
@@ -116,4 +142,4 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(start_worker=True)
