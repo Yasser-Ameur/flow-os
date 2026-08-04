@@ -102,16 +102,16 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 ## Phase 6 — Frontend
 
-- [ ] Authentication flow and token store
-- [ ] API client and Zustand stores
-- [ ] Workflow list page
-- [ ] React Flow graph editor
-- [ ] Monaco editor node configuration
-- [ ] Live execution viewer (WebSocket)
-- [ ] Credentials manager
-- [ ] Settings and RBAC-aware UI
+- [x] Authentication flow and token store
+- [x] API client and Zustand stores
+- [x] Workflow list page
+- [x] React Flow graph editor
+- [x] Monaco editor node configuration
+- [x] Live execution viewer (WebSocket)
+- [x] Credentials manager
+- [x] Settings and RBAC-aware UI
 
-**Status:** ⬜ Planned
+**Status:** ✅ Done
 
 ## Phase 7 — Documentation, examples, release
 

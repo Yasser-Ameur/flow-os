@@ -76,7 +76,7 @@ adapter is swappable.
 | Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
 | Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |
 | Observability | structlog (console/JSON) · Prometheus `/metrics` · OpenTelemetry (OTLP/HTTP) |
-| Frontend    | React · TypeScript · Vite · TailwindCSS (scaffold); React Flow · Monaco · Zustand planned (Phase 6) |
+| Frontend    | React 19 · TypeScript · Vite · TailwindCSS · React Router · Zustand · React Flow graph editor · Monaco node configuration |
 | Tooling     | uv · Ruff · mypy (strict) · pytest (95%+ coverage) · GitHub Actions         |
 
 > Entries marked *planned* land in the phases tracked on [ROADMAP.md](ROADMAP.md);

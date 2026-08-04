@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Frontend control plane (Phase 6).
+  - Authentication flow with a Zustand token store persisted to
+    `localStorage`, a login page, and a first-run bootstrap page that seeds
+    the administrator account; every API call injects the bearer token and
+    signs the user out on `401`.
+  - Typed API client over `fetch` mirroring the backend schemas, plus
+    Zustand stores for auth, workflows, executions, and credentials.
+  - Workflow list page with create, run, edit, and delete actions gated by
+    permission.
+  - React Flow graph editor: node palette, drag-and-connect edges, layered
+    auto-layout, per-node and per-edge inspection, and dirty tracking that
+    persists edits through `PUT /workflows/{id}`.
+  - Node configuration is edited with Monaco (JSON with live validation).
+  - Live execution viewer that loads the initial state over REST and streams
+    `snapshot`/`event` frames over the WebSocket, with an auto-scrolling
+    event log.
+  - Credentials manager with type-aware secret forms (API key, bearer, basic).
+  - Settings page with RBAC-aware sections: account, node registry
+    (`system.read`), audit log (`audit.read`), and user management
+    (`user.manage`).
+  - The Vite dev server proxies API and WebSocket traffic to the backend;
+    the target is overridable with `VITE_PROXY_TARGET`.
+
+- Workflow definition updates: `PUT /workflows/{id}` (`workflow.write`)
+  replaces a definition, preserves the workflow id, and bumps the version so
+  every stored definition is a monotonic revision. Mirrors create semantics
+  (`422` on validation issues, `404` when the workflow does not exist).
+
+- The WebSocket execution stream accepts the bearer token as a `token`
+  query parameter in addition to the `Authorization` header, since browsers
+  cannot attach request headers to a `WebSocket`.
+
 - Observability: structured logging, Prometheus metrics, and OpenTelemetry.
   - Logging is built on structlog: console output in development, JSON lines
     when `FLOWOS_LOG_FORMAT=json` (or any non-development deployment). The
