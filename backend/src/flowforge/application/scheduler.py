@@ -77,6 +77,7 @@ class Scheduler:
         workflow_id: WorkflowId,
         payload: Mapping[str, object] | None = None,
         trigger: str = "manual",
+        execution_id: ExecutionId | None = None,
     ) -> str:
         """Enqueue a job for ``workflow_id`` and return its id.
 
@@ -88,6 +89,7 @@ class Scheduler:
             workflow_id=workflow_id,
             trigger=trigger,
             payload=payload or {},
+            execution_id=execution_id,
         )
         await self._queue.enqueue(job)
         return job.job_id
@@ -105,7 +107,7 @@ class Scheduler:
         job = await self._queue.claim()
         if job is None:
             return False
-        execution_id = ExecutionId(uuid4())
+        execution_id = job.execution_id or ExecutionId(uuid4())
         try:
             await self._run_job(job, execution_id)
         except Exception:

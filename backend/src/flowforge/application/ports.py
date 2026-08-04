@@ -296,6 +296,8 @@ class Job:
         workflow_id: Workflow to execute.
         trigger: How the job was scheduled (``manual``, ``cron``, ``webhook``).
         payload: JSON-like inputs to the workflow.
+        execution_id: Client-assigned identifier for the resulting execution;
+            when omitted the scheduler generates one at run time.
         created_at: When the job was enqueued.
     """
 
@@ -303,4 +305,5 @@ class Job:
     workflow_id: WorkflowId
     trigger: str = "manual"
     payload: Mapping[str, object] = field(default_factory=dict)
+    execution_id: ExecutionId | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

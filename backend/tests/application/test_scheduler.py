@@ -18,7 +18,7 @@ from flowforge.application.events import (
 )
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.execution import ErrorKind
-from flowforge.domain.ids import EdgeId, NodeId, WorkflowId
+from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge_sdk import NodeContext, NodeResult
@@ -142,6 +142,29 @@ async def test_submit_enqueues_job_and_returns_id() -> None:
     assert job.workflow_id == workflow.id
     assert job.trigger == "webhook"
     assert job.payload == {"x": 1}
+    assert job.execution_id is None
+
+
+async def test_run_one_reuses_job_execution_id() -> None:
+    bus = EventBus()
+    recorder = EventRecorder(bus)
+    queue = MemoryJobQueue()
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=queue,
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+        bus=bus,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    assert await scheduler.run_one() is True
+
+    started = await _wait_for(recorder, KIND_JOB_STARTED)
+    succeeded = await _wait_for(recorder, KIND_JOB_SUCCEEDED)
+    assert started.execution_id == execution_id
+    assert succeeded.execution_id == execution_id
 
 
 async def test_run_one_returns_false_when_queue_empty() -> None:
