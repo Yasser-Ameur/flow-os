@@ -104,6 +104,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Retry-After` header; denials are audited. Applied to login
     (`POST /auth/login`) and the public webhook trigger
     (`POST /webhooks/{workflow_id}`).
+- End-to-end run lifecycle.
+  - Manual run and webhook triggers now assign and return an `execution_id`
+    and record a `pending` snapshot at submission, so every run is observable
+    (via the execution history and the WebSocket stream) from the moment it
+    is queued. Configuration failures (unknown workflow, invalid workflow)
+    record a `failed` execution snapshot.
+  - The job worker now runs from the API lifespan: `create_app` gained a
+    `start_worker` option (enabled for the module-level `app`) that drives the
+    scheduler in the background, so submitted runs are executed without a
+    separate process and the finished execution is inspectable through the
+    history endpoints.
+  - WebSocket execution streams close immediately with code `1000` when the
+    execution is already in a terminal state, instead of polling forever for
+    events that can no longer arrive.
 - **(Planned)** Persistence, OAuth2/Argon2 authentication hardening,
   observability, the remaining REST endpoints, WebSockets, and the React
   frontend.
