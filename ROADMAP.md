@@ -81,9 +81,10 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] RBAC enforcement (workflow, execution, run, node registry, WebSocket stream)
 - [x] Admin-seeded user bootstrap (`POST /auth/bootstrap` seeds the admin
   account; `POST /auth/users` is protected behind `user.manage`)
-- [ ] structlog, Prometheus, OpenTelemetry
+- [x] structlog structured logging (`console`/`json` renderers), Prometheus
+  `/metrics`, OpenTelemetry tracing via OTLP/HTTP
 
-**Status:** ⏳ In progress
+**Status:** ✅ Done
 
 ## Phase 5 — API
 

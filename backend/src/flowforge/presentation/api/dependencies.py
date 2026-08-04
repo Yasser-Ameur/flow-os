@@ -28,6 +28,7 @@ from flowforge.application.ports import (
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditOutcome
 from flowforge.domain.identity import Permission, User
+from flowforge.observability.metrics import Metrics
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
@@ -70,6 +71,11 @@ def get_credential_repository(request: Request) -> CredentialRepository:
 def get_rate_limiter(request: Request) -> RateLimiter:
     """Return the shared rate limiter."""
     return cast("RateLimiter", request.app.state.rate_limiter)
+
+
+def get_metrics(request: Request) -> Metrics:
+    """Return the application's Prometheus metrics registry."""
+    return cast("Metrics", request.app.state.metrics)
 
 
 async def get_current_user(

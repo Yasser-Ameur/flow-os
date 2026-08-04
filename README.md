@@ -75,7 +75,7 @@ adapter is swappable.
 | Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
 | Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
 | Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |
-| Observability | planned (Phase 4): structlog · OpenTelemetry · Prometheus                 |
+| Observability | structlog (console/JSON) · Prometheus `/metrics` · OpenTelemetry (OTLP/HTTP) |
 | Frontend    | React · TypeScript · Vite · TailwindCSS (scaffold); React Flow · Monaco · Zustand planned (Phase 6) |
 | Tooling     | uv · Ruff · mypy (strict) · pytest (95%+ coverage) · GitHub Actions         |
 

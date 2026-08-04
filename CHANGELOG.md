@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Observability: structured logging, Prometheus metrics, and OpenTelemetry.
+  - Logging is built on structlog: console output in development, JSON lines
+    when `FLOWOS_LOG_FORMAT=json` (or any non-development deployment). The
+    uvicorn loggers are routed through the same processor pipeline so every
+    process-wide event is structured.
+  - `GET /metrics` exposes a Prometheus scrape target with request counters
+    and duration histograms (UUID path segments collapsed to `{id}`) plus an
+    execution-outcome counter fed by the event bus.
+  - `setup_tracing` configures an OTLP/HTTP exporter when
+    `OTEL_EXPORTER_OTLP_ENDPOINT` (or `FLOWOS_OTEL_ENDPOINT`) is set and
+    otherwise runs as a no-op; every HTTP request is wrapped in a server span.
+  - New settings: `FLOWOS_LOG_LEVEL`, `FLOWOS_LOG_FORMAT`,
+    `FLOWOS_OTEL_ENDPOINT`, `FLOWOS_OTEL_SERVICE_NAME`.
+
 - Admin-seeded user bootstrap.
   - `POST /auth/bootstrap` seeds the first account, which is granted the
     `admin` role. It only succeeds while the deployment has no accounts

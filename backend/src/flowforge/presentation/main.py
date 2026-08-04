@@ -22,7 +22,12 @@ from redis.asyncio import ConnectionPool
 from flowforge import __version__
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
-from flowforge.application.events import EventBus
+from flowforge.application.events import (
+    KIND_EXECUTION_CANCELLED,
+    KIND_EXECUTION_FAILED,
+    KIND_EXECUTION_SUCCEEDED,
+    EventBus,
+)
 from flowforge.application.scheduler import Scheduler
 from flowforge.config import Settings
 from flowforge.infrastructure.db import create_engine, create_session_factory
@@ -46,12 +51,20 @@ from flowforge.infrastructure.repositories import (
 )
 from flowforge.infrastructure.secrets import FernetSecretCipher
 from flowforge.infrastructure.security import Argon2PasswordHasher, JwtTokenService
+from flowforge.observability import (
+    Metrics,
+    PrometheusMiddleware,
+    TracingMiddleware,
+    configure_logging,
+    setup_tracing,
+)
 from flowforge.presentation.api.audit import router as audit_router
 from flowforge.presentation.api.auth import router as auth_router
 from flowforge.presentation.api.credentials import router as credentials_router
 from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
+from flowforge.presentation.api.observability import router as observability_router
 from flowforge.presentation.api.runs import router as runs_router
 from flowforge.presentation.api.streams import router as streams_router
 from flowforge.presentation.api.webhooks import router as webhooks_router
@@ -154,8 +167,17 @@ def create_app(
             or ``FLOWOS_REDIS_URL``.
     """
     settings = settings if settings is not None else Settings.from_env()
+    configure_logging(settings)
+    tracer = setup_tracing(settings)
+    metrics = Metrics()
     node_registry = registry or EntryPointNodeRegistry()
     event_bus = EventBus()
+    for kind in (
+        KIND_EXECUTION_SUCCEEDED,
+        KIND_EXECUTION_FAILED,
+        KIND_EXECUTION_CANCELLED,
+    ):
+        event_bus.subscribe(metrics.execution_finished, kind=kind)
     resources: _ProductionResources | None = None
     user_repository: UserRepository
     audit_log: AuditLogRepository
@@ -222,7 +244,12 @@ def create_app(
     app.state.audit_log = audit_log
     app.state.credentials = credential_repository
     app.state.rate_limiter = rate_limiter
+    app.state.metrics = metrics
+    app.state.tracer = tracer
+    app.add_middleware(TracingMiddleware, tracer=tracer)
+    app.add_middleware(PrometheusMiddleware, metrics=metrics)
     app.include_router(health_router)
+    app.include_router(observability_router)
     app.include_router(auth_router)
     app.include_router(audit_router)
     app.include_router(credentials_router)
