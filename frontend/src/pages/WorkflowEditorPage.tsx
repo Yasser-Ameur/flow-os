@@ -27,6 +27,7 @@ import {
   NodeConfigPanel,
 } from '../components/editor/NodeConfigPanel'
 import { NodePalette } from '../components/editor/NodePalette'
+import { RunWorkflowDialog } from '../components/editor/RunWorkflowDialog'
 import { WorkflowNode } from '../components/editor/WorkflowNode'
 import type {
   WorkflowEdgeData,
@@ -61,6 +62,7 @@ function WorkflowEditor() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
+  const [runDialogOpen, setRunDialogOpen] = useState(false)
 
   const nodeTypes = useMemo(() => ({ workflow: WorkflowNode }), [])
 
@@ -244,18 +246,17 @@ function WorkflowEditor() {
     }
   }
 
-  async function onRun() {
+  async function onRun(payload: Record<string, unknown>) {
     if (workflow === null) {
       return
     }
     setRunning(true)
     setSaveError(null)
     try {
-      const run = await api.triggerRun(workflow.id)
+      const run = await api.triggerRun(workflow.id, payload)
       navigate(`/executions/${run.execution_id}`)
     } catch (err) {
       setSaveError(err instanceof ApiError ? err.message : 'failed to trigger run')
-    } finally {
       setRunning(false)
     }
   }
@@ -300,7 +301,11 @@ function WorkflowEditor() {
         </div>
         <div className="flex items-center gap-2">
           {canExecute && (
-            <Button variant="secondary" onClick={() => void onRun()} disabled={running}>
+            <Button
+              variant="secondary"
+              onClick={() => setRunDialogOpen(true)}
+              disabled={running}
+            >
               {running ? <Spinner /> : 'Run'}
             </Button>
           )}
@@ -366,6 +371,14 @@ function WorkflowEditor() {
           )}
         </aside>
       </div>
+
+      {runDialogOpen && workflow !== null && (
+        <RunWorkflowDialog
+          workflowName={workflow.name}
+          onClose={() => setRunDialogOpen(false)}
+          onRun={onRun}
+        />
+      )}
     </div>
   )
 }

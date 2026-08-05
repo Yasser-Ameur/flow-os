@@ -31,8 +31,23 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
     const workflow = await api.createWorkflow({
       name,
       description: description ?? null,
-      nodes: [{ id: 'start', node_type: 'core.noop', name: 'Start', config: {} }],
-      edges: [],
+      nodes: [
+        {
+          id: 'seed',
+          node_type: 'core.constant',
+          name: 'Seed',
+          config: { value: { greeting: 'Hello from FlowOS' } },
+        },
+        {
+          id: 'format',
+          node_type: 'core.template',
+          name: 'Format',
+          config: { template: '$greeting — $workflow.user' },
+        },
+      ],
+      edges: [
+        { id: 'seed-format', source: 'seed', target: 'format', condition: null, data_key: null },
+      ],
     })
     set({ workflows: [...get().workflows, { id: workflow.id, name: workflow.name, version: workflow.version }] })
     return { id: workflow.id, name: workflow.name, version: workflow.version }

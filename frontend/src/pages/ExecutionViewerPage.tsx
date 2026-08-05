@@ -199,9 +199,14 @@ export function ExecutionViewerPage() {
                         <p className="text-rose-300">{entry.error.message}</p>
                       )}
                       {entry.output !== undefined && entry.output !== null && (
-                        <pre className="whitespace-pre-wrap text-slate-300">
-                          {JSON.stringify(entry.output, null, 2)}
-                        </pre>
+                        <div className="rounded-md border border-slate-800 bg-slate-950 px-3 py-2">
+                          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-indigo-400">
+                            output
+                          </p>
+                          <pre className="whitespace-pre-wrap text-slate-300">
+                            {JSON.stringify(entry.output, null, 2)}
+                          </pre>
+                        </div>
                       )}
                     </li>
                   ))}
