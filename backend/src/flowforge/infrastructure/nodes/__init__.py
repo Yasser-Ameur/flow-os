@@ -7,6 +7,20 @@ special casing.
 
 from __future__ import annotations
 
+from flowforge.infrastructure.nodes.condition import ConditionNode
+from flowforge.infrastructure.nodes.constant import ConstantNode
+from flowforge.infrastructure.nodes.delay import DelayNode
+from flowforge.infrastructure.nodes.fail import FailNode
+from flowforge.infrastructure.nodes.http_request import HttpRequestNode
 from flowforge.infrastructure.nodes.noop import NoopNode
+from flowforge.infrastructure.nodes.template import TemplateNode
 
-__all__ = ["NoopNode"]
+__all__ = [
+    "ConditionNode",
+    "ConstantNode",
+    "DelayNode",
+    "FailNode",
+    "HttpRequestNode",
+    "NoopNode",
+    "TemplateNode",
+]

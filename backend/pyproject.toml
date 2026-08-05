@@ -28,6 +28,12 @@ dependencies = [
 
 [project.entry-points."flowforge.nodes"]
 "core.noop" = "flowforge.infrastructure.nodes.noop:NoopNode"
+"core.constant" = "flowforge.infrastructure.nodes.constant:ConstantNode"
+"core.delay" = "flowforge.infrastructure.nodes.delay:DelayNode"
+"core.http.request" = "flowforge.infrastructure.nodes.http_request:HttpRequestNode"
+"core.template" = "flowforge.infrastructure.nodes.template:TemplateNode"
+"core.condition" = "flowforge.infrastructure.nodes.condition:ConditionNode"
+"core.fail" = "flowforge.infrastructure.nodes.fail:FailNode"
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }

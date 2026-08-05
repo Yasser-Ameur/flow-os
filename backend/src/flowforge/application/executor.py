@@ -458,6 +458,7 @@ class WorkflowExecutor:
                 },
             ),
             inputs=cast("Mapping[str, object]", inputs),
+            workflow_inputs=workflow_inputs,
         )
         return await runner.run(context)
 
@@ -485,6 +486,7 @@ class WorkflowExecutor:
                 node_id=node_exec.node_id if node_exec is not None else None,
                 attempt=attempt,
                 error=error,
+                output=node_exec.output if node_exec is not None else None,
             )
         )
 

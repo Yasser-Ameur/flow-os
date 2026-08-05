@@ -74,13 +74,23 @@ def test_context_attempt_validation() -> None:
 
 
 def test_context_views_are_read_only() -> None:
-    context = _context(config={"x": 1}, inputs={"y": 2})
+    context = _context(config={"x": 1}, inputs={"y": 2}, workflow_inputs={"z": 3})
     with pytest.raises(TypeError):
         context.config["z"] = 3  # type: ignore[index]
     with pytest.raises(TypeError):
         context.inputs["w"] = 4  # type: ignore[index]
+    with pytest.raises(TypeError):
+        context.workflow_inputs["w"] = 5  # type: ignore[index]
     assert dict(context.config) == {"x": 1}
     assert dict(context.inputs) == {"y": 2}
+    assert dict(context.workflow_inputs) == {"z": 3}
+
+
+def test_context_defaults() -> None:
+    context = _context()
+    assert context.config == {}
+    assert context.inputs == {}
+    assert context.workflow_inputs == {}
 
 
 def test_base_node_cannot_be_instantiated() -> None:

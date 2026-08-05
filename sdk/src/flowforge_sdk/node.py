@@ -108,7 +108,10 @@ class NodeContext:
         node_name: Human-readable name of this node.
         attempt: One-based attempt number; ``1`` is the first run.
         config: Node configuration from the workflow definition.
-        inputs: Resolved inputs delivered through incoming edges.
+        inputs: Resolved inputs delivered through incoming edges, keyed by the
+            source node id.
+        workflow_inputs: The payload the workflow was executed with; exposed
+            to nodes so they can react to run-specific data.
     """
 
     workflow_id: UUID
@@ -118,12 +121,14 @@ class NodeContext:
     attempt: int
     config: Mapping[str, object] = field(default_factory=dict)
     inputs: Mapping[str, object] = field(default_factory=dict)
+    workflow_inputs: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
             raise ValueError(f"attempt must be >= 1, got {self.attempt}")
         object.__setattr__(self, "config", MappingProxyType(dict(self.config)))
         object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
+        object.__setattr__(self, "workflow_inputs", MappingProxyType(dict(self.workflow_inputs)))
 
 
 class BaseNode(ABC):

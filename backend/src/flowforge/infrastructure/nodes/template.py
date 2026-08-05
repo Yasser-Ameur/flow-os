@@ -1,0 +1,86 @@
+"""The ``core.template`` node: renders a string template from run data.
+
+The template is a plain string using ``$name`` substitutions resolved against
+the merged node inputs and the workflow payload. Dotted paths are supported
+(for example ``$order.total``); ``$$`` renders a literal dollar sign. Missing
+variables are an error, so a typo fails the node instead of producing
+surprising output.
+
+Use ``core.template`` for output formatting, request body assembly, or any
+"build a string from data" step.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+
+from flowforge.application.expressions import ExpressionError
+from flowforge.infrastructure.nodes._common import merge_inputs
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+_VARIABLE = re.compile(r"\$(?P<dollar>\$)|\$(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)")
+
+
+class TemplateNode(BaseNode):
+    """Renders the configured ``template`` against merged inputs and payload."""
+
+    manifest = NodeManifest(
+        node_type="core.template",
+        display_name="Template",
+        description="Renders a string template from node inputs and the run payload.",
+        category="core",
+        icon="template",
+        version="1.0.0",
+        output_keys=("text",),
+        config_schema={
+            "template": {
+                "type": "string",
+                "description": (
+                    "Text to render; reference data with $name or $path.to.value "
+                    "and escape a literal $ as $$."
+                ),
+            }
+        },
+    )
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        template = context.config.get("template")
+        if not isinstance(template, str) or not template.strip():
+            return NodeResult.failure("config key 'template' must be a non-empty string")
+        merged = merge_inputs(context.inputs, context.workflow_inputs)
+        scope: dict[str, object] = {
+            **merged,
+            "workflow": dict(context.workflow_inputs),
+            "input": merged,
+        }
+        try:
+            text = _render(template, scope)
+        except (ValueError, ExpressionError) as exc:
+            return NodeResult.failure(f"invalid template: {exc}")
+        return NodeResult.success({"text": text})
+
+
+def _render(template: str, context: Mapping[str, object]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match.group("dollar") is not None:
+            return "$"
+        raw_path = match.group("path")
+        assert raw_path is not None
+        current: object = context
+        for part in raw_path.split("."):
+            if not isinstance(current, Mapping) or part not in current:
+                raise ValueError(f"unknown template variable ${raw_path}")
+            current = current[part]
+        return _stringify(current)
+
+    return _VARIABLE.sub(replace, template)
+
+
+def _stringify(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
