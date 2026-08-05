@@ -25,6 +25,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `flowforge.nodes` entry-point group.
 - README and ROADMAP updated to reflect the completed Phase 4 and Phase 6
   work and the new documentation set.
+- MiniGoogle search engine integration.
+  - `services/minigoogle`: the MiniGoogle distributed search engine (Java 21)
+    as a pinned git submodule, built by `docker compose` as a standalone
+    service on port `8080`.
+  - `examples/minigoogle_nodes/`: a uv workspace member plugin
+    (`flowos-minigoogle-nodes`) exposing `mini.google.search`,
+    `mini.google.suggest`, `mini.google.stats`, and `mini.google.crawl`
+    workflow nodes. The base URL resolves from the node `base_url` config,
+    `$MINIGOOGLE_URL`, or a localhost default.
+  - `examples/workflows/minigoogle_search.json`: sample workflow that searches
+    the index and branches on whether results were found.
+  - `docs/minigoogle.md`: integration guide covering the Compose setup,
+    node reference, failure behavior, and known limitations.
+  - `docker-compose.yml` now also builds/runs MiniGoogle and wires
+    `MINIGOOGLE_URL` into the API container.
 
 ### Fixed
 

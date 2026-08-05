@@ -95,7 +95,8 @@ flowos/
 ├── contracts/      # Language-neutral wire contracts for the plugin protocol
 ├── frontend/       # React + TypeScript graph editor and management UI
 ├── docs/           # architecture, database, SDK, engine, API, deployment, developer
-├── examples/       # sample workflows and a reference plugin
+├── examples/       # sample workflows, a reference plugin, and MiniGoogle nodes
+├── services/       # vendored services as git submodules (MiniGoogle search engine)
 ├── .github/        # GitHub Actions CI/CD
 └── docker-compose.yml
 ```
@@ -121,7 +122,7 @@ Tracked live in [ROADMAP.md](ROADMAP.md).
 
 ```bash
 # 1. Clone and install backend + SDK
-git clone https://github.com/Yasser-Ameur-Dev/flow-os.git
+git clone --recurse-submodules https://github.com/Yasser-Ameur-Dev/flow-os.git
 cd flow-os
 uv sync --all-packages
 
@@ -152,8 +153,10 @@ implementation status table above.
 
 Guides for the architecture, database schema, plugin SDK, execution engine,
 API reference, deployment, and developer onboarding live under [`docs/`](docs/).
-Sample workflows and a reference plugin live under [`examples/`](examples/).
-The live API reference is served at `/docs` when the API is running.
+Sample workflows, a reference plugin, and the MiniGoogle integration nodes live
+under [`examples/`](examples/); see [`docs/minigoogle.md`](docs/minigoogle.md)
+for the search-engine integration. The live API reference is served at `/docs`
+when the API is running.
 
 ## Contributing
 

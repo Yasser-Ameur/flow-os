@@ -31,6 +31,23 @@ services:
       timeout: 5s
       retries: 10
 
+  minigoogle:
+    build:
+      context: ./services/minigoogle
+      dockerfile: Dockerfile
+    container_name: flowos-minigoogle
+    environment:
+      NODE_TYPE: STANDALONE
+      NODE_PORT: 8080
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
   api:
     build:
       context: .
@@ -40,12 +57,15 @@ services:
       FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@postgres:5432/flowos
       FLOWOS_REDIS_URL: redis://redis:6379/0
       FLOWOS_SECRET_ENCRYPTION_KEY: 4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M=
+      MINIGOOGLE_URL: http://minigoogle:8080
     ports:
       - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      minigoogle:
         condition: service_healthy
 
 volumes:

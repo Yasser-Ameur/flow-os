@@ -12,6 +12,7 @@ members = [
     "flowforge",
     "flowforge-contracts",
     "flowforge-sdk",
+    "flowos-minigoogle-nodes",
 ]
 
 [[package]]
@@ -524,6 +525,21 @@ source = { editable = "contracts" }
 name = "flowforge-sdk"
 version = "0.1.0"
 source = { editable = "sdk" }
+
+[[package]]
+name = "flowos-minigoogle-nodes"
+version = "0.1.0"
+source = { editable = "examples/minigoogle_nodes" }
+dependencies = [
+    { name = "flowforge-sdk" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "flowforge-sdk", editable = "sdk" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+]
 
 [[package]]
 name = "googleapis-common-protos"

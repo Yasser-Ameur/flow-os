@@ -17,10 +17,14 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY backend/pyproject.toml backend/pyproject.toml
 COPY sdk/pyproject.toml sdk/pyproject.toml
+COPY contracts/pyproject.toml contracts/pyproject.toml
+COPY examples/minigoogle_nodes/pyproject.toml examples/minigoogle_nodes/pyproject.toml
 
 # Copy sources.
 COPY backend/src backend/src
 COPY sdk/src sdk/src
+COPY contracts/src contracts/src
+COPY examples/minigoogle_nodes/src examples/minigoogle_nodes/src
 
 # Copy the Alembic migration environment so the runtime image can run
 # `alembic upgrade head` against the configured database at startup.

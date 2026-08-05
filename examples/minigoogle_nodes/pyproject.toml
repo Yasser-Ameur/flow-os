@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flowos-minigoogle-nodes"
+version = "0.1.0"
+description = "FlowOS plugin exposing MiniGoogle search engine nodes."
+requires-python = ">=3.13"
+dependencies = [
+  "flowforge-sdk",
+  "httpx>=0.28,<1",
+]
+
+[project.entry-points."flowforge.nodes"]
+search = "flowos_minigoogle_nodes.nodes:SearchNode"
+suggest = "flowos_minigoogle_nodes.nodes:SuggestNode"
+stats = "flowos_minigoogle_nodes.nodes:StatsNode"
+crawl = "flowos_minigoogle_nodes.nodes:CrawlNode"
+
+[tool.uv.sources]
+flowforge-sdk = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flowos_minigoogle_nodes"]

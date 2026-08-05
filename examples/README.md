@@ -12,6 +12,7 @@ API, including authentication).
 | `hello.json`             | Minimal starter: `core.constant` seeds data, `core.template` renders it.   |
 | `order_gate.json`        | Conditional branch: `core.condition` gates two downstream paths; the large order is confirmed, the small order fails with `core.fail`. Includes a parallel branch (`greeting`) and cross-branch data reuse. |
 | `http_request.json`      | Outbound HTTP: `core.http.request` fetches a URL supplied by a constant node and a template reports the status. |
+| `minigoogle_search.json` | Search integration: `mini.google.search` queries a MiniGoogle instance and a `core.condition` branches on whether results came back. |
 
 ### Running the order gate
 
@@ -74,3 +75,22 @@ curl http://localhost:8000/nodes -H 'Authorization: Bearer <token>'
 Use them in a workflow with `node_type: "flowos.demo.sum"` /
 `"flowos.demo.uppercase"`. See [docs/sdk.md](../docs/sdk.md) for the full SDK
 guide.
+
+## `minigoogle_nodes/`
+
+A uv workspace member plugin exposing MiniGoogle as workflow nodes
+(`mini.google.search`, `mini.google.suggest`, `mini.google.stats`,
+`mini.google.crawl`). It is installed automatically by `uv sync` and inside
+the Docker image; restart the backend after installing and the nodes appear
+in the registry.
+
+```bash
+# point the plugin at a MiniGoogle instance (optional; defaults to localhost)
+$env:MINIGOOGLE_URL = "http://localhost:8080"
+
+curl http://localhost:8000/nodes -H 'Authorization: Bearer <token>'
+```
+
+See [docs/minigoogle.md](../docs/minigoogle.md) for the full integration
+guide, including the Docker Compose setup (`docker compose up` runs MiniGoogle
+on port `8080`).

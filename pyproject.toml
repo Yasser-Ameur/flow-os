@@ -1,10 +1,10 @@
 [tool.uv.workspace]
-members = ["backend", "sdk", "contracts"]
+members = ["backend", "sdk", "contracts", "examples/minigoogle_nodes"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-src = ["backend/src", "sdk/src", "contracts/src", "backend/tests"]
+src = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src", "backend/tests"]
 extend-exclude = [
   "frontend",
   "docs",
@@ -58,7 +58,7 @@ indent-style = "space"
 
 [tool.mypy]
 python_version = "3.13"
-files = ["backend/src", "sdk/src", "contracts/src"]
+files = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src"]
 strict = true
 plugins = ["pydantic.mypy"]
 warn_unused_configs = true
@@ -66,7 +66,7 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests", "sdk/tests", "contracts/tests"]
+testpaths = ["backend/tests", "sdk/tests", "contracts/tests", "examples/minigoogle_nodes/tests"]
 asyncio_mode = "auto"
 addopts = "-ra --strict-markers"
 markers = [

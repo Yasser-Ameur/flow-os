@@ -1,0 +1,21 @@
+{
+  "name": "MiniGoogle search",
+  "description": "Searches the MiniGoogle index and renders a summary. The seed constant supplies the query; no run payload is required.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "seed", "config": { "value": { "query": "distributed systems" } } },
+    { "id": "n2", "node_type": "mini.google.search", "name": "search", "config": { "query": "{{ inputs.n1.query }}" } },
+    { "id": "n3", "node_type": "core.template", "name": "summary", "config": { "template": "Search for '$query' found $total_results results in $execution_time_ms ms." } },
+    { "id": "n4", "node_type": "core.condition", "name": "has results", "config": { "expression": "input.total_results > 0" } },
+    { "id": "n5", "node_type": "core.fail", "name": "no results", "config": { "message": "No search results found." } },
+    { "id": "n6", "node_type": "core.noop", "name": "done", "config": {} }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n1", "target": "n3" },
+    { "id": "e4", "source": "n3", "target": "n4" },
+    { "id": "e5", "source": "n4", "target": "n5", "condition": "output.result == false" },
+    { "id": "e6", "source": "n4", "target": "n6", "condition": "output.result == true" },
+    { "id": "e7", "source": "n2", "target": "n4" }
+  ]
+}

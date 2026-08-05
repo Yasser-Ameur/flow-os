@@ -1,0 +1,3 @@
+[submodule "services/minigoogle"]
+	path = services/minigoogle
+	url = https://github.com/Yasser-Ameur-Dev/distributed-search-engine.git
