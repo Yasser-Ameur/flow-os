@@ -242,6 +242,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   canvas viewport initializes, re-triggering the effect in an endless loop.
   The effect now keys only on the workflow id, reads the React Flow instance
   through a stable ref, and its handlers are memoized.
+- Running a workflow from the workflow list now opens the same payload dialog
+  as the editor's Run action (instead of triggering a run with an empty
+  payload), so list runs can pass run-specific data to nodes and expressions.
 - The `RpcClient` constructor test no longer fails under Python 3.14 (the CI
   runtime), where `asyncio.get_event_loop()` raises instead of creating a loop
   implicitly. The test is async so it runs inside pytest-asyncio's event loop.

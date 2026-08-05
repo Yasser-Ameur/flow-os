@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 
 import { api, ApiError } from '../api/client'
-import type { RunRead } from '../api/types'
+import type { RunRead, WorkflowSummary } from '../api/types'
 import {
   Badge,
   Button,
@@ -16,6 +16,7 @@ import {
 } from '../components/ui'
 import { useAuth } from '../store/auth'
 import { useWorkflows } from '../store/workflows'
+import { RunWorkflowDialog } from '../components/editor/RunWorkflowDialog'
 
 function CreateWorkflowDialog({
   onCreated,
@@ -90,22 +91,23 @@ export function WorkflowsPage() {
   const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [running, setRunning] = useState<string | null>(null)
+  const [runTarget, setRunTarget] = useState<WorkflowSummary | null>(null)
 
   useEffect(() => {
     void load()
   }, [load])
 
-  async function onRun(workflowId: string) {
+  async function onRunWorkflow(payload: Record<string, unknown>) {
+    if (runTarget === null) {
+      return
+    }
     setActionError(null)
-    setRunning(workflowId)
     try {
-      const run: RunRead = await api.triggerRun(workflowId)
+      const run: RunRead = await api.triggerRun(runTarget.id, payload)
+      setRunTarget(null)
       navigate(`/executions/${run.execution_id}`)
     } catch (err) {
       setActionError(err instanceof ApiError ? err.message : 'failed to trigger run')
-    } finally {
-      setRunning(null)
     }
   }
 
@@ -183,12 +185,8 @@ export function WorkflowsPage() {
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2">
                       {canExecute && (
-                        <Button
-                          variant="secondary"
-                          onClick={() => void onRun(workflow.id)}
-                          disabled={running === workflow.id}
-                        >
-                          {running === workflow.id ? <Spinner /> : 'Run'}
+                        <Button variant="secondary" onClick={() => setRunTarget(workflow)}>
+                          Run
                         </Button>
                       )}
                       {canWrite && (
@@ -220,6 +218,14 @@ export function WorkflowsPage() {
             navigate(`/workflows/${id}`)
           }}
           onClose={() => setShowCreate(false)}
+        />
+      )}
+
+      {runTarget !== null && (
+        <RunWorkflowDialog
+          workflowName={runTarget.name}
+          onClose={() => setRunTarget(null)}
+          onRun={onRunWorkflow}
         />
       )}
     </div>
