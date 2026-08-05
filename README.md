@@ -31,6 +31,10 @@ maintainability, extensibility, performance, correctness, and testability.
 - **First-class plugin SDK.** Every node is a plugin. The FlowOS SDK exposes
   `BaseNode`, `NodeContext`, and a full `NodeManifest`; plugins are discovered via
   Python entry points — third-party plugins require zero core modifications.
+- **Bundled core nodes.** The default deployment ships `core.constant`,
+  `core.delay`, `core.http.request` (with an SSRF guard), `core.template`,
+  `core.condition`, `core.fail`, and `core.noop` — enough to build and run a
+  real workflow from the editor immediately.
 - **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
   in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
 - **Resilience built in.** Checkpointing, execution replay, and resume-from-failure come

@@ -110,6 +110,10 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Live execution viewer (WebSocket)
 - [x] Credentials manager
 - [x] Settings and RBAC-aware UI
+- [x] Bundled core node types: constant, delay, HTTP request, template,
+      condition, and fail (registered alongside `core.noop`)
+- [x] Run-with-payload execution from the editor
+- [x] Per-node output display in the execution viewer
 
 **Status:** ✅ Done
 

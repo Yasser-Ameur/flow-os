@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Bundled core node types so workflows can do real work out of the box. In
+  addition to `core.noop`, the default deployment now registers
+  `core.constant` (emit a fixed value), `core.delay` (sleep, then pass
+  through), `core.http.request` (outbound HTTP with a lightweight SSRF guard
+  that rejects loopback/private/link-local targets), `core.template` (render a
+  string with `$name`/`$path.to.value` substitutions from merged inputs and
+  the run payload), `core.condition` (evaluate an expression with the same
+  engine as conditional edges and expose `result`/`value`), and `core.fail`
+  (always fail with a configured message). Each is a plain SDK plugin with a
+  manifest (display name, description, config schema, input/output keys),
+  registered through the existing `flowforge.nodes` entry points.
+
+- The node SDK's `NodeContext` now carries `workflow_inputs` (the run
+  payload), so any node can react to run-specific data instead of relying
+  solely on edge-delivered inputs.
+
+- Frontend execution improvements.
+  - The editor's Run action opens a run dialog with a Monaco JSON payload
+    editor; the payload is sent with the run and exposed to nodes and
+    expressions as `workflow`.
+  - The execution viewer renders each streamed node output as a distinct
+    labelled block.
+  - New workflows are seeded with a runnable `constant → template` starter
+    graph so the editor is immediately demonstrable.
+
 - Frontend control plane (Phase 6).
   - Authentication flow with a Zustand token store persisted to
     `localStorage`, a login page, and a first-run bootstrap page that seeds
