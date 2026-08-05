@@ -15,7 +15,7 @@ import type {
   EdgeChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { api, ApiError } from '../api/client'
@@ -44,6 +44,8 @@ function WorkflowEditor() {
   const { workflowId } = useParams<{ workflowId: string }>()
   const navigate = useNavigate()
   const rf = useReactFlow()
+  const rfRef = useRef(rf)
+  rfRef.current = rf
 
   const hasPermission = useAuth((state) => state.hasPermission)
   const canWrite = hasPermission('workflow.write')
@@ -66,11 +68,11 @@ function WorkflowEditor() {
 
   const nodeTypes = useMemo(() => ({ workflow: WorkflowNode }), [])
 
-  function removeNode(id: string) {
+  const removeNode = useCallback((id: string) => {
     setFlowNodes((nodes) => nodes.filter((node) => node.id !== id))
     setFlowEdges((edges) => edges.filter((edge) => edge.source !== id && edge.target !== id))
     setSelection((current) => (current?.id === id ? null : current))
-  }
+  }, [])
 
   useEffect(() => {
     if (workflowId === undefined) {
@@ -114,7 +116,7 @@ function WorkflowEditor() {
         setName(loaded.name)
         setDescription(loaded.description ?? '')
         setSavedGraph(canonicalDefinition(nodes, edges))
-        window.setTimeout(() => rf.fitView({ padding: 0.2 }), 50)
+        window.setTimeout(() => rfRef.current.fitView({ padding: 0.2 }), 50)
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof ApiError ? err.message : 'failed to load workflow')
@@ -129,9 +131,9 @@ function WorkflowEditor() {
     return () => {
       cancelled = true
     }
-  }, [workflowId, rf])
+  }, [workflowId, removeNode])
 
-  function onNodesChange(changes: NodeChange<WorkflowFlowNode>[]) {
+  const onNodesChange = useCallback((changes: NodeChange<WorkflowFlowNode>[]) => {
     setFlowNodes((nodes) => applyNodeChanges(changes, nodes))
     const removed = changes.filter((change) => change.type === 'remove').map((change) => change.id)
     if (removed.length > 0) {
@@ -139,13 +141,13 @@ function WorkflowEditor() {
         edges.filter((edge) => !removed.includes(edge.source) && !removed.includes(edge.target)),
       )
     }
-  }
+  }, [])
 
-  function onEdgesChange(changes: EdgeChange<WorkflowFlowEdge>[]) {
+  const onEdgesChange = useCallback((changes: EdgeChange<WorkflowFlowEdge>[]) => {
     setFlowEdges((edges) => applyEdgeChanges(changes, edges))
-  }
+  }, [])
 
-  function onConnect(connection: Connection) {
+  const onConnect = useCallback((connection: Connection) => {
     if (connection.source === null || connection.target === null) {
       return
     }
@@ -156,30 +158,39 @@ function WorkflowEditor() {
       data: { condition: null, data_key: null },
     }
     setFlowEdges((edges) => [...edges, edge])
-  }
+  }, [])
 
-  function onSelectionChange(params: OnSelectionChangeParams<WorkflowFlowNode, WorkflowFlowEdge>) {
-    if (params.nodes.length > 0) {
-      setSelection({ kind: 'node', id: params.nodes[0]?.id ?? '' })
-    } else if (params.edges.length > 0) {
-      setSelection({ kind: 'edge', id: params.edges[0]?.id ?? '' })
-    } else {
-      setSelection(null)
-    }
-  }
+  const onSelectionChange = useCallback(
+    (params: OnSelectionChangeParams<WorkflowFlowNode, WorkflowFlowEdge>) => {
+      if (params.nodes.length > 0) {
+        setSelection({ kind: 'node', id: params.nodes[0]?.id ?? '' })
+      } else if (params.edges.length > 0) {
+        setSelection({ kind: 'edge', id: params.edges[0]?.id ?? '' })
+      } else {
+        setSelection(null)
+      }
+    },
+    [],
+  )
 
-  function addNode(nodeType: string, displayName: string) {
-    const id = crypto.randomUUID()
-    const position = rf.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 })
-    const node: WorkflowFlowNode = {
-      id,
-      type: 'workflow',
-      position,
-      data: { label: displayName, nodeType, config: {}, onDelete: () => removeNode(id) },
-    }
-    setFlowNodes((nodes) => [...nodes, node])
-    setSelection({ kind: 'node', id })
-  }
+  const addNode = useCallback(
+    (nodeType: string, displayName: string) => {
+      const id = crypto.randomUUID()
+      const position = rf.screenToFlowPosition({
+        x: window.innerWidth / 2,
+        y: window.innerHeight / 2,
+      })
+      const node: WorkflowFlowNode = {
+        id,
+        type: 'workflow',
+        position,
+        data: { label: displayName, nodeType, config: {}, onDelete: () => removeNode(id) },
+      }
+      setFlowNodes((nodes) => [...nodes, node])
+      setSelection({ kind: 'node', id })
+    },
+    [rf, removeNode],
+  )
 
   function renameNode(id: string, label: string) {
     setFlowNodes((nodes) =>
