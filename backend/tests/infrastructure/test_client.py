@@ -373,7 +373,7 @@ async def test_close_is_idempotent() -> None:
     assert client.is_closed
 
 
-def test_constructor_rejects_non_positive_timeout() -> None:
+async def test_constructor_rejects_non_positive_timeout() -> None:
     host, _peer = connect_pair()
     with pytest.raises(ValueError, match="request_timeout"):
         RpcClient(host, request_timeout=0)
