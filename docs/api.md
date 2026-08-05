@@ -1,0 +1,217 @@
+# API Reference
+
+The FlowOS API is a FastAPI application. Interactive docs are served at
+`/docs` (Swagger UI) when the API is running. All endpoints except health,
+metrics, and the webhook trigger require a bearer token
+(`Authorization: Bearer <token>`); a missing or invalid token answers `401`
+with a `WWW-Authenticate: Bearer` header. Authorization failures answer `403`.
+
+The `base_url` is `http://localhost:8000` in development (see the
+[deployment guide](deployment.md)). All timestamps are UTC ISO-8601.
+
+## Authentication
+
+Roles: `viewer`, `operator`, `admin`. Permissions are granular strings; the
+column below is the permission each endpoint enforces.
+
+| Method | Path                      | Permission      | Notes                                  |
+| ------ | ------------------------- | --------------- | -------------------------------------- |
+| POST   | `/auth/token`             | public          | OAuth2 password flow (form-encoded)    |
+| POST   | `/auth/login`             | public          | JSON login                             |
+| POST   | `/auth/bootstrap`         | public          | Seed first account (admin); `409` once accounts exist |
+| POST   | `/auth/users`             | `user.manage`   | Create a user                          |
+| GET    | `/auth/users`             | `user.manage`   | List users                             |
+| GET    | `/auth/me`                | any token       | Current account                        |
+
+Login endpoints are rate-limited to 5 requests per 60 seconds per client IP;
+over-budget requests answer `429` with a `Retry-After` header. Login attempts
+(both outcomes) and permission denials are audited.
+
+**`POST /auth/login`**
+
+```json
+{ "email": "admin@example.com", "password": "secret" }
+```
+
+```json
+{ "token": "<jwt>", "token_type": "bearer", "user": { "id": "...", "email": "admin@example.com", "roles": ["admin"] } }
+```
+
+**`POST /auth/token`** — the same exchange over `application/x-www-form-urlencoded`
+with `username`/`password`, returning `{ "access_token", "token_type" }`, for
+the interactive docs and standard OAuth2 clients.
+
+**`POST /auth/bootstrap`** — `{ "email", "password" }` (password ≥ 8 chars).
+Succeeds only while the deployment has no accounts; afterwards answers `409`.
+
+## Workflows
+
+| Method | Path                      | Permission       | Notes |
+| ------ | ------------------------- | ---------------- | ----- |
+| GET    | `/workflows`              | `workflow.read`  | List summaries |
+| POST   | `/workflows`              | `workflow.write` | Create (201) |
+| GET    | `/workflows/{id}`         | `workflow.read`  | Full definition |
+| PUT    | `/workflows/{id}`         | `workflow.write` | Replace; id preserved, version incremented |
+| DELETE | `/workflows/{id}`         | `workflow.delete`| (204) |
+| GET    | `/workflows/{id}/executions` | `execution.read` | Executions of this workflow |
+
+A workflow definition:
+
+```json
+{
+  "name": "Order gate",
+  "description": "Confirms large orders and rejects small ones.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "seed", "config": { "value": { "amount": 120, "name": "World" } } },
+    { "id": "n2", "node_type": "core.delay", "name": "pace", "config": { "seconds": 1 } },
+    { "id": "n3", "node_type": "core.template", "name": "greeting", "config": { "template": "Hello, $name - $workflow.user!" } },
+    { "id": "n4", "node_type": "core.condition", "name": "gate", "config": { "expression": "input.amount >= 100" } },
+    { "id": "n5", "node_type": "core.template", "name": "confirm", "config": { "template": "Thanks, $workflow.user - your order of $amount is confirmed." } },
+    { "id": "n6", "node_type": "core.fail", "name": "reject", "config": { "message": "Order too small." } }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n2", "target": "n4" },
+    { "id": "e4", "source": "n4", "target": "n5", "condition": "output.result == true" },
+    { "id": "e5", "source": "n4", "target": "n6", "condition": "output.result == false" },
+    { "id": "e6", "source": "n1", "target": "n5", "data_key": "amount" }
+  ],
+  "webhook_secret": "optional-shared-secret"
+}
+```
+
+Edge fields: `condition` is an expression evaluated against the source's output
+(`output`) and the run payload (`workflow`); `data_key` routes a single output
+field to the target. Validation failures answer `422` with a structured detail
+list (`severity`, `code`, `message`, `node_id`, `edge_id`). The response never
+contains `webhook_secret`; it reports `webhook_enabled` instead.
+
+## Executions
+
+| Method | Path                      | Permission      | Notes |
+| ------ | ------------------------- | --------------- | ----- |
+| GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` filter |
+| GET    | `/executions/{execution_id}` | `execution.read` | Latest snapshot |
+
+A snapshot:
+
+```json
+{
+  "execution_id": "...",
+  "workflow_id": "...",
+  "status": "succeeded",
+  "started_at": "2026-01-01T00:00:00Z",
+  "finished_at": "2026-01-01T00:00:05Z",
+  "error": null
+}
+```
+
+`status` is one of `pending | running | paused | succeeded | failed |
+cancelled`. `error` is `{ "kind", "message", "node_id", "attempt" }` where
+`kind` is `configuration | timeout | retry_exhausted | runtime | cancelled`.
+
+## Runs
+
+| Method | Path                      | Permission        | Notes |
+| ------ | ------------------------- | ----------------- | ----- |
+| POST   | `/workflows/{workflow_id}/runs` | `workflow.execute` | Queue a manual run (202) |
+
+Body: `{ "payload": { ... } }` (defaults to `{}`). The payload is exposed to
+nodes and expressions as `workflow`. Response:
+
+```json
+{ "job_id": "…", "workflow_id": "…", "execution_id": "…", "status": "queued" }
+```
+
+## Webhooks
+
+| Method | Path                      | Permission | Notes |
+| ------ | ------------------------- | ---------- | ----- |
+| POST   | `/webhooks/{workflow_id}` | public     | Start a webhook-enabled workflow (202) |
+
+The request body becomes the run payload. Authentication is the
+`X-FlowOS-Webhook-Secret` header (legacy `X-FlowForge-Webhook-Secret` still
+accepted), compared in constant time. Unknown ids and workflows without a
+secret both answer `404` so the endpoint does not leak which ids exist; a wrong
+secret answers `401`. Rate-limited to 10 requests per 60 seconds per IP.
+Accepted and rejected attempts are audited. Response is the same `RunRead` as
+manual runs.
+
+## Credentials
+
+| Method | Path                      | Permission       | Notes |
+| ------ | ------------------------- | ---------------- | ----- |
+| GET    | `/credentials`            | `credential.read`| List summaries (no secret values) |
+| POST   | `/credentials`            | `credential.write` | Store (201) |
+| GET    | `/credentials/{id}`       | `credential.read`| Masked payload |
+| DELETE | `/credentials/{id}`       | `credential.write` | (204) |
+
+`POST /credentials`:
+
+```json
+{ "name": "stripe", "credential_type": "api_key", "payload": { "key": "sk_live_…" } }
+```
+
+`credential_type` is one of `api_key | bearer | basic`. Every response returns
+the payload **masked** (values replaced with `***`); plaintext is accepted only
+on create.
+
+## Node registry
+
+| Method | Path                      | Permission  | Notes |
+| ------ | ------------------------- | ----------- | ----- |
+| GET    | `/nodes`                  | `system.read` | All registered node types and manifests |
+| GET    | `/nodes/{node_type}`      | `system.read` | One manifest (404 if unknown) |
+
+A manifest: `node_type`, `display_name`, `description`, `category`, `icon`,
+`version`, `input_keys`, `output_keys`, `config_schema`.
+
+## Audit
+
+| Method | Path                      | Permission  | Notes |
+| ------ | ------------------------- | ----------- | ----- |
+| GET    | `/audit`                  | `audit.read`| List, newest first |
+
+Query params: `action`, `actor_id`, `resource_type` filters, and
+`limit` (`1–500`, default `100`). Each entry carries `audit_id`, `actor_id`,
+`action`, `resource_type`, `resource_id`, `outcome` (`success | denied |
+failure`), `detail`, `created_at`.
+
+## Health and observability
+
+| Method | Path       | Notes |
+| ------ | ---------- | ----- |
+| GET    | `/health/live`  | `{ "status": "ok" }` — process liveness, no dependencies |
+| GET    | `/health/ready` | `{ "status": "ready" }` — readiness |
+| GET    | `/metrics`      | Prometheus text exposition format (not in the OpenAPI schema) |
+
+## WebSocket stream
+
+Connect to `ws://host:port/ws/executions/{execution_id}`. Browsers cannot set
+headers on a WebSocket, so the bearer token is accepted either as an
+`Authorization: Bearer` header or as a `token` query parameter. The connection
+requires `execution.read`; unauthorized connections are closed with code `1008`
+after an error frame.
+
+Frame types:
+
+- `{ "type": "snapshot", "state": { ... } }` — first frame, the current
+  execution snapshot (same shape as the REST execution read).
+- `{ "type": "event", "event": { "kind", "execution_id", "workflow_id",
+  "timestamp", "node_id", "attempt", "error", "output" } }` — subsequent
+  lifecycle events as they are published.
+- `{ "type": "error", "message": "..." }` — sent before closing on protocol or
+  authorization failures.
+
+The server closes with code `1000` once the execution reaches a terminal
+status, or immediately if it is already terminal at connect time.
+
+## Error conventions
+
+- `422` — validation failures, with a structured `detail` list where applicable.
+- `401` — missing/invalid bearer token or webhook secret.
+- `403` — authenticated but missing the required permission.
+- `404` — unknown resources (webhook unknown ids answer `404` by design).
+- `409` — bootstrap already complete.
+- `429` — rate limit exceeded, with `Retry-After`.

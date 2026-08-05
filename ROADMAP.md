@@ -119,18 +119,18 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 
 ## Phase 7 — Documentation, examples, release
 
-- [ ] Architecture diagrams and guide
-- [ ] Database schema reference
-- [ ] Execution engine guide
-- [ ] Plugin SDK guide
-- [ ] API reference
-- [ ] Deployment guide
-- [ ] Developer guide
-- [ ] Sample workflows and reference plugin
-- [ ] Finalize README
+- [x] Architecture diagrams and guide
+- [x] Database schema reference
+- [x] Execution engine guide
+- [x] Plugin SDK guide
+- [x] API reference
+- [x] Deployment guide
+- [x] Developer guide
+- [x] Sample workflows and reference plugin
+- [x] Finalize README
 - [ ] Cut `v0.1.0`
 
-**Status:** ⬜ Planned
+**Status:** ⏳ In progress
 
 ## Milestones
 

@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 7 documentation set under `docs/`: an architecture guide with system
+  context and layer diagrams, a database schema reference, an execution engine
+  guide, the plugin SDK guide, a full API reference (endpoints, permissions,
+  schemas, WebSocket frames), a deployment guide, and a developer guide with
+  the quality gates and contribution conventions.
+- `examples/` with sample workflows and a reference plugin.
+  - Sample workflows: `hello.json` (constant → template starter),
+    `order_gate.json` (conditional branch with `core.condition`, a parallel
+    `greeting` branch, and a `core.fail` reject path), and `http_request.json`
+    (outbound HTTP with config interpolation).
+  - `examples/reference_plugin/`: a standalone, installable plugin package
+    (`flowos-demo-nodes`) demonstrating `flowos.demo.sum` and
+    `flowos.demo.uppercase` node types registered through the
+    `flowforge.nodes` entry-point group.
+- README and ROADMAP updated to reflect the completed Phase 4 and Phase 6
+  work and the new documentation set.
+
+### Fixed
+
 - Bundled core node types so workflows can do real work out of the box. In
   addition to `core.noop`, the default deployment now registers
   `core.constant` (emit a fixed value), `core.delay` (sleep, then pass

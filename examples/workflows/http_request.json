@@ -1,0 +1,13 @@
+{
+  "name": "HTTP request",
+  "description": "Fetch a URL supplied by the seed constant and render the status. The http.request node refuses private, loopback, and link-local targets.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "seed", "config": { "value": { "url": "https://httpbin.org/json" } } },
+    { "id": "n2", "node_type": "core.http.request", "name": "fetch", "config": { "url": "{{ inputs.n1.url }}", "method": "GET", "timeout": 10 } },
+    { "id": "n3", "node_type": "core.template", "name": "report", "config": { "template": "Request completed with status $status." } }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" }
+  ]
+}

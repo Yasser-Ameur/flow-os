@@ -1,0 +1,20 @@
+{
+  "name": "Order gate",
+  "description": "Confirms large orders, rejects small ones. Run with a payload such as {\"user\": \"Grace\"}.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "seed", "config": { "value": { "amount": 120, "name": "World" } } },
+    { "id": "n2", "node_type": "core.delay", "name": "pace", "config": { "seconds": 1 } },
+    { "id": "n3", "node_type": "core.template", "name": "greeting", "config": { "template": "Hello, $name - $workflow.user!" } },
+    { "id": "n4", "node_type": "core.condition", "name": "gate", "config": { "expression": "input.amount >= 100" } },
+    { "id": "n5", "node_type": "core.template", "name": "confirm", "config": { "template": "Thanks, $workflow.user - your order of $amount is confirmed." } },
+    { "id": "n6", "node_type": "core.fail", "name": "reject", "config": { "message": "Order too small." } }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n2", "target": "n4" },
+    { "id": "e4", "source": "n4", "target": "n5", "condition": "output.result == true" },
+    { "id": "e5", "source": "n4", "target": "n6", "condition": "output.result == false" },
+    { "id": "e6", "source": "n1", "target": "n5" }
+  ]
+}

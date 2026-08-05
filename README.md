@@ -1,6 +1,6 @@
 # FlowOS
 
-[![Python 3.13](https://img.shields.io/badge/python-3.13-blue)](https://www.python.org)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org)
 [![Ruff](https://img.shields.io/badge/ruff-ok-brightgreen)](https://docs.astral.sh/ruff)
 [![mypy](https://img.shields.io/badge/mypy-strict-brightgreen)](https://mypy-lang.org)
 [![coverage](https://img.shields.io/badge/coverage-98%25-brightgreen)](https://coverage.readthedocs.io)
@@ -75,7 +75,7 @@ adapter is swappable.
 
 | Layer       | Technology                                                                 |
 | ----------- | -------------------------------------------------------------------------- |
-| Backend     | Python 3.13 · FastAPI · asyncio · Pydantic v2                              |
+| Backend     | Python 3.13+ (CI on 3.14) · FastAPI · asyncio · Pydantic v2                |
 | Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
 | Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
 | Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |
@@ -94,8 +94,8 @@ flowos/
 ├── sdk/            # FlowOS SDK — plugin authoring package (zero core deps)
 ├── contracts/      # Language-neutral wire contracts for the plugin protocol
 ├── frontend/       # React + TypeScript graph editor and management UI
-├── docs/           # architecture, database, SDK, engine, API, deployment, developer (Phase 7)
-├── examples/       # sample workflows and a reference plugin (Phase 7)
+├── docs/           # architecture, database, SDK, engine, API, deployment, developer
+├── examples/       # sample workflows and a reference plugin
 ├── .github/        # GitHub Actions CI/CD
 └── docker-compose.yml
 ```
@@ -108,10 +108,10 @@ flowos/
 | 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
 | 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
 | 3     | Compiler, engine, expressions, scheduler, SDK   | ✅ Done |
-| 4     | Persistence, queue, auth, observability         | ⏳ In progress |
+| 4     | Persistence, queue, auth, observability         | ✅ Done |
 | 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
-| 6     | Frontend                                        | ⬜ Planned |
-| 7     | Docs, examples, optimization, release           | ⬜ Planned |
+| 6     | Frontend                                        | ✅ Done |
+| 7     | Docs, examples, release                         | ⏳ In progress |
 
 Tracked live in [ROADMAP.md](ROADMAP.md).
 
@@ -122,7 +122,7 @@ Tracked live in [ROADMAP.md](ROADMAP.md).
 ```bash
 # 1. Clone and install backend + SDK
 git clone https://github.com/Yasser-Ameur-Dev/flow-os.git
-cd flowforge
+cd flow-os
 uv sync --all-packages
 
 # 2. Install and start the frontend (http://localhost:5173)
@@ -151,9 +151,9 @@ implementation status table above.
 ## Documentation
 
 Guides for the architecture, database schema, plugin SDK, execution engine,
-workflow format, API reference, deployment, and developer onboarding are
-written during Phase 7 and will land under `docs/`. The live API reference is
-served at `/docs` when the API is running.
+API reference, deployment, and developer onboarding live under [`docs/`](docs/).
+Sample workflows and a reference plugin live under [`examples/`](examples/).
+The live API reference is served at `/docs` when the API is running.
 
 ## Contributing
 

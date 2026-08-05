@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flowos-demo-nodes"
+version = "0.1.0"
+description = "Reference FlowOS plugin demonstrating the node SDK."
+requires-python = ">=3.13"
+dependencies = ["flowforge-sdk>=0.1.0"]
+
+[project.entry-points."flowforge.nodes"]
+sum = "flowos_demo_nodes.nodes:SumNode"
+uppercase = "flowos_demo_nodes.nodes:UppercaseNode"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,11 @@
+{
+  "name": "Hello template",
+  "description": "Minimal starter: seed a name, render a greeting. Run with a payload such as {\"user\": \"Grace\"}.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "seed", "config": { "value": { "name": "World" } } },
+    { "id": "n2", "node_type": "core.template", "name": "greeting", "config": { "template": "Hello, $name! Greetings from $workflow.user." } }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" }
+  ]
+}
