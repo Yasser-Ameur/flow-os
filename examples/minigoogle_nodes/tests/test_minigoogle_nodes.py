@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from uuid import uuid4
 
@@ -34,8 +35,15 @@ async def test_search_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert request.url.path == "/api/v1/search"
+        assert request.headers["content-type"].startswith("application/json")
         payload = request.read()
         assert b"distributed" in payload
+        assert b'"page"' in payload
+        assert b'"pageSize"' in payload
+        body = json.loads(payload)
+        assert body["query"] == "distributed"
+        assert body["page"] == 1
+        assert body["pageSize"] == 10
         return httpx.Response(
             200,
             json={
@@ -77,6 +85,32 @@ async def test_search_base_url_override() -> None:
     assert result.outputs["total_results"] == 0
 
 
+async def test_search_page_and_page_size_passthrough() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        assert body["page"] == 3
+        assert body["pageSize"] == 25
+        return httpx.Response(200, json={"executionTimeMs": 2, "totalResults": 5, "results": []})
+
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(
+        _context({"query": "x", "page": 3, "page_size": 25})
+    )
+    assert result.succeeded
+
+
+async def test_suggest_url_encodes_query() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/suggest"
+        assert request.url.params["q"] == "dist systems & more"
+        return httpx.Response(200, json=["dist systems"])
+
+    result = await SuggestNode(transport=httpx.MockTransport(handler)).run(
+        _context({"q": "dist systems & more"})
+    )
+    assert result.succeeded
+    assert result.outputs["suggestions"] == ["dist systems"]
+
+
 async def test_search_missing_query_does_not_call_network() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("network must not be contacted")
@@ -112,6 +146,7 @@ async def test_suggest_success() -> None:
         assert request.method == "GET"
         assert request.url.path == "/api/v1/suggest"
         assert request.url.params["q"] == "dist"
+        assert set(request.url.params) == {"q"}
         return httpx.Response(200, json=["distributed", "distribution"])
 
     result = await SuggestNode(transport=httpx.MockTransport(handler)).run(_context({"q": "dist"}))
@@ -127,7 +162,9 @@ async def test_suggest_invalid_payload() -> None:
 
 async def test_stats_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
         assert request.url.path == "/api/v1/stats"
+        assert not request.url.params
         return httpx.Response(
             200,
             json={
@@ -150,6 +187,11 @@ async def test_crawl_success() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert request.url.path == "/api/v1/crawl"
+        payload = request.read()
+        assert b'"url"' in payload
+        body = json.loads(payload)
+        assert body["url"] == "https://example.com"
+        assert set(body) == {"url"}
         return httpx.Response(
             200,
             json={"success": True, "title": "Example", "url": "https://example.com"},
