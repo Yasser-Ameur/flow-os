@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-08-08
+
 ### Added
 
 - Phase 7 documentation set under `docs/`: an architecture guide with system
@@ -305,7 +307,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed the orphaned `get_event_bus` provider, aligned `.env.example` with
   the token secret actually read at startup, and brought the README's layout,
   status table, and documentation links in line with the roadmap.
-
-## [0.1.0] - Planned
-
-First public release. Scope and release date to be finalized on the roadmap.
+- Release accuracy: README and ROADMAP claims were aligned with what the
+  codebase actually delivers (in-memory checkpoint snapshots instead of
+  durable persistence, and manual/webhook triggers with cron still planned).
+  `docker-compose.yml` now overrides `FLOWOS_SECRET_ENCRYPTION_KEY` from the
+  environment with a documented development default.
+- MiniGoogle contract coverage: the `mini.google.search`,
+  `mini.google.suggest`, `mini.google.stats`, and `mini.google.crawl` node
+  contracts were verified against the running MiniGoogle service. Contract
+  tests now assert the exact request shape (content-type, `page`/`pageSize`,
+  `q`-only suggest queries, URL encoding) and a new env-gated integration
+  suite exercises the real HTTP endpoints when a MiniGoogle instance is
+  reachable.

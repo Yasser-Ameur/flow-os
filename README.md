@@ -37,8 +37,8 @@ maintainability, extensibility, performance, correctness, and testability.
   real workflow from the editor immediately.
 - **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
   in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
-- **Resilience built in.** Checkpointing, execution replay, and resume-from-failure come
-  with the engine, alongside retry policies, timeouts, and cancellation.
+- **Resilience built in.** In-memory checkpoint snapshots let an execution resume from a
+  prior snapshot, alongside retry policies, timeouts, and cancellation.
 
 ## Architecture
 
@@ -75,7 +75,7 @@ adapter is swappable.
 
 | Layer       | Technology                                                                 |
 | ----------- | -------------------------------------------------------------------------- |
-| Backend     | Python 3.13+ (CI on 3.14) · FastAPI · asyncio · Pydantic v2                |
+| Backend     | Python 3.13+ · FastAPI · asyncio · Pydantic v2                             |
 | Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
 | Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
 | Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |

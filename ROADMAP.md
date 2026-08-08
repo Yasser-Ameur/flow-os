@@ -58,11 +58,13 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Conditional branches (edge conditions); loops remain planned
 - [x] Retry, timeouts, cancellation
 - [x] Event bus with core execution events
-- [x] Checkpointing, replay, resume
+- [x] In-memory checkpoint snapshots and resume-from-snapshot in the executor
+- [ ] Durable (persisted) execution checkpoints for restart-safe recovery
 - [x] Expression and variables engine
 - [x] `flowforge-sdk` (`BaseNode`, `NodeContext`, `NodeResult`, manifest)
 - [x] Entry-point node registry
-- [x] Scheduler (manual, cron, webhook) via `JobQueue` port
+- [x] Scheduler (manual, webhook) via `JobQueue` port
+- [ ] Cron trigger (declared in the `Job` model, not yet wired to a scheduler backend)
 - [x] `JobQueue` port with `MemoryJobQueue`
 - [x] Core node types (`core.noop`)
 

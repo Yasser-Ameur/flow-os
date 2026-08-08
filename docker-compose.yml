@@ -56,7 +56,9 @@ services:
       FLOWOS_ENV: production
       FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@postgres:5432/flowos
       FLOWOS_REDIS_URL: redis://redis:6379/0
-      FLOWOS_SECRET_ENCRYPTION_KEY: 4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M=
+      # Override with a generated key in real deployments, e.g.
+      #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      FLOWOS_SECRET_ENCRYPTION_KEY: ${FLOWOS_SECRET_ENCRYPTION_KEY:-4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M=}
       MINIGOOGLE_URL: http://minigoogle:8080
     ports:
       - "8000:8000"
