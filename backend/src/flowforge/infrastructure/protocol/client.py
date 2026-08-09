@@ -100,12 +100,22 @@ class RpcClient:
         self._pending: dict[str, asyncio.Future[Mapping[str, object]]] = {}
         self._next_id = 0
         self._closed = False
+        self._closed_event = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
 
     @property
     def is_closed(self) -> bool:
         """Return whether the client is closed and no longer usable."""
         return self._closed
+
+    async def wait_closed(self) -> None:
+        """Wait until the client closes or its transport fails.
+
+        Completes when :meth:`close` runs or the reader loop terminates the
+        client because the transport reached EOF or errored. Used by crash
+        detection to notice a plugin that closed its stdio without exiting.
+        """
+        await self._closed_event.wait()
 
     async def start(self) -> None:
         """Begin reading responses and notifications from the transport."""
@@ -116,6 +126,7 @@ class RpcClient:
     async def close(self) -> None:
         """Stop the reader, fail pending requests, and close the transport."""
         self._closed = True
+        self._closed_event.set()
         if self._reader_task is not None:
             self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -151,15 +162,14 @@ class RpcClient:
         }
         try:
             await self._transport.send(payload)
+            done, _ = await asyncio.wait({future}, timeout=self._timeout)
+            if future not in done:
+                raise ResponseTimeoutError(f"no response for {method} within {self._timeout}s")
+            response = future.result()
         except TransportError as exc:
-            self._pending.pop(request_id, None)
             raise RpcError(f"failed to send {method} request: {exc}") from exc
-
-        done, _ = await asyncio.wait({future}, timeout=self._timeout)
-        if future not in done:
+        finally:
             self._pending.pop(request_id, None)
-            raise ResponseTimeoutError(f"no response for {method} within {self._timeout}s")
-        response = future.result()
 
         if "error" in response:
             error = response["error"]
@@ -274,6 +284,7 @@ class RpcClient:
 
     def _fail_all_pending(self, exc: Exception) -> None:
         self._closed = True
+        self._closed_event.set()
         while self._pending:
             _, future = self._pending.popitem()
             if not future.done():

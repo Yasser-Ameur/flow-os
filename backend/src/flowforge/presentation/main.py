@@ -44,6 +44,7 @@ from flowforge.infrastructure.persistence import (
 from flowforge.infrastructure.plugins.discovery import EntryPointPluginDiscovery
 from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
 from flowforge.infrastructure.plugins.node_binding import bind_entry_point_nodes
+from flowforge.infrastructure.plugins.process_host import ProcessPluginHost
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.queue_arq import ArqJobQueue
 from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
         UserRepository,
         WorkflowRepository,
     )
+    from flowforge.domain.ids import PluginId
 
 WORKER_POLL_INTERVAL_SECONDS = 0.05
 
@@ -202,6 +204,13 @@ def create_app(
     plugin_host = plugin_host or InProcessPluginHost(entry_point_registry)
     plugin_discovery = plugin_discovery or EntryPointPluginDiscovery()
     plugin_lifecycle = PluginLifecycleService(discovery=plugin_discovery, host=plugin_host)
+    if isinstance(plugin_host, ProcessPluginHost):
+
+        async def _on_plugin_crash(plugin_id: PluginId) -> None:
+            capability_registry.unbind(plugin_id)
+            await plugin_lifecycle.mark_failed(plugin_id, "plugin process terminated unexpectedly")
+
+        plugin_host.attach_crash_handler(_on_plugin_crash)
     resolved_plugin_directories = (
         plugin_directories if plugin_directories is not None else settings.plugin_directories
     )

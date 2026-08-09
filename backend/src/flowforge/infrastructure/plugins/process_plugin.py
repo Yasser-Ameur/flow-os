@@ -22,6 +22,13 @@ blocking ``os.read`` / ``os.write``. The transport surface stays identical
 (an :class:`asyncio.StreamReader` plus the ``ByteWriter`` protocol), so
 :class:`~flowforge.infrastructure.protocol.transport.MessageTransport` and
 :class:`~flowforge.infrastructure.protocol.server.RpcServer` are reused as-is.
+
+Standard output carries RPC frames only. :func:`main` duplicates the protocol
+pipe onto a private descriptor and repoints file descriptor 1 at stderr before
+serving, so accidental ``print`` output (plugin startup, imports, third-party
+libraries, debug statements) is diverted to the diagnostics stream instead of
+corrupting the protocol. The transport writes through the private descriptor;
+``sys.stdout`` and ``os.write(1, ...)`` both land in the host's stderr pipe.
 """
 
 from __future__ import annotations
@@ -314,13 +321,29 @@ async def serve(
 
 
 def main() -> None:
-    """Entry point for ``python -m flowforge.infrastructure.plugins.process_plugin``."""
+    """Entry point for ``python -m flowforge.infrastructure.plugins.process_plugin``.
+
+    Keeps stdout protocol-only: the protocol pipe is duplicated onto a private
+    descriptor and file descriptor 1 is repointed at stderr, so any stray
+    output written to stdout by the runtime, plugin imports, or third-party
+    libraries reaches the host's diagnostics stream rather than the RPC pipe.
+    """
     logging.basicConfig(
         stream=sys.stderr,
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    asyncio.run(serve())
+    protocol_fd = os.dup(1)
+    try:
+        os.dup2(2, 1)
+    except OSError:
+        os.close(protocol_fd)
+        protocol_fd = 1
+    try:
+        asyncio.run(serve(write_fd=protocol_fd))
+    finally:
+        if protocol_fd != 1:
+            os.close(protocol_fd)
 
 
 if __name__ == "__main__":

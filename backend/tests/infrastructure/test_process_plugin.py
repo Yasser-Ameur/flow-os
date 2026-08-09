@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
+import sys
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -28,6 +30,7 @@ from flowforge.infrastructure.plugins.process_plugin import (
     _to_uuid,
     serve,
 )
+from flowforge.infrastructure.protocol.client import RpcError
 from flowforge.infrastructure.protocol.server import RpcRequestError
 from flowforge_contracts.capability import CapabilityManifest, NodeContract
 from flowforge_contracts.protocol import (
@@ -41,7 +44,7 @@ from flowforge_contracts.protocol import (
 from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
 
@@ -338,3 +341,270 @@ async def test_process_plugin_real_subprocess_roundtrip(
         await host.shutdown(plugin_id)
 
     assert await host.is_alive(plugin_id) is False
+
+
+async def _until(predicate: Callable[[], bool], seconds: float = 5.0) -> None:
+    """Poll *predicate* until it returns true or *seconds* elapse."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met within timeout")
+        await asyncio.sleep(0)
+
+
+def _install_dist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_points: str,
+    module_source: str,
+) -> None:
+    """Fabricate a plugin distribution in *tmp_path* and put it on PYTHONPATH."""
+    dist = tmp_path / "flowforge_fake_plugin-1.0.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: flowforge-fake-plugin\nVersion: 1.0.0\n",
+        encoding="utf-8",
+    )
+    (dist / "entry_points.txt").write_text(entry_points, encoding="utf-8")
+    (tmp_path / "pluginnodes.py").write_text(module_source, encoding="utf-8")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]),
+    )
+
+
+_STDERR_NODE_MODULE = """
+import sys
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+
+class StderrNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.stderr", display_name="Stderr")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        print("boom from plugin", file=sys.stderr, flush=True)
+        return NodeResult.success({"ok": True})
+"""
+
+
+async def test_process_plugin_stderr_is_drained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_dist(
+        tmp_path,
+        monkeypatch,
+        "[flowforge.nodes]\nstderr = pluginnodes:StderrNode\n",
+        _STDERR_NODE_MODULE,
+    )
+    caplog.set_level(logging.WARNING, logger="flowforge.infrastructure.plugins.process_host")
+    logging.getLogger("flowforge.infrastructure.plugins.process_host").disabled = False
+    host = ProcessPluginHost()
+    plugin_id = PluginId(uuid4())
+    manifest = _manifest("acme.stderr")
+    try:
+        await host.start(plugin_id, manifest)
+        handshake = await host.initialize(plugin_id, manifest)
+        assert handshake.ok
+
+        result = await host.execute(plugin_id, ExecuteRequest(node_type="acme.stderr", inputs={}))
+        assert result.ok
+
+        await _until(lambda: any("boom" in record.getMessage() for record in caplog.records))
+    finally:
+        await host.shutdown(plugin_id)
+
+
+_PLUGIN_CRASH_MODULE = """
+import asyncio
+import os
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+
+class CrashNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.crash", display_name="Crash")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        await asyncio.sleep(0.1)
+        os._exit(0)
+"""
+
+
+async def test_process_plugin_crash_during_execute_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_dist(
+        tmp_path,
+        monkeypatch,
+        "[flowforge.nodes]\ncrash = pluginnodes:CrashNode\n",
+        _PLUGIN_CRASH_MODULE,
+    )
+    crashed: list[PluginId] = []
+
+    async def on_crash(plugin_id: PluginId) -> None:
+        crashed.append(plugin_id)
+
+    host = ProcessPluginHost(on_crash=on_crash)
+    plugin_id = PluginId(uuid4())
+    manifest = _manifest("acme.crash")
+    try:
+        await host.start(plugin_id, manifest)
+        handshake = await host.initialize(plugin_id, manifest)
+        assert handshake.ok
+
+        with pytest.raises(RpcError):
+            await host.execute(plugin_id, ExecuteRequest(node_type="acme.crash", inputs={}))
+
+        await _until(lambda: bool(crashed))
+        assert crashed == [plugin_id]
+        assert await host.is_alive(plugin_id) is False
+    finally:
+        await host.shutdown(plugin_id)
+
+
+_STDIO_CONTAMINATION_MODULE = """
+import logging
+import sys
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+logger = logging.getLogger("acme.noisy")
+
+
+class NoisyNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.noisy", display_name="Noisy")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        print("stray stdout from plugin", flush=True)
+        print("stderr diagnostic", file=sys.stderr, flush=True)
+        logger.warning("log diagnostic")
+        return NodeResult.success({"ok": True})
+"""
+
+
+async def test_process_plugin_stdout_contamination_is_harmless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Plugin diagnostics never corrupt the RPC stream (stdout stays protocol-only)."""
+    _install_dist(
+        tmp_path,
+        monkeypatch,
+        "[flowforge.nodes]\nnoisy = pluginnodes:NoisyNode\n",
+        _STDIO_CONTAMINATION_MODULE,
+    )
+    caplog.set_level(logging.WARNING, logger="flowforge.infrastructure.plugins.process_host")
+    logging.getLogger("flowforge.infrastructure.plugins.process_host").disabled = False
+    host = ProcessPluginHost()
+    plugin_id = PluginId(uuid4())
+    manifest = _manifest("acme.noisy")
+    try:
+        await host.start(plugin_id, manifest)
+        handshake = await host.initialize(plugin_id, manifest)
+        assert handshake.ok
+
+        result = await host.execute(plugin_id, ExecuteRequest(node_type="acme.noisy", inputs={}))
+        assert result.ok
+        assert result.outputs == {"ok": True}
+
+        await _until(
+            lambda: all(
+                any(text in record.getMessage() for record in caplog.records)
+                for text in ("stray stdout from plugin", "stderr diagnostic", "log diagnostic")
+            )
+        )
+    finally:
+        await host.shutdown(plugin_id)
+
+
+_PLUGIN_FAIL_MODULE = """
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+
+class FailNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.processfail", display_name="ProcessFail")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.failure("process-side boom")
+"""
+
+
+async def test_process_plugin_execution_failure_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_dist(
+        tmp_path,
+        monkeypatch,
+        "[flowforge.nodes]\nprocessfail = pluginnodes:FailNode\n",
+        _PLUGIN_FAIL_MODULE,
+    )
+    host = ProcessPluginHost()
+    plugin_id = PluginId(uuid4())
+    manifest = _manifest("acme.processfail")
+    try:
+        await host.start(plugin_id, manifest)
+        handshake = await host.initialize(plugin_id, manifest)
+        assert handshake.ok
+
+        result = await host.execute(
+            plugin_id, ExecuteRequest(node_type="acme.processfail", inputs={})
+        )
+        assert not result.ok
+        assert result.error == "process-side boom"
+    finally:
+        await host.shutdown(plugin_id)
+
+
+async def test_process_plugin_early_exit_before_handshake() -> None:
+    crashed: list[PluginId] = []
+
+    async def on_crash(plugin_id: PluginId) -> None:
+        crashed.append(plugin_id)
+
+    host = ProcessPluginHost(
+        command=[sys.executable, "-c", "import os; os._exit(3)"],
+        on_crash=on_crash,
+    )
+    plugin_id = PluginId(uuid4())
+    await host.start(plugin_id, _manifest())
+
+    await _until(lambda: bool(crashed))
+    assert crashed == [plugin_id]
+    assert await host.is_alive(plugin_id) is False
+    await host.shutdown(plugin_id)
+
+
+async def test_process_plugin_module_launches_from_neutral_cwd(tmp_path: Path) -> None:
+    """``python -m flowforge.infrastructure.plugins.process_plugin`` works from any cwd."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "flowforge.infrastructure.plugins.process_plugin",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd=str(tmp_path),
+    )
+    assert process.stdin is not None
+    assert process.stdout is not None
+    try:
+        initialize = {
+            "id": "0",
+            "method": RpcMethod.INITIALIZE.value,
+            "params": _initialize_params(),
+        }
+        process.stdin.write((json.dumps(initialize) + "\n").encode("utf-8"))
+        await process.stdin.drain()
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=20)
+        assert line.endswith(b"\n")
+        handshake = HandshakeResult.from_mapping(json.loads(line)["result"])
+        assert handshake.ok
+
+        shutdown = {"id": "1", "method": RpcMethod.SHUTDOWN.value, "params": {}}
+        process.stdin.write((json.dumps(shutdown) + "\n").encode("utf-8"))
+        await process.stdin.drain()
+        process.stdin.close()
+        await asyncio.wait_for(process.wait(), timeout=20)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+    assert process.returncode == 0

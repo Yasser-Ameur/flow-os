@@ -239,6 +239,21 @@ async def test_execute_raises_remote_error() -> None:
     await client.close()
 
 
+async def test_execute_non_object_result_raises_remote_error() -> None:
+    host, peer = connect_pair()
+    responder = _ScriptedResponder(peer, [{"result": [1, 2, 3]}])
+    responder.start()
+    client = RpcClient(host)
+    await client.start()
+
+    with pytest.raises(RemoteError) as exc_info:
+        await client.execute(ExecuteRequest(node_type="acme.magic"))
+
+    assert exc_info.value.code == -1
+    assert "non-object" in str(exc_info.value)
+    await client.close()
+
+
 async def test_validate_parses_result() -> None:
     host, peer = connect_pair()
     response = {"node_type": "acme.magic", "valid": False, "errors": [{"path": "n"}]}
@@ -377,6 +392,33 @@ async def test_constructor_rejects_non_positive_timeout() -> None:
     host, _peer = connect_pair()
     with pytest.raises(ValueError, match="request_timeout"):
         RpcClient(host, request_timeout=0)
+
+
+async def test_concurrent_requests_correlate_out_of_order_responses() -> None:
+    host, peer = connect_pair()
+
+    async def serve() -> None:
+        first = await peer.recv()
+        second = await peer.recv()
+        assert first is not None
+        assert second is not None
+        first_id = str(first["id"])
+        second_id = str(second["id"])
+        await peer.send({"id": second_id, "result": {"which": "second"}})
+        await peer.send({"id": first_id, "result": {"which": "first"}})
+
+    server = asyncio.create_task(serve())
+    client = RpcClient(host, request_timeout=5)
+    await client.start()
+
+    first = asyncio.create_task(client.request("alpha", {"n": 1}))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(client.request("beta", {"n": 2}))
+
+    assert await second == {"which": "second"}
+    assert await first == {"which": "first"}
+    await client.close()
+    await server
 
 
 async def test_response_to_unknown_id_does_not_crash_reader() -> None:

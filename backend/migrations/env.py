@@ -25,7 +25,10 @@ if TYPE_CHECKING:
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep application loggers enabled when migrations run in-process (e.g.
+    # ``alembic.command`` in tests): fileConfig would otherwise disable every
+    # pre-existing logger for the life of the process.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 config.set_main_option("sqlalchemy.url", database_url())
 target_metadata = Base.metadata

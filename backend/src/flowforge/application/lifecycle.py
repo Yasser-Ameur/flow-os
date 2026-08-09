@@ -224,6 +224,19 @@ class PluginLifecycleService:
                 state = record.state.transition(PluginStatus.FAILED, error=str(exc))
                 self._plugins[plugin_id] = _with_state(record, state)
 
+    async def mark_failed(self, plugin_id: PluginId, error: str) -> None:
+        """Force a plugin into ``FAILED`` status after an unrecoverable failure.
+
+        Used by crash detection: the host reports an unexpected process death
+        and the application layer records it so the plugin stops being
+        dispatched to. Unknown or already-terminal plugins are left untouched.
+        """
+        record = self._plugins.get(plugin_id)
+        if record is None or record.state.is_terminal:
+            return
+        state = record.state.transition(PluginStatus.FAILED, error=error)
+        self._plugins[plugin_id] = _with_state(record, state)
+
     async def shutdown(self, plugin_id: PluginId) -> None:
         """Gracefully shut down the given plugin.
 

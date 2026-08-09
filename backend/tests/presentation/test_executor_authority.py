@@ -9,6 +9,7 @@ discovery source but is no longer the execution authority.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ from flowforge.domain.identity import Role
 from flowforge.domain.ids import ExecutionId, NodeId, PluginId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
+from flowforge.infrastructure.plugins.process_host import ProcessPluginHost
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.security import Argon2PasswordHasher
@@ -32,6 +34,7 @@ from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from fastapi import FastAPI
 
@@ -245,3 +248,86 @@ async def test_executor_accepts_capability_registry_as_plain_node_registry() -> 
 
     assert state.status is ExecutionStatus.SUCCEEDED
     assert state.nodes[NodeId("a")].output == {"echoed": True}
+
+
+_PROCESS_INTEGRATION_MODULE = """
+from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+
+
+class IntegNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.integ", display_name="Integ")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.success({"from_process": True})
+
+
+class FailNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.fail.node", display_name="FailNode")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.failure("process-side boom")
+"""
+
+
+def _install_process_dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fabricate a plugin distribution providing ``acme.integ``/``acme.integfail``."""
+    dist = tmp_path / "flowforge_fake_plugin-1.0.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: flowforge-fake-plugin\nVersion: 1.0.0\n",
+        encoding="utf-8",
+    )
+    (dist / "entry_points.txt").write_text(
+        "[flowforge.nodes]\ninteg = pluginnodes:IntegNode\nintegfail = pluginnodes:FailNode\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pluginnodes.py").write_text(_PROCESS_INTEGRATION_MODULE, encoding="utf-8")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_plugin_executes_workflow_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lifecycle → registry → executor → host → real subprocess → workflow success."""
+    _install_process_dist(tmp_path, monkeypatch)
+    host = ProcessPluginHost()
+    discovery = _FakeDiscovery(
+        [_manifest("acme", "acme.integ"), _manifest("acme.fail", "acme.integfail")]
+    )
+    app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
+
+    async with app.router.lifespan_context(app):
+        assert isinstance(app.state.registry, CapabilityRegistry)
+        assert "acme.integ" in app.state.registry
+        state = await _run_workflow(app, _workflow("acme.integ"))
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("a")].status is NodeStatus.SUCCEEDED
+    assert state.nodes[NodeId("a")].output == {"from_process": True}
+
+
+@pytest.mark.asyncio
+async def test_process_plugin_failure_fails_workflow_as_runtime_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing process-plugin node surfaces as a RUNTIME workflow error."""
+    _install_process_dist(tmp_path, monkeypatch)
+    host = ProcessPluginHost()
+    discovery = _FakeDiscovery(
+        [_manifest("acme", "acme.integ"), _manifest("acme.fail", "acme.fail.node")]
+    )
+    app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
+
+    async with app.router.lifespan_context(app):
+        assert "acme.fail.node" in app.state.registry
+        state = await _run_workflow(app, _workflow("acme.fail.node"))
+
+    assert state.status is ExecutionStatus.FAILED
+    assert state.nodes[NodeId("a")].status is NodeStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.RUNTIME
+    assert "process-side boom" in str(state.error)
