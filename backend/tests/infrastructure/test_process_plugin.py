@@ -59,6 +59,23 @@ class FailNode(BaseNode):
         return NodeResult.failure("boom")
 
 
+class KeyedNode(BaseNode):
+    manifest = NodeManifest(
+        node_type="acme.keyed",
+        display_name="Keyed",
+        description="Keyed node",
+        category="acme",
+        icon="keyed",
+        version="2.0.0",
+        input_keys=("a", "b"),
+        output_keys=("c",),
+        config_schema={"mode": {"type": "string"}},
+    )
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.success({})
+
+
 class _FakeRegistry:
     def __init__(self, *nodes: BaseNode) -> None:
         self._nodes = {node.manifest.node_type: node for node in nodes}
@@ -99,6 +116,23 @@ async def test_initialize_returns_handshake_with_synthesized_manifest() -> None:
     assert handshake.manifest is not None
     assert handshake.manifest.id == "flowforge.process"
     assert [node.node_type for node in handshake.manifest.nodes] == ["acme.sum"]
+
+
+async def test_initialize_handshake_preserves_manifest_metadata() -> None:
+    result = await _handler(KeyedNode()).handle(RpcMethod.INITIALIZE.value, _initialize_params())
+    handshake = HandshakeResult.from_mapping(result)
+
+    assert handshake.manifest is not None
+    (node,) = handshake.manifest.nodes
+    assert node.node_type == "acme.keyed"
+    assert node.display_name == "Keyed"
+    assert node.description == "Keyed node"
+    assert node.category == "acme"
+    assert node.icon == "keyed"
+    assert node.version == "2.0.0"
+    assert dict(node.config_schema or {}) == {"mode": {"type": "string"}}
+    assert node.extra["input_keys"] == ["a", "b"]
+    assert node.extra["output_keys"] == ["c"]
 
 
 async def test_initialize_rejects_unsupported_protocol_version() -> None:

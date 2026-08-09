@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from flowforge.config import ENV_DEVELOPMENT, Settings
 
 
@@ -17,6 +19,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     monkeypatch.setenv("FLOWOS_LOG_FORMAT", "json")
     monkeypatch.setenv("FLOWOS_OTEL_ENDPOINT", "http://collector:4318/v1/traces")
     monkeypatch.setenv("FLOWOS_OTEL_SERVICE_NAME", "flowos-test")
+    monkeypatch.setenv("FLOWOS_PLUGIN_DIRECTORIES", "C:/plugins/a" + os.pathsep + "C:/plugins/b")
 
     settings = Settings.from_env()
 
@@ -31,6 +34,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     assert settings.json_logs
     assert settings.otel_endpoint == "http://collector:4318/v1/traces"
     assert settings.otel_service_name == "flowos-test"
+    assert settings.plugin_directories == ("C:/plugins/a", "C:/plugins/b")
 
 
 def test_from_env_falls_back_to_legacy_names(monkeypatch: object) -> None:
@@ -79,6 +83,8 @@ def test_from_env_defaults_to_development(monkeypatch: object) -> None:
     for name in ("ENV", "DATABASE_URL", "REDIS_URL", "TOKEN_SECRET", "SECRET_ENCRYPTION_KEY"):
         monkeypatch.delenv(f"FLOWOS_{name}", raising=False)
         monkeypatch.delenv(f"FLOWFORGE_{name}", raising=False)
+    monkeypatch.delenv("FLOWOS_PLUGIN_DIRECTORIES", raising=False)
+    monkeypatch.delenv("FLOWFORGE_PLUGIN_DIRECTORIES", raising=False)
 
     settings = Settings.from_env()
 
@@ -92,6 +98,19 @@ def test_from_env_defaults_to_development(monkeypatch: object) -> None:
     assert settings.log_format == "console"
     assert settings.otel_endpoint is None
     assert settings.otel_service_name == "flowos-api"
+    assert settings.plugin_directories == ()
+
+
+def test_from_env_ignores_empty_plugin_directory_parts(monkeypatch: object) -> None:
+    directories = "a" + os.pathsep + os.pathsep + "b" + os.pathsep
+    monkeypatch.setenv("FLOWOS_PLUGIN_DIRECTORIES", directories)
+    assert Settings.from_env().plugin_directories == ("a", "b")
+
+
+def test_from_env_falls_back_to_legacy_plugin_directories(monkeypatch: object) -> None:
+    monkeypatch.delenv("FLOWOS_PLUGIN_DIRECTORIES", raising=False)
+    monkeypatch.setenv("FLOWFORGE_PLUGIN_DIRECTORIES", "legacy-a" + os.pathsep + "legacy-b")
+    assert Settings.from_env().plugin_directories == ("legacy-a", "legacy-b")
 
 
 def test_development_environment_stays_in_memory() -> None:

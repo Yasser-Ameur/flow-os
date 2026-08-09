@@ -27,6 +27,37 @@ def _manifest() -> CapabilityManifest:
     )
 
 
+def _other_manifest() -> CapabilityManifest:
+    return CapabilityManifest(
+        id="mini.slack",
+        namespace="mini.slack",
+        display_name="Slack",
+        version="1.0.0",
+        nodes=(NodeContract(node_type="mini.slack.post", display_name="Post"),),
+    )
+
+
+def _invalid_manifest() -> CapabilityManifest:
+    return CapabilityManifest(
+        id="mini.broken",
+        namespace="mini.broken",
+        display_name="Broken",
+        version="1.0.0",
+        nodes=(NodeContract(node_type="other.prefix.search", display_name="Search"),),
+    )
+
+
+class _FakeBindings:
+    def __init__(self, fail_for: str | None = None) -> None:
+        self.fail_for = fail_for
+        self.bound: list[CapabilityManifest] = []
+
+    def bind(self, plugin_id: PluginId, manifest: CapabilityManifest, host: object) -> None:
+        if manifest.id == self.fail_for:
+            raise ValueError(f"capability {manifest.id!r} is already bound")
+        self.bound.append(manifest)
+
+
 class _FakeDiscovery:
     def __init__(self, manifests: Sequence[CapabilityManifest] = ()) -> None:
         self._manifests = manifests
@@ -105,6 +136,14 @@ class TestDiscover:
         assert identities == []
         assert service.plugins == ()
 
+    async def test_invalid_manifest_is_skipped(self, caplog: pytest.LogCaptureFixture) -> None:
+        service, _ = await _service(manifests=[_manifest(), _invalid_manifest()])
+        with caplog.at_level("WARNING", logger="flowforge.application.lifecycle"):
+            identities = await service.discover([])
+        assert [identity.id for identity in identities] == ["mini.google"]
+        assert len(service.plugins) == 1
+        assert "Skipping plugin" in caplog.text
+
 
 class TestInitialize:
     async def test_initializes_to_ready(self) -> None:
@@ -179,6 +218,50 @@ class TestStartPlugin:
         state = service.get(plugin_id)
         assert state.status is PluginStatus.FAILED
         assert "no such transport" in (state.error or "")
+
+
+class TestStartAll:
+    async def test_starts_and_binds_every_ready_plugin(self) -> None:
+        service, host = await _service(manifests=[_manifest(), _other_manifest()])
+        bindings = _FakeBindings()
+        await service.discover([])
+        await service.start_all(bindings)
+        assert host.started == [plugin.plugin_id for plugin in service.plugins]
+        assert all(state.status is PluginStatus.READY for state in service.plugins)
+        assert [binding.id for binding in bindings.bound] == ["mini.google", "mini.slack"]
+
+    async def test_start_failure_is_isolated(self) -> None:
+        host = _FakeHost(start_error=OSError("boom"))
+        service, _ = await _service(manifests=[_manifest(), _other_manifest()], host=host)
+        bindings = _FakeBindings()
+        await service.discover([])
+        await service.start_all(bindings)
+        assert all(state.status is PluginStatus.FAILED for state in service.plugins)
+        assert bindings.bound == []
+
+    async def test_bind_failure_marks_failed_but_keeps_others_ready(self) -> None:
+        service, _ = await _service(manifests=[_manifest(), _other_manifest()])
+        bindings = _FakeBindings(fail_for="mini.slack")
+        await service.discover([])
+        await service.start_all(bindings)
+        states = {state.capability_id: state.status for state in service.plugins}
+        assert states["mini.google"] is PluginStatus.READY
+        assert states["mini.slack"] is PluginStatus.FAILED
+        assert [binding.id for binding in bindings.bound] == ["mini.google"]
+
+    async def test_nothing_loaded_is_idle(self) -> None:
+        service, host = await _service()
+        await service.discover([])
+        await service.start_all(_FakeBindings())
+        assert host.started == []
+        assert host.initialized == []
+
+    async def test_second_start_all_raises_lifecycle_error(self) -> None:
+        service, _ = await _service(manifests=[_manifest()])
+        await service.discover([])
+        await service.start_all(_FakeBindings())
+        with pytest.raises(LifecycleError, match="cannot start"):
+            await service.start_all(_FakeBindings())
 
 
 class TestShutdown:

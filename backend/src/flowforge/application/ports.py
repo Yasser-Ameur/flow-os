@@ -15,7 +15,6 @@ infrastructure implements:
 * :class:`RateLimiter` — throttling of public and authentication endpoints.
 * :class:`PluginDiscovery` — finding plugin entry points on disk.
 * :class:`PluginHost` — starting, stopping, and communicating with plugins.
-* :class:`CapabilityExecutor` — dispatching execution requests to a plugin.
 * :class:`CredentialProvider` — resolving scoped credentials for a node.
 * :class:`SecretStore` — storing and retrieving secret material.
 
@@ -26,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -55,12 +54,12 @@ if TYPE_CHECKING:
 class NodeRunner(Protocol):
     """A single runnable node implementation.
 
-    Structural type: any object with a :attr:`manifest` class attribute and an
-    async :meth:`run` satisfies it, so SDK plugins conform without importing
-    this module.
+    Structural type: any object with a :attr:`manifest` attribute (class or
+    instance level) and an async :meth:`run` satisfies it, so SDK plugins
+    conform without importing this module.
     """
 
-    manifest: ClassVar[NodeManifest]
+    manifest: NodeManifest
 
     async def run(self, context: NodeContext) -> NodeResult:
         """Execute the node and return its result."""
@@ -365,19 +364,25 @@ class PluginHost(Protocol):
         ...
 
 
-class CapabilityExecutor(Protocol):
-    """Dispatches an execution request to the correct plugin.
+class PluginBindings(Protocol):
+    """Registers a plugin's capabilities so the engine can route to them.
 
-    This port abstracts the routing layer between the workflow executor and
-    the plugin host. The executor asks for a capability by node type; the
-    implementation resolves the correct plugin and forwards the request.
+    The application layer binds a READY plugin's capabilities here; the
+    registry owns the capability/node-type lookup tables. This is deliberately
+    a narrow port: it only needs to accept a plugin's capabilities, never to
+    introspect or query them.
     """
 
-    async def execute(self, node_type: str, request: ExecuteRequest) -> ExecuteResult:
-        """Run *request* on the plugin that provides *node_type*.
+    def bind(
+        self,
+        plugin_id: PluginId,
+        manifest: CapabilityManifest,
+        host: PluginHost,
+    ) -> None:
+        """Register *manifest*'s capabilities, routing them through *host*.
 
         Raises:
-            KeyError: If no plugin provides *node_type*.
+            ValueError: If any capability id or node type is already bound.
         """
         ...
 

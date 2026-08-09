@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ from flowforge.application.events import (
     KIND_EXECUTION_SUCCEEDED,
     EventBus,
 )
+from flowforge.application.lifecycle import PluginLifecycleService
 from flowforge.application.scheduler import Scheduler
 from flowforge.config import Settings
 from flowforge.infrastructure.db import create_engine, create_session_factory
@@ -39,6 +41,9 @@ from flowforge.infrastructure.persistence import (
     SqlUserRepository,
     SqlWorkflowRepository,
 )
+from flowforge.infrastructure.plugins.discovery import EntryPointPluginDiscovery
+from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
+from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.queue_arq import ArqJobQueue
 from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
@@ -71,7 +76,7 @@ from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from flowforge.application.ports import (
         AuditLogRepository,
@@ -80,11 +85,15 @@ if TYPE_CHECKING:
         JobQueue,
         NodeRegistry,
         PasswordHasher,
+        PluginDiscovery,
+        PluginHost,
         UserRepository,
         WorkflowRepository,
     )
 
 WORKER_POLL_INTERVAL_SECONDS = 0.05
+
+logger = logging.getLogger(__name__)
 
 
 class _ProductionResources:
@@ -134,6 +143,9 @@ def create_app(
     start_worker: bool = False,
     settings: Settings | None = None,
     hasher: PasswordHasher | None = None,
+    plugin_directories: Sequence[str] | None = None,
+    plugin_discovery: PluginDiscovery | None = None,
+    plugin_host: PluginHost | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -158,6 +170,13 @@ def create_app(
         hasher: Password hasher; defaults to :class:`Argon2PasswordHasher`.
             Tests and memory-constrained deployments can supply a tuned
             instance.
+        plugin_directories: Directories scanned for plugin distributions at
+            startup; defaults to :attr:`Settings.plugin_directories`.
+        plugin_discovery: Plugin discovery adapter; defaults to
+            :class:`~flowforge.infrastructure.plugins.discovery.EntryPointPluginDiscovery`.
+        plugin_host: Plugin host owning each started plugin; defaults to an
+            in-process host backed by *registry*. An out-of-process host is
+            not wired yet.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
@@ -171,6 +190,13 @@ def create_app(
     tracer = setup_tracing(settings)
     metrics = Metrics()
     node_registry = registry or EntryPointNodeRegistry()
+    capability_registry = CapabilityRegistry()
+    plugin_host = plugin_host or InProcessPluginHost(node_registry)
+    plugin_discovery = plugin_discovery or EntryPointPluginDiscovery()
+    plugin_lifecycle = PluginLifecycleService(discovery=plugin_discovery, host=plugin_host)
+    resolved_plugin_directories = (
+        plugin_directories if plugin_directories is not None else settings.plugin_directories
+    )
     event_bus = EventBus()
     for kind in (
         KIND_EXECUTION_SUCCEEDED,
@@ -216,6 +242,14 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         worker_task: asyncio.Task[None] | None = None
+        try:
+            identities = await plugin_lifecycle.discover(resolved_plugin_directories)
+            if identities:
+                logger.info("Discovered %d plugin capability(ies)", len(identities))
+            await plugin_lifecycle.start_all(capability_registry)
+        except Exception:
+            await plugin_lifecycle.shutdown_all()
+            raise
         if start_worker:
             worker_task = asyncio.create_task(
                 app_scheduler.run_forever(poll_interval=WORKER_POLL_INTERVAL_SECONDS),
@@ -228,6 +262,7 @@ def create_app(
                 worker_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await worker_task
+            await plugin_lifecycle.shutdown_all()
             if resources is not None:
                 await resources.close()
 
@@ -238,6 +273,8 @@ def create_app(
     app.state.scheduler = app_scheduler
     app.state.queue = job_queue
     app.state.bus = event_bus
+    app.state.plugins = plugin_lifecycle
+    app.state.capabilities = capability_registry
     app.state.users = user_repository
     app.state.auth = auth_service
     app.state.audit = audit_service

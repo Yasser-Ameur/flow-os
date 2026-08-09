@@ -12,18 +12,22 @@ behind the ports.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from flowforge.application.contracts import manifest_to_identity
+from flowforge.application.contracts import ManifestValidationError, manifest_to_identity
 from flowforge.domain.plugin import PluginState, PluginStatus
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from flowforge.application.ports import PluginDiscovery, PluginHost
+    from flowforge.application.ports import PluginBindings, PluginDiscovery, PluginHost
     from flowforge.domain.capability import CapabilityIdentity
     from flowforge.domain.ids import PluginId
+    from flowforge_contracts.capability import CapabilityManifest
+
+logger = logging.getLogger(__name__)
 
 
 class LifecycleError(Exception):
@@ -37,10 +41,17 @@ class PluginRecord:
     Attributes:
         state: Current lifecycle snapshot.
         identity: The domain capability this plugin implements.
+        manifest: The validated manifest the plugin was discovered with.
     """
 
     state: PluginState
     identity: CapabilityIdentity
+    manifest: CapabilityManifest
+
+
+def _with_state(record: PluginRecord, state: PluginState) -> PluginRecord:
+    """Return *record* with a new lifecycle snapshot, keeping identity/manifest."""
+    return PluginRecord(state=state, identity=record.identity, manifest=record.manifest)
 
 
 class PluginLifecycleService:
@@ -98,7 +109,9 @@ class PluginLifecycleService:
         """Scan *directories* for plugins and register them.
 
         Discovered plugins are registered in ``DISCOVERED`` status. The caller
-        must subsequently call :meth:`initialize` to start them.
+        must subsequently call :meth:`start_all` or :meth:`initialize` to start
+        them. Manifests that fail validation are skipped and logged; one
+        invalid plugin never blocks the remaining plugins.
 
         Returns:
             The identity of every newly registered capability.
@@ -106,14 +119,20 @@ class PluginLifecycleService:
         manifests = await self._discovery.discover(directories)
         identities: list[CapabilityIdentity] = []
         for manifest in manifests:
-            identity = manifest_to_identity(manifest)
+            try:
+                identity = manifest_to_identity(manifest)
+            except ManifestValidationError as exc:
+                logger.warning("Skipping plugin %r: %s", manifest.id, exc)
+                continue
             plugin_id = self._generate_plugin_id()
             state = PluginState(
                 plugin_id=plugin_id,
                 capability_id=identity.id,
                 display_name=identity.display_name,
             )
-            self._plugins[plugin_id] = PluginRecord(state=state, identity=identity)
+            self._plugins[plugin_id] = PluginRecord(
+                state=state, identity=identity, manifest=manifest
+            )
             identities.append(identity)
         return identities
 
@@ -138,37 +157,20 @@ class PluginLifecycleService:
             )
 
         state = state.transition(PluginStatus.INITIALIZING)
-        self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
-
-        # Reconstruct a manifest-like object for the host from the identity.
-        # In Phase 5D the host will receive the real manifest; here we
-        # reconstruct the minimal shape needed for the handshake.
-        from flowforge_contracts.capability import CapabilityManifest
-
-        manifest = CapabilityManifest(
-            id=state.capability_id,
-            namespace=record.identity.namespace,
-            display_name=record.identity.display_name,
-            version=record.identity.version,
-            description=record.identity.description,
-            author=record.identity.author,
-            tags=tuple(record.identity.tags),
-            categories=tuple(record.identity.categories),
-            min_protocol_version=record.identity.min_protocol_version,
-        )
+        self._plugins[plugin_id] = _with_state(record, state)
 
         try:
-            result = await self._host.initialize(plugin_id, manifest)
+            result = await self._host.initialize(plugin_id, record.manifest)
         except Exception as exc:
             state = state.transition(PluginStatus.FAILED, error=str(exc))
-            self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+            self._plugins[plugin_id] = _with_state(record, state)
             return
 
         if not result.error:
             state = state.transition(PluginStatus.READY)
         else:
             state = state.transition(PluginStatus.FAILED, error=result.error)
-        self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+        self._plugins[plugin_id] = _with_state(record, state)
 
     async def start_plugin(self, plugin_id: PluginId) -> None:
         """Start the plugin transport and send the ``initialize`` handshake.
@@ -185,28 +187,42 @@ class PluginLifecycleService:
             raise KeyError(f"unknown plugin {plugin_id}")
         record = self._plugins[plugin_id]
 
-        from flowforge_contracts.capability import CapabilityManifest
-
-        manifest = CapabilityManifest(
-            id=record.state.capability_id,
-            namespace=record.identity.namespace,
-            display_name=record.identity.display_name,
-            version=record.identity.version,
-            description=record.identity.description,
-            author=record.identity.author,
-            tags=tuple(record.identity.tags),
-            categories=tuple(record.identity.categories),
-            min_protocol_version=record.identity.min_protocol_version,
-        )
-
         try:
-            await self._host.start(plugin_id, manifest)
+            await self._host.start(plugin_id, record.manifest)
         except Exception as exc:
             state = record.state.transition(PluginStatus.FAILED, error=str(exc))
-            self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+            self._plugins[plugin_id] = _with_state(record, state)
             return
 
         await self.initialize(plugin_id)
+
+    async def start_all(self, bindings: PluginBindings) -> None:
+        """Start every discovered plugin and bind the READY ones.
+
+        Each plugin is handled independently: a failure to start, initialize,
+        or bind one plugin never prevents the remaining plugins from starting.
+        Plugins that fail are marked ``FAILED`` and left unbound; only the
+        capability registry's ``bind`` is invoked for plugins that reach
+        ``READY``.
+
+        Raises:
+            LifecycleError: If a plugin is not in ``DISCOVERED`` status.
+        """
+        for plugin_id in list(self._plugins):
+            record = self._plugins[plugin_id]
+            if record.state.status is not PluginStatus.DISCOVERED:
+                raise LifecycleError(
+                    f"cannot start plugin {plugin_id} in status {record.state.status.value}"
+                )
+            await self.start_plugin(plugin_id)
+            record = self._plugins[plugin_id]
+            if record.state.status is not PluginStatus.READY:
+                continue
+            try:
+                bindings.bind(plugin_id, record.manifest, self._host)
+            except Exception as exc:
+                state = record.state.transition(PluginStatus.FAILED, error=str(exc))
+                self._plugins[plugin_id] = _with_state(record, state)
 
     async def shutdown(self, plugin_id: PluginId) -> None:
         """Gracefully shut down the given plugin.
@@ -227,21 +243,21 @@ class PluginLifecycleService:
 
         if state.status is PluginStatus.DISCOVERED:
             state = state.transition(PluginStatus.STOPPED)
-            self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+            self._plugins[plugin_id] = _with_state(record, state)
             return
 
         state = state.transition(PluginStatus.STOPPING)
-        self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+        self._plugins[plugin_id] = _with_state(record, state)
 
         try:
             await self._host.shutdown(plugin_id)
         except Exception as exc:
             state = state.transition(PluginStatus.FAILED, error=str(exc))
-            self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+            self._plugins[plugin_id] = _with_state(record, state)
             return
 
         state = state.transition(PluginStatus.STOPPED)
-        self._plugins[plugin_id] = PluginRecord(state=state, identity=record.identity)
+        self._plugins[plugin_id] = _with_state(record, state)
 
     async def shutdown_all(self) -> None:
         """Shut down every loaded plugin that is not already terminal."""

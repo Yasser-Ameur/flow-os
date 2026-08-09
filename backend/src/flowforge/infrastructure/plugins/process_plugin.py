@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from flowforge.application.ports import NodeRegistry, NodeRunner
-    from flowforge_sdk import NodeContext, NodeManifest, NodeResult
+    from flowforge_sdk import NodeContext, NodeResult
 
 logger = logging.getLogger(__name__)
 
@@ -189,19 +189,6 @@ def connect_stdio(
     return reader, _StdioWriter(loop, write_fd)
 
 
-def _node_contract(manifest: NodeManifest) -> NodeContract:
-    """Map an SDK node manifest to the wire-level node contract."""
-    return NodeContract(
-        node_type=manifest.node_type,
-        display_name=manifest.display_name,
-        description=manifest.description,
-        category=manifest.category,
-        icon=manifest.icon,
-        version=manifest.version,
-        config_schema=dict(manifest.config_schema) if manifest.config_schema else None,
-    )
-
-
 def _build_context(request: ExecuteRequest) -> NodeContext:
     from flowforge_sdk import NodeContext
 
@@ -270,7 +257,7 @@ class PluginRuntimeHandler:
         ).to_mapping()
 
     def _manifest(self) -> CapabilityManifest:
-        contracts = tuple(_node_contract(item) for item in self._registry.list())
+        contracts = tuple(NodeContract.from_manifest(item) for item in self._registry.list())
         return CapabilityManifest(
             id="flowforge.process",
             namespace="flowforge.process",

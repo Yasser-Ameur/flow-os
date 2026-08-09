@@ -10,6 +10,7 @@ from flowforge_contracts.capability import (
     NodeContract,
     RuntimeKind,
 )
+from flowforge_sdk import NodeManifest
 
 
 def _node(node_type: str = "mini.google.search", **kwargs: object) -> NodeContract:
@@ -25,6 +26,84 @@ def _manifest(nodes: tuple[NodeContract, ...] = (_node(),), **kwargs: object) ->
         nodes=nodes,
         **kwargs,
     )
+
+
+class TestNodeContractFromManifest:
+    def test_maps_identity_fields(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(
+                node_type="mini.google.search",
+                display_name="Search",
+                description="Web search",
+                category="data",
+                icon="search",
+                version="2.1.0",
+            )
+        )
+        assert contract.node_type == "mini.google.search"
+        assert contract.display_name == "Search"
+        assert contract.description == "Web search"
+        assert contract.category == "data"
+        assert contract.icon == "search"
+        assert contract.version == "2.1.0"
+
+    def test_capability_only_fields_stay_unset(self) -> None:
+        contract = NodeContract.from_manifest(NodeManifest(node_type="a.b", display_name="B"))
+        assert contract.schema_version == 1
+        assert contract.capability is None
+        assert contract.input_schema is None
+        assert contract.output_schema is None
+        assert contract.defaults == {}
+        assert contract.examples == ()
+        assert contract.required_credentials == ()
+
+    def test_config_schema_carried_over(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(
+                node_type="a.b",
+                display_name="B",
+                config_schema={"max_results": {"type": "integer"}},
+            )
+        )
+        assert dict(contract.config_schema or {}) == {"max_results": {"type": "integer"}}
+
+    def test_empty_config_schema_is_untyped(self) -> None:
+        contract = NodeContract.from_manifest(NodeManifest(node_type="a.b", display_name="B"))
+        assert contract.config_schema is None
+
+    def test_input_output_keys_preserved_in_extra(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(
+                node_type="a.b", display_name="B", input_keys=("x", "y"), output_keys=("z",)
+            )
+        )
+        assert contract.extra["input_keys"] == ["x", "y"]
+        assert contract.extra["output_keys"] == ["z"]
+
+    def test_no_keys_means_empty_extra(self) -> None:
+        contract = NodeContract.from_manifest(NodeManifest(node_type="a.b", display_name="B"))
+        assert contract.extra == {}
+
+    def test_extra_round_trips_through_wire(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(node_type="a.b", display_name="B", input_keys=("x",), output_keys=("z",))
+        )
+        restored = NodeContract.from_mapping(contract.to_mapping())
+        assert restored == contract
+        assert restored.extra["input_keys"] == ["x"]
+        assert restored.extra["output_keys"] == ["z"]
+
+    def test_blank_version_rejected(self) -> None:
+        with pytest.raises(ValueError, match="version"):
+            NodeContract.from_manifest(NodeManifest(node_type="a.b", display_name="B", version=""))
+
+    def test_embeds_in_capability_manifest(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(node_type="mini.google.search", display_name="Search")
+        )
+        manifest = _manifest(nodes=(contract,))
+        restored = CapabilityManifest.from_mapping(manifest.to_mapping())
+        assert restored.nodes[0].node_type == "mini.google.search"
 
 
 class TestCredentialRequirement:

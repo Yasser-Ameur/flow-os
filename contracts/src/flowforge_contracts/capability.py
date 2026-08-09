@@ -35,6 +35,8 @@ from flowforge_contracts._wire import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from flowforge_sdk.node import NodeManifest
+
 # Mirrors flowforge_contracts.protocol.PROTOCOL_VERSION. Kept as a literal to
 # avoid an import cycle (protocol.py imports capability.py for the manifest
 # type); a test pins the two to the same value.
@@ -269,6 +271,43 @@ class NodeContract:
             defaults=as_mapping(raw.get("defaults"), field="defaults") or {},
             examples=examples,
             required_credentials=required_credentials,
+            extra=extra,
+        )
+
+    @classmethod
+    def from_manifest(cls, manifest: NodeManifest) -> NodeContract:
+        """Build a contract from an SDK :class:`NodeManifest`.
+
+        This is the explicit adapter between the node ecosystem (the SDK
+        ``NodeManifest``) and the capability ecosystem (``NodeContract``).
+        Identity fields map one-to-one and ``config_schema`` is carried over
+        (an empty mapping means untyped, same as ``None``). The manifest's
+        ``input_keys``/``output_keys`` are bare names, not JSON Schemas, so
+        they cannot be expressed as ``input_schema``/``output_schema``; they
+        are preserved verbatim in ``extra`` so no information is lost. All
+        capability-only fields stay unset.
+
+        The SDK is referenced only for typing; this method reads the
+        manifest's documented attributes, so ``flowforge_contracts`` keeps
+        zero runtime dependencies.
+
+        Raises:
+            ValueError: If ``manifest.version`` is blank (the contract
+                requires a non-blank version).
+        """
+        extra: dict[str, object] = {}
+        if manifest.input_keys:
+            extra["input_keys"] = list(manifest.input_keys)
+        if manifest.output_keys:
+            extra["output_keys"] = list(manifest.output_keys)
+        return cls(
+            node_type=manifest.node_type,
+            display_name=manifest.display_name,
+            description=manifest.description,
+            category=manifest.category,
+            icon=manifest.icon,
+            version=manifest.version,
+            config_schema=dict(manifest.config_schema) if manifest.config_schema else None,
             extra=extra,
         )
 

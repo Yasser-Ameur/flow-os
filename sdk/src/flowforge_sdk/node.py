@@ -8,14 +8,53 @@ This module is the entire public surface of the SDK and has zero dependencies.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from uuid import UUID
+
+
+def _as_str(value: object, *, field: str) -> str | None:
+    """Coerce ``value`` to a string, or return ``None`` when it is ``None``.
+
+    Raises:
+        ValueError: If ``value`` is present but not a string.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _as_sequence(value: object, *, field: str) -> tuple[object, ...] | None:
+    """Coerce ``value`` to a tuple, or return ``None`` when it is ``None``.
+
+    Raises:
+        ValueError: If ``value`` is present but not a sequence of items.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field} must be an array, got {type(value).__name__}")
+    return tuple(value)
+
+
+def _as_mapping(value: object, *, field: str) -> Mapping[str, object] | None:
+    """Coerce ``value`` to a string-keyed mapping, or ``None`` when it is ``None``.
+
+    Raises:
+        ValueError: If ``value`` is present but not a mapping.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be an object, got {type(value).__name__}")
+    return {str(key): item for key, item in value.items()}
 
 
 class NodeOutcome(StrEnum):
@@ -62,6 +101,48 @@ class NodeManifest:
             raise ValueError("node_type must not be blank")
         if not self.display_name.strip():
             raise ValueError("display_name must not be blank")
+
+    def to_mapping(self) -> dict[str, object]:
+        """Serialize to the language-neutral JSON representation."""
+        return {
+            "node_type": self.node_type,
+            "display_name": self.display_name,
+            "description": self.description,
+            "category": self.category,
+            "icon": self.icon,
+            "version": self.version,
+            "input_keys": list(self.input_keys),
+            "output_keys": list(self.output_keys),
+            "config_schema": dict(self.config_schema),
+        }
+
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, object]) -> NodeManifest:
+        """Build a manifest from its JSON representation.
+
+        Raises:
+            ValueError: If a field has the wrong type or ``node_type``/
+                ``display_name`` are blank.
+        """
+        return cls(
+            node_type=_as_str(mapping.get("node_type"), field="node_type") or "",
+            display_name=_as_str(mapping.get("display_name"), field="display_name") or "",
+            description=_as_str(mapping.get("description"), field="description") or "",
+            category=_as_str(mapping.get("category"), field="category") or "core",
+            icon=_as_str(mapping.get("icon"), field="icon") or "",
+            version=_as_str(mapping.get("version"), field="version") or "1.0.0",
+            input_keys=tuple(
+                str(key)
+                for key in (_as_sequence(mapping.get("input_keys"), field="input_keys") or ())
+            ),
+            output_keys=tuple(
+                str(key)
+                for key in (_as_sequence(mapping.get("output_keys"), field="output_keys") or ())
+            ),
+            config_schema=dict(
+                _as_mapping(mapping.get("config_schema"), field="config_schema") or {}
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

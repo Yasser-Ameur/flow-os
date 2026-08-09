@@ -39,6 +39,9 @@ class Settings:
         otel_endpoint: OpenTelemetry OTLP/HTTP collector endpoint. When unset,
             tracing runs as a no-op and no spans are exported.
         otel_service_name: Service name reported in exported trace resources.
+        plugin_directories: Filesystem directories scanned for plugin
+            distributions at startup (an :class:`os.pathsep`-separated list in
+            the ``PLUGIN_DIRECTORIES`` environment variable).
     """
 
     env: str = ENV_DEVELOPMENT
@@ -50,6 +53,7 @@ class Settings:
     log_format: str = "console"
     otel_endpoint: str | None = None
     otel_service_name: str = "flowos-api"
+    plugin_directories: tuple[str, ...] = ()
 
     @property
     def use_production_infrastructure(self) -> bool:
@@ -81,6 +85,9 @@ class Settings:
             otel_service_name=env_value("OTEL_SERVICE_NAME")
             or os.environ.get("OTEL_SERVICE_NAME")
             or "flowos-api",
+            plugin_directories=tuple(
+                part for part in (env_value("PLUGIN_DIRECTORIES") or "").split(os.pathsep) if part
+            ),
         )
 
 

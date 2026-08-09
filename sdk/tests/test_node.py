@@ -47,6 +47,93 @@ def test_manifest_rejects_blank_fields(node_type: str, display_name: str) -> Non
         NodeManifest(node_type=node_type, display_name=display_name)
 
 
+def test_manifest_to_mapping() -> None:
+    manifest = NodeManifest(
+        node_type="mini.google.search",
+        display_name="Search",
+        description="Web search",
+        category="data",
+        icon="search",
+        version="2.1.0",
+        input_keys=("query",),
+        output_keys=("result", "suggestions"),
+        config_schema={"max_results": {"type": "integer"}},
+    )
+    assert manifest.to_mapping() == {
+        "node_type": "mini.google.search",
+        "display_name": "Search",
+        "description": "Web search",
+        "category": "data",
+        "icon": "search",
+        "version": "2.1.0",
+        "input_keys": ["query"],
+        "output_keys": ["result", "suggestions"],
+        "config_schema": {"max_results": {"type": "integer"}},
+    }
+
+
+def test_manifest_to_mapping_defaults() -> None:
+    manifest = NodeManifest(node_type="core.noop", display_name="Noop")
+    assert manifest.to_mapping() == {
+        "node_type": "core.noop",
+        "display_name": "Noop",
+        "description": "",
+        "category": "core",
+        "icon": "",
+        "version": "1.0.0",
+        "input_keys": [],
+        "output_keys": [],
+        "config_schema": {},
+    }
+
+
+def test_manifest_from_mapping_round_trip() -> None:
+    manifest = NodeManifest(
+        node_type="mini.google.search",
+        display_name="Search",
+        description="Web search",
+        category="data",
+        icon="search",
+        version="2.1.0",
+        input_keys=("query",),
+        output_keys=("result",),
+        config_schema={"max_results": {"type": "integer"}},
+    )
+    assert NodeManifest.from_mapping(manifest.to_mapping()) == manifest
+
+
+def test_manifest_from_mapping_defaults() -> None:
+    manifest = NodeManifest.from_mapping({"node_type": "a.b", "display_name": "B"})
+    assert manifest.description == ""
+    assert manifest.category == "core"
+    assert manifest.icon == ""
+    assert manifest.version == "1.0.0"
+    assert manifest.input_keys == ()
+    assert manifest.output_keys == ()
+    assert manifest.config_schema == {}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("node_type", 42),
+        ("display_name", 42),
+        ("input_keys", "query"),
+        ("output_keys", "result"),
+        ("config_schema", ["a"]),
+    ],
+)
+def test_manifest_from_mapping_rejects_wrong_types(field: str, value: object) -> None:
+    mapping = {"node_type": "a.b", "display_name": "B", field: value}
+    with pytest.raises(ValueError, match=field):
+        NodeManifest.from_mapping(mapping)
+
+
+def test_manifest_from_mapping_rejects_blank() -> None:
+    with pytest.raises(ValueError, match="blank"):
+        NodeManifest.from_mapping({"display_name": "B"})
+
+
 def test_result_success() -> None:
     result = NodeResult.success({"a": 1})
     assert result.succeeded
