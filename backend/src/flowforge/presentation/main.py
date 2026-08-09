@@ -36,6 +36,7 @@ from flowforge.infrastructure.db import create_engine, create_session_factory
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.persistence import (
     SqlAuditLogRepository,
+    SqlCheckpointStore,
     SqlCredentialRepository,
     SqlExecutionRepository,
     SqlUserRepository,
@@ -51,6 +52,7 @@ from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
+    InMemoryCheckpointStore,
     InMemoryCredentialRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
 
     from flowforge.application.ports import (
         AuditLogRepository,
+        CheckpointStore,
         CredentialRepository,
         ExecutionRepository,
         JobQueue,
@@ -140,6 +143,7 @@ def create_app(
     *,
     workflows: WorkflowRepository | None = None,
     executions: ExecutionRepository | None = None,
+    checkpoints: CheckpointStore | None = None,
     scheduler: Scheduler | None = None,
     registry: NodeRegistry | None = None,
     queue: JobQueue | None = None,
@@ -157,6 +161,9 @@ def create_app(
             development and the SQLAlchemy adapter in production.
         executions: Execution repository; defaults to an in-memory store in
             development and the SQLAlchemy adapter in production.
+        checkpoints: Checkpoint store used to persist and resume execution
+            checkpoints; defaults to an in-memory store in development and
+            the SQLAlchemy adapter in production.
         scheduler: Job scheduler; defaults to one wired to the configured
             stores. When overridden, callers are responsible for keeping the
             scheduler's own dependencies consistent with the injected stores.
@@ -225,11 +232,13 @@ def create_app(
     user_repository: UserRepository
     audit_log: AuditLogRepository
     credential_repository: CredentialRepository
+    checkpoint_store: CheckpointStore
     if settings.use_production_infrastructure:
         resources = _ProductionResources(settings, queue)
         session_factory = resources.session_factory
         workflow_repository = workflows or SqlWorkflowRepository(session_factory)
         execution_repository = executions or SqlExecutionRepository(session_factory)
+        checkpoint_store = checkpoints or SqlCheckpointStore(session_factory)
         user_repository = SqlUserRepository(session_factory)
         audit_log = SqlAuditLogRepository(session_factory)
         credential_repository = SqlCredentialRepository(session_factory, resources.secret_cipher)
@@ -237,6 +246,7 @@ def create_app(
     else:
         workflow_repository = workflows or InMemoryWorkflowRepository()
         execution_repository = executions or InMemoryExecutionRepository()
+        checkpoint_store = checkpoints or InMemoryCheckpointStore()
         user_repository = InMemoryUserRepository()
         audit_log = InMemoryAuditLogRepository()
         credential_repository = InMemoryCredentialRepository()
@@ -246,6 +256,7 @@ def create_app(
         provider=workflow_repository,
         registry=authoritative_registry,
         executions=execution_repository,
+        checkpoints=checkpoint_store,
         bus=event_bus,
     )
     auth_service = AuthService(
@@ -286,6 +297,7 @@ def create_app(
     app = FastAPI(title="FlowOS API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
+    app.state.checkpoints = checkpoint_store
     app.state.registry = authoritative_registry
     app.state.scheduler = app_scheduler
     app.state.queue = job_queue

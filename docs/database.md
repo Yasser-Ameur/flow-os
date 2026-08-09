@@ -41,9 +41,10 @@ Stores workflow definitions. The graph (nodes + edges) is serialized into the
 
 ### `executions`
 
-Execution history. Only *summary* fields are stored — node-level checkpoints
-are not persisted to this table; the in-memory execution store holds full
-`ExecutionState` snapshots.
+Execution history. The *summary* columns are the store of record for history
+and read APIs; the `checkpoint` column additionally holds the latest
+serialized `ExecutionState` frontier for restart-safe resume (captured after
+each completed batch while the execution is running).
 
 | Column         | Type           | Nullable | Notes                              |
 | -------------- | -------------- | -------- | ---------------------------------- |
@@ -53,6 +54,7 @@ are not persisted to this table; the in-memory execution store holds full
 | `started_at`   | `datetime(tz)` | no       | UTC                                |
 | `finished_at`  | `datetime(tz)` | yes      | Set on terminal statuses           |
 | `error`        | `json`         | yes      | `{kind, message, node_id, attempt}`|
+| `checkpoint`   | `json`         | yes      | Versioned `ExecutionState` envelope for resume; set while running |
 
 ### `users`
 

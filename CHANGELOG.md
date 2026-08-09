@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Durable execution checkpoints for restart-safe recovery. The scheduler
+  persists a versioned `ExecutionState` frontier after every batch that
+  completes without failure (SQL-backed `checkpoint` column in production,
+  in-memory store in development), and `POST /workflows/{workflow_id}/runs`
+  accepts an optional `resume_from` execution id to continue a run from its
+  latest checkpoint instead of starting fresh. The checkpoint restores the
+  original run inputs, so a payload sent with `resume_from` is ignored. A
+  resume is refused as a configuration error when the checkpoint's
+  `workflow_version` does not match the stored workflow definition.
+
 ## [0.1.0] - 2026-08-08
 
 ### Added

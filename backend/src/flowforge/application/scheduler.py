@@ -30,6 +30,11 @@ from flowforge.application.events import (
 )
 from flowforge.application.executor import WorkflowExecutor
 from flowforge.application.ports import Job
+from flowforge.domain.checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CheckpointError,
+    ExecutionCheckpoint,
+)
 from flowforge.domain.execution import (
     ErrorKind,
     ExecutionError,
@@ -39,14 +44,16 @@ from flowforge.domain.execution import (
 from flowforge.domain.ids import ExecutionId, WorkflowId
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from flowforge.application.ports import (
+        CheckpointStore,
         ExecutionRepository,
         JobQueue,
         NodeRegistry,
         WorkflowProvider,
     )
+    from flowforge.domain.workflow import Workflow
 
 
 class Scheduler:
@@ -60,6 +67,10 @@ class Scheduler:
             default.
         executions: Optional repository that records the final execution
             snapshot of every run.
+        checkpoints: Optional store of durable execution checkpoints; when
+            wired, a checkpoint is saved after every run and jobs submitted
+            with ``resume_from`` continue from their stored state instead of
+            starting over.
     """
 
     def __init__(
@@ -70,12 +81,14 @@ class Scheduler:
         registry: NodeRegistry,
         bus: EventBus | None = None,
         executions: ExecutionRepository | None = None,
+        checkpoints: CheckpointStore | None = None,
     ) -> None:
         self._queue = queue
         self._provider = provider
         self._registry = registry
         self._bus = bus if bus is not None else EventBus()
         self._executions = executions
+        self._checkpoints = checkpoints
 
     async def submit(
         self,
@@ -84,11 +97,14 @@ class Scheduler:
         payload: Mapping[str, object] | None = None,
         trigger: str = "manual",
         execution_id: ExecutionId | None = None,
+        resume_from: ExecutionId | None = None,
     ) -> str:
         """Enqueue a job for ``workflow_id`` and return its id.
 
         The workflow is resolved (and validated) only when the job is claimed,
-        so unknown workflows fail at run time, not at submit time.
+        so unknown workflows fail at run time, not at submit time. When
+        ``resume_from`` is given, the job continues that execution from its
+        latest checkpoint instead of starting fresh.
         """
         job = Job(
             job_id=str(uuid4()),
@@ -96,6 +112,7 @@ class Scheduler:
             trigger=trigger,
             payload=payload or {},
             execution_id=execution_id,
+            resume_from=resume_from,
         )
         await self._queue.enqueue(job)
         if execution_id is not None:
@@ -119,7 +136,7 @@ class Scheduler:
         job = await self._queue.claim()
         if job is None:
             return False
-        execution_id = job.execution_id or ExecutionId(uuid4())
+        execution_id = job.execution_id or job.resume_from or ExecutionId(uuid4())
         try:
             await self._run_job(job, execution_id)
         except Exception:
@@ -166,8 +183,35 @@ class Scheduler:
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
             return
 
+        try:
+            resume_state, resume_inputs = await self._load_resume_state(job, workflow)
+        except (KeyError, CheckpointError) as exc:
+            error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
+            await self._queue.ack(job.job_id)
+            await self._record_snapshot(
+                execution_id=execution_id,
+                workflow_id=job.workflow_id,
+                status=ExecutionStatus.FAILED,
+                error=error,
+            )
+            await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+            return
+
         executor = WorkflowExecutor(plan=plan, registry=self._registry, bus=self._bus)
-        state = await executor.execute(execution_id=execution_id, inputs=dict(job.payload))
+        checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
+        if self._checkpoints is not None:
+            payload = dict(job.payload)
+
+            async def save_progress(state: ExecutionState) -> None:
+                await self._save_checkpoint(state, workflow.version, payload)
+
+            checkpoint_hook = save_progress
+        state = await executor.execute(
+            execution_id=execution_id,
+            inputs=dict(resume_inputs) if resume_state is not None else dict(job.payload),
+            resume_from=resume_state,
+            on_checkpoint=checkpoint_hook,
+        )
         if self._executions is not None:
             await self._executions.save(state)
         await self._queue.ack(job.job_id)
@@ -178,6 +222,67 @@ class Scheduler:
                 ErrorKind.RUNTIME, f"execution {state.status.value}"
             )
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+
+    async def _save_checkpoint(
+        self, state: ExecutionState, workflow_version: int, inputs: Mapping[str, object]
+    ) -> None:
+        """Persist the current execution frontier for resume, if wired.
+
+        Checkpoints are captured after every batch that completes without
+        failure while the execution is still ``RUNNING``, so a worker crash
+        (or a job re-submitted with ``resume_from``) continues from the last
+        captured frontier instead of starting over. A batch that fails a node
+        is not checkpointed: the failed node stays ``PENDING`` in the stored
+        frontier so a resumed run can re-attempt it. Terminal states are
+        recorded by the executions store, not as checkpoints: resuming a
+        finished execution is a no-op.
+        """
+        if self._checkpoints is None:
+            return
+        await self._checkpoints.save(
+            ExecutionCheckpoint(
+                schema_version=CHECKPOINT_SCHEMA_VERSION,
+                workflow_version=workflow_version,
+                state=state,
+                inputs=inputs,
+            )
+        )
+
+    async def _load_resume_state(
+        self, job: Job, workflow: Workflow
+    ) -> tuple[ExecutionState | None, Mapping[str, object]]:
+        """Return the checkpoint state and inputs to resume from.
+
+        A resume must target a checkpoint whose ``workflow_version`` matches
+        the definition currently stored for the workflow; resuming an
+        execution against a changed definition could silently wire outputs to
+        the wrong nodes, so a mismatch is refused as a configuration error.
+        The checkpoint's original ``inputs`` are restored so remaining nodes
+        evaluate ``workflow.*`` expressions against the same data as the
+        original run.
+
+        Returns:
+            A pair of the checkpoint's execution state and inputs; ``(None,
+            {})`` when the job does not resume.
+
+        Raises:
+            KeyError: The referenced execution has no checkpoint.
+            CheckpointError: The stored checkpoint is unreadable.
+        """
+        if job.resume_from is None:
+            return None, {}
+        if self._checkpoints is None:
+            raise CheckpointError(
+                f"cannot resume execution {job.resume_from}: checkpoint store is not wired"
+            )
+        checkpoint = await self._checkpoints.get(job.resume_from)
+        if checkpoint.workflow_version != workflow.version:
+            raise CheckpointError(
+                f"cannot resume execution {job.resume_from}: checkpoint is for workflow "
+                f"version {checkpoint.workflow_version}, current definition is version "
+                f"{workflow.version}"
+            )
+        return checkpoint.state, checkpoint.inputs
 
     async def _record_snapshot(
         self,

@@ -43,7 +43,7 @@ class WorkflowRow(Base):
 
 
 class ExecutionRow(Base):
-    """A stored execution snapshot (summary fields only; no checkpoints)."""
+    """A stored execution snapshot plus its latest checkpoint envelope."""
 
     __tablename__ = "executions"
 
@@ -53,6 +53,7 @@ class ExecutionRow(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    checkpoint: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
 
 
 class UserRow(Base):

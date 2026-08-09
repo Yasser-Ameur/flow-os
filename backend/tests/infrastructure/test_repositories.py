@@ -10,6 +10,7 @@ import pytest
 
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
+from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
 from flowforge.domain.credentials import Credential, CredentialType
 from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role, User
@@ -25,6 +26,7 @@ from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
+    InMemoryCheckpointStore,
     InMemoryCredentialRepository,
     InMemoryExecutionRepository,
     InMemoryUserRepository,
@@ -209,6 +211,43 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+def _checkpoint(*, execution_id: ExecutionId | None = None) -> ExecutionCheckpoint:
+    state = _state(execution_id=execution_id, status=ExecutionStatus.RUNNING)
+    return ExecutionCheckpoint(
+        schema_version=CHECKPOINT_SCHEMA_VERSION,
+        workflow_version=1,
+        state=state,
+    )
+
+
+async def test_checkpoint_save_and_get_roundtrip() -> None:
+    repo = InMemoryCheckpointStore()
+    checkpoint = _checkpoint()
+
+    await repo.save(checkpoint)
+
+    assert await repo.get(checkpoint.state.execution_id) is checkpoint
+
+
+async def test_checkpoint_get_missing_raises_key_error() -> None:
+    repo = InMemoryCheckpointStore()
+
+    with pytest.raises(KeyError):
+        await repo.get(ExecutionId(uuid4()))
+
+
+async def test_checkpoint_save_replaces_previous() -> None:
+    repo = InMemoryCheckpointStore()
+    execution_id = ExecutionId(uuid4())
+    first = _checkpoint(execution_id=execution_id)
+    second = _checkpoint(execution_id=execution_id)
+
+    await repo.save(first)
+    await repo.save(second)
+
+    assert await repo.get(execution_id) is second
 
 
 def _user(*, email: str = "alice@example.com") -> User:

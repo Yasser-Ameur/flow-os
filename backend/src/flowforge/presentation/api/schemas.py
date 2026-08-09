@@ -87,6 +87,13 @@ class RunRequest(BaseModel):
     """Payload for manually triggering a workflow."""
 
     payload: dict[str, Any] = Field(default_factory=dict)
+    resume_from: UUID | None = Field(
+        default=None,
+        description=(
+            "Execution id to continue from its latest checkpoint instead of "
+            "starting fresh; the payload is ignored when set."
+        ),
+    )
 
 
 class RunRead(BaseModel):

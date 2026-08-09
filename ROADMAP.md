@@ -59,7 +59,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Retry, timeouts, cancellation
 - [x] Event bus with core execution events
 - [x] In-memory checkpoint snapshots and resume-from-snapshot in the executor
-- [ ] Durable (persisted) execution checkpoints for restart-safe recovery
+- [x] Durable (persisted) execution checkpoints for restart-safe recovery
 - [x] Expression and variables engine
 - [x] `flowforge-sdk` (`BaseNode`, `NodeContext`, `NodeResult`, manifest)
 - [x] Entry-point node registry

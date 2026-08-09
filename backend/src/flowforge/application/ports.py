@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from flowforge.domain.audit import AuditAction, AuditEvent
+    from flowforge.domain.checkpoint import ExecutionCheckpoint
     from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
@@ -179,6 +180,30 @@ class ExecutionRepository(Protocol):
 
     async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
         """Return snapshots, newest first, optionally filtered by workflow."""
+        ...
+
+
+class CheckpointStore(Protocol):
+    """Durable storage of execution checkpoints for resume.
+
+    ``save`` is an upsert keyed on the checkpoint's ``execution_id``; the store
+    keeps only the *latest* checkpoint per execution. ``get`` raises
+    ``KeyError`` when no checkpoint exists for an id, and unreadable or
+    unsupported envelopes surface as
+    :class:`~flowforge.domain.checkpoint.CheckpointError` so callers can fail
+    safely instead of partially restoring state.
+    """
+
+    async def save(self, checkpoint: ExecutionCheckpoint) -> None:
+        """Persist *checkpoint* as the latest checkpoint of its execution."""
+        ...
+
+    async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
+        """Return the latest checkpoint for an execution.
+
+        Raises:
+            KeyError: If no checkpoint exists for the id.
+        """
         ...
 
 
@@ -451,6 +476,9 @@ class Job:
         payload: JSON-like inputs to the workflow.
         execution_id: Client-assigned identifier for the resulting execution;
             when omitted the scheduler generates one at run time.
+        resume_from: Execution to resume from its latest checkpoint instead of
+            starting fresh; when set, ``execution_id`` must reference the same
+            execution.
         created_at: When the job was enqueued.
     """
 
@@ -459,4 +487,5 @@ class Job:
     trigger: str = "manual"
     payload: Mapping[str, object] = field(default_factory=dict)
     execution_id: ExecutionId | None = None
+    resume_from: ExecutionId | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

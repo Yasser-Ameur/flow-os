@@ -118,7 +118,11 @@ cancelled`. `error` is `{ "kind", "message", "node_id", "attempt" }` where
 | POST   | `/workflows/{workflow_id}/runs` | `workflow.execute` | Queue a manual run (202) |
 
 Body: `{ "payload": { ... } }` (defaults to `{}`). The payload is exposed to
-nodes and expressions as `workflow`. Response:
+nodes and expressions as `workflow`. To continue an existing execution from its
+latest checkpoint instead of starting fresh, pass `"resume_from": "<execution
+id>"`. The original run's payload is restored from the checkpoint, so any
+`payload` sent with `resume_from` is ignored, and the response's
+`execution_id` is the resumed execution. Response:
 
 ```json
 { "job_id": "…", "workflow_id": "…", "execution_id": "…", "status": "queued" }

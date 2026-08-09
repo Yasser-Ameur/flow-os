@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -17,11 +18,15 @@ from flowforge.application.events import (
     ExecutionEvent,
 )
 from flowforge.application.scheduler import Scheduler
-from flowforge.domain.execution import ErrorKind, ExecutionStatus
+from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
+from flowforge.domain.execution import ErrorKind, ExecutionState, ExecutionStatus, NodeStatus
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
-from flowforge.infrastructure.repositories import InMemoryExecutionRepository
+from flowforge.infrastructure.repositories import (
+    InMemoryCheckpointStore,
+    InMemoryExecutionRepository,
+)
 from flowforge_sdk import NodeContext, NodeResult
 
 if TYPE_CHECKING:
@@ -125,6 +130,7 @@ def _make_scheduler(
     registry: StubRegistry,
     bus: EventBus | None = None,
     executions: InMemoryExecutionRepository | None = None,
+    checkpoints: InMemoryCheckpointStore | None = None,
 ) -> Scheduler:
     return Scheduler(
         queue=queue,
@@ -132,6 +138,7 @@ def _make_scheduler(
         registry=registry,
         bus=bus,
         executions=executions,
+        checkpoints=checkpoints,
     )
 
 
@@ -457,3 +464,181 @@ async def test_default_bus_is_created_when_omitted() -> None:
 
     assert await scheduler.run_one() is True
     assert await queue.claim() is None
+
+
+async def test_submit_records_resume_from_on_job() -> None:
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, resume_from=execution_id)
+
+    job = await scheduler._queue.claim()  # type: ignore[attr-defined]
+    assert job is not None
+    assert job.resume_from == execution_id
+    assert job.execution_id is None
+
+
+async def test_run_saves_progress_checkpoints() -> None:
+    checkpoints = InMemoryCheckpointStore()
+    workflow = _workflow([_node("a"), _node("b")], [_edge("a", "b")])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([]), "b": _noop([])}),
+        checkpoints=checkpoints,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    assert await scheduler.run_one() is True
+
+    checkpoint = await checkpoints.get(execution_id)
+    assert checkpoint.workflow_version == workflow.version
+    assert checkpoint.schema_version == CHECKPOINT_SCHEMA_VERSION
+    assert checkpoint.state.status is ExecutionStatus.RUNNING
+    assert checkpoint.state.nodes[NodeId("a")].status is NodeStatus.SUCCEEDED
+    assert checkpoint.state.nodes[NodeId("b")].status is NodeStatus.SUCCEEDED
+
+
+async def test_resume_continues_after_worker_crash() -> None:
+    seen_a: list[dict[str, object]] = []
+    seen_b: list[dict[str, object]] = []
+    checkpoints = InMemoryCheckpointStore()
+    workflow = _workflow([_node("a"), _node("b")], [_edge("a", "b")])
+    registry = StubRegistry({"a": _noop(seen_a), "b": _noop(seen_b)})
+
+    execution_id = ExecutionId(uuid4())
+
+    async def crashing_b(event: ExecutionEvent) -> None:
+        if event.kind == KIND_NODE_STARTED and event.node_id == "b":
+            raise RuntimeError("worker died mid-run")
+
+    first_bus = EventBus()
+    first_bus.subscribe(crashing_b)
+    first_scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=registry,
+        bus=first_bus,
+        checkpoints=checkpoints,
+    )
+    await first_scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    with pytest.raises(RuntimeError, match="worker died mid-run"):
+        await first_scheduler.run_one()
+
+    checkpoint = await checkpoints.get(execution_id)
+    assert checkpoint.state.status is ExecutionStatus.RUNNING
+    assert checkpoint.state.nodes[NodeId("a")].status is NodeStatus.SUCCEEDED
+    assert checkpoint.state.nodes[NodeId("b")].status is NodeStatus.PENDING
+
+    second_scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=registry,
+        checkpoints=checkpoints,
+    )
+    await second_scheduler.submit(workflow_id=workflow.id, resume_from=execution_id)
+
+    assert await second_scheduler.run_one() is True
+
+    assert len(seen_a) == 1
+    assert len(seen_b) == 1
+
+
+async def test_resume_restores_original_inputs() -> None:
+    seen: list[dict[str, object]] = []
+    checkpoints = InMemoryCheckpointStore()
+
+    async def flaky_b(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.workflow_inputs))
+        if len(seen) == 1:
+            raise RuntimeError("transient boom")
+        return NodeResult.success()
+
+    workflow = _workflow([_node("a"), _node("b")], [_edge("a", "b")])
+    first_scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([]), "b": flaky_b}),
+        checkpoints=checkpoints,
+    )
+    execution_id = ExecutionId(uuid4())
+    await first_scheduler.submit(
+        workflow_id=workflow.id,
+        execution_id=execution_id,
+        payload={"x": 1},
+    )
+    assert await first_scheduler.run_one() is True
+
+    checkpoint = await checkpoints.get(execution_id)
+    assert checkpoint.inputs == {"x": 1}
+
+    second_scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([]), "b": flaky_b}),
+        checkpoints=checkpoints,
+    )
+    await second_scheduler.submit(
+        workflow_id=workflow.id,
+        resume_from=execution_id,
+        payload={"x": 999},
+    )
+    assert await second_scheduler.run_one() is True
+
+    assert seen == [{"x": 1}, {"x": 1}]
+
+
+async def test_resume_rejects_workflow_version_mismatch() -> None:
+    checkpoints = InMemoryCheckpointStore()
+    workflow_v1 = _workflow([_node("a")], [])
+    workflow_v2 = workflow_v1.with_version(workflow_v1.version + 1)
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow_v2.id: workflow_v2},
+        registry=StubRegistry({"a": _noop([])}),
+        checkpoints=checkpoints,
+    )
+    execution_id = ExecutionId(uuid4())
+    await checkpoints.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            workflow_version=workflow_v1.version,
+            state=ExecutionState(
+                execution_id=execution_id,
+                workflow_id=workflow_v2.id,
+                status=ExecutionStatus.RUNNING,
+                started_at=datetime(2026, 1, 1, tzinfo=UTC),
+            ),
+        )
+    )
+    await scheduler.submit(workflow_id=workflow_v2.id, resume_from=execution_id)
+
+    assert await scheduler.run_one() is True
+
+    job = await scheduler._queue.claim()
+    assert job is None
+
+
+async def test_resume_without_checkpoint_store_fails_job() -> None:
+    bus = EventBus()
+    recorder = EventRecorder(bus)
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+        bus=bus,
+    )
+    await scheduler.submit(workflow_id=workflow.id, resume_from=ExecutionId(uuid4()))
+
+    assert await scheduler.run_one() is True
+
+    failed = await _wait_for(recorder, KIND_JOB_FAILED)
+    assert failed.error is not None
+    assert failed.error.kind is ErrorKind.CONFIGURATION

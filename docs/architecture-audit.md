@@ -95,8 +95,8 @@ discovery, no RPC, no secret/credential provider port wiring.
   `runner = self._registry.get(compiled.node_type)`.
 - Builds a `NodeContext` with interpolated config (lines 442-462) and calls
   `await runner.run(context)` (line 463).
-- Supports `resume_from` (lines 100-134) but the scheduler never passes it
-  (`scheduler.py:170`), and no checkpoint store is wired — see §5.3.
+- Supports `resume_from` (lines 100-134). **Resolved after the audit:** the
+  scheduler now passes it and a `CheckpointStore` is wired — see Step 6.
 
 ### 2.5 Bundled core nodes — `backend/src/flowforge/infrastructure/nodes/`
 
@@ -224,7 +224,7 @@ Docstrings confirm the intended-but-unfinished state:
    resume (4 tests, `test_executor.py:522-650`), but the scheduler never
    passes `resume_from` (`scheduler.py:170`) and no checkpoint store is
    wired in `main.py` — consistent with ROADMAP's "durable checkpoints:
-   planned".
+   planned". **Resolved by Step 6 below.**
 5. **Stale reference.** `contracts/__init__.py:11` and `protocol.py:6` point
    at a `flowforge_contracts.schemas` module that does not exist.
 6. **CI gap.** CI runs ruff/mypy/pytest on backend/sdk/contracts/minigoogle
@@ -319,12 +319,21 @@ independently shippable and green:**
 - Add end-to-end tests: real subprocess → `RpcClient` → `RpcServer` →
   `BaseNode.run`.
 
-### Step 6 — checkpoint/resume wiring (orthogonal, unblocks durability)
+### Step 6 — checkpoint/resume wiring (orthogonal, unblocks durability) ✅ implemented
 
-- Wire a `CheckpointStore` port (in-memory now, SQL/Redis later) into the
+- ✅ Wire a `CheckpointStore` port (in-memory now, SQL/Redis later) into the
   scheduler and pass `resume_from` into `WorkflowExecutor.execute`
   (`scheduler.py:170`); surface resume through the run API. Independent of
   the plugin unification and safe to schedule separately.
+  - `CheckpointStore` protocol (`ports.py`) with SQL
+    (`SqlCheckpointStore`, `executions.checkpoint` JSON column, migration
+    `c3b57f05cad4`) and in-memory adapters, wired in `main.py`.
+  - The scheduler persists a versioned `ExecutionState` frontier after every
+    batch that completes without failure and passes `resume_from` into
+    `WorkflowExecutor.execute`.
+  - `POST /workflows/{workflow_id}/runs` accepts `resume_from`; a checkpoint
+    whose `workflow_version` mismatches the stored workflow is refused as a
+    configuration error.
 
 ### Step 7 — frontend + docs + CI
 

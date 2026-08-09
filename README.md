@@ -37,8 +37,9 @@ maintainability, extensibility, performance, correctness, and testability.
   real workflow from the editor immediately.
 - **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
   in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
-- **Resilience built in.** In-memory checkpoint snapshots let an execution resume from a
-  prior snapshot, alongside retry policies, timeouts, and cancellation.
+- **Resilience built in.** Durable execution checkpoints let a run resume from its
+  latest frontier after a worker crash or transient failure, alongside retry
+  policies, timeouts, and cancellation.
 
 ## Architecture
 

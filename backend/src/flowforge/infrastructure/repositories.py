@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from flowforge.domain.audit import AuditAction, AuditEvent
+    from flowforge.domain.checkpoint import ExecutionCheckpoint
     from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
@@ -188,3 +189,22 @@ class InMemoryAuditLogRepository:
         if resource_type is not None:
             matching = [event for event in matching if event.resource_type == resource_type]
         return tuple(reversed(matching))[:limit]
+
+
+class InMemoryCheckpointStore:
+    """A dict-backed store of execution checkpoints.
+
+    Implements :class:`CheckpointStore`. ``save`` keeps the latest checkpoint
+    per execution; ``get`` raises ``KeyError`` for executions without one.
+    """
+
+    def __init__(self) -> None:
+        self._checkpoints: dict[ExecutionId, ExecutionCheckpoint] = {}
+
+    async def save(self, checkpoint: ExecutionCheckpoint) -> None:
+        """Upsert ``checkpoint`` under its execution id."""
+        self._checkpoints[checkpoint.state.execution_id] = checkpoint
+
+    async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
+        """Return the checkpoint for ``execution_id``, or raise ``KeyError``."""
+        return self._checkpoints[execution_id]

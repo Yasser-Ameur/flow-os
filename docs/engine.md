@@ -156,10 +156,21 @@ snapshot:
 - A failed node continues from its next attempt.
 - The event bus announces the resume with `execution.resumed`.
 
-`ExecutionRepository.save` is an upsert, so the store always holds the latest
-checkpoint per execution. Persisting a snapshot after *every* node event is the
-responsibility of a subscriber; the scheduler persists the final snapshot after
-each run.
+The scheduler captures a checkpoint after every batch that completes without
+failure, through the executor's `on_checkpoint` hook, and persists it via the
+`CheckpointStore` port (SQL-backed in production, in-memory in development).
+Checkpoints are stored as a versioned JSON envelope — produced and validated by
+`flowforge.domain.checkpoint` — on the execution's `checkpoint` column, so a
+worker crash or a job re-submitted with `resume_from` continues from the last
+clean frontier instead of starting over. The envelope also carries the
+execution's original inputs, which are restored on resume so remaining nodes
+evaluate `workflow.*` expressions against the same data as the original run
+(a payload supplied with `resume_from` is ignored). A batch that fails a node
+is **not** checkpointed: the failed node stays `pending` in the stored
+frontier so a resumed run re-attempts it. Terminal states are recorded by the
+executions store, not as checkpoints — resuming a finished execution is a
+no-op. A resume is refused (configuration error) if the checkpoint's
+`workflow_version` no longer matches the stored workflow definition.
 
 ## The event stream
 

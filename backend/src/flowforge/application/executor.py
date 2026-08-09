@@ -49,6 +49,8 @@ from flowforge.domain.ids import ExecutionId
 from flowforge_sdk import NodeContext, NodeResult
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from flowforge.application.compiler import CompiledExecutionPlan, CompiledNode
     from flowforge.application.ports import NodeRegistry
     from flowforge.domain.ids import NodeId
@@ -103,6 +105,7 @@ class WorkflowExecutor:
         execution_id: ExecutionId | None = None,
         inputs: Mapping[str, object] | None = None,
         resume_from: ExecutionState | None = None,
+        on_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None,
     ) -> ExecutionState:
         """Execute (or resume) the plan and return the final execution state.
 
@@ -112,6 +115,10 @@ class WorkflowExecutor:
             resume_from: Prior snapshot to continue from. Nodes already in a
                 final status are not re-run; a failed node continues from its
                 next attempt.
+            on_checkpoint: Optional coroutine accepting the current
+                :class:`ExecutionState`; awaited after every batch that
+                completes without failure so callers can durably capture a
+                clean progress frontier for resume.
 
         Returns:
             The final :class:`ExecutionState`.
@@ -141,6 +148,8 @@ class WorkflowExecutor:
                     cancelled = True
                     break
                 state, failure = await self._run_batch(batch, state, workflow_inputs)
+                if failure is None and on_checkpoint is not None:
+                    await on_checkpoint(state)
                 if failure is not None:
                     break
                 if self._cancel_event.is_set():
