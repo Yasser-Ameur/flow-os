@@ -135,9 +135,13 @@ def _make_host(fake: _FakePlugin) -> ProcessPluginHost:
     return ProcessPluginHost(session_factory=fake.factory())
 
 
-async def test_default_command_runs_sdk_plugin_module() -> None:
+async def test_default_command_runs_process_plugin_module() -> None:
     host = ProcessPluginHost()
-    assert host._command == (sys.executable, "-m", "flowforge_sdk.plugin")
+    assert host._command == (
+        sys.executable,
+        "-m",
+        "flowforge.infrastructure.plugins.process_plugin",
+    )
 
 
 async def test_start_and_initialize_return_ok_handshake() -> None:

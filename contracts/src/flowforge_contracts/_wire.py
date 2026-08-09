@@ -9,9 +9,8 @@ every contract type's ``to_mapping``/``from_mapping`` stays consistent:
 * bytes serialize to ASCII base64;
 * mappings and sequences are converted recursively.
 
-The JSON Schema documents in :mod:`flowforge_contracts.schemas` describe the
-shape of each message; the functions here are the Python reference encoding
-and decoding of those shapes.
+The contract dataclasses describe the shape of each message; the functions
+here are the Python reference encoding and decoding of those shapes.
 """
 
 from __future__ import annotations

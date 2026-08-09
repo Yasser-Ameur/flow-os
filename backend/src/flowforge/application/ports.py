@@ -308,8 +308,8 @@ class PluginDiscovery(Protocol):
     """Finds available plugin packages by scanning configured directories.
 
     Implementations scan filesystem paths (or remote registries) for
-    packages that declare ``flowforge.capabilities`` entry points and
-    return their manifests. The application layer uses this to populate
+    distributions that declare a ``flowforge.capabilities`` entry-point group
+    and return their manifests. The application layer uses this to populate
     the plugin registry at startup.
     """
 

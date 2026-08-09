@@ -2,8 +2,7 @@
 
 This is the wire contract every FlowOS host and plugin speaks over its
 transport (stdio, TCP, or Unix socket). A message is a JSON object on a line
-(newline-delimited); the JSON Schema documents in
-:mod:`flowforge_contracts.schemas` describe each shape.
+(newline-delimited); the dataclasses in this module describe each shape.
 
 Principles:
 
@@ -17,8 +16,8 @@ Principles:
   :data:`MAX_MESSAGE_SIZE_BYTES`; oversized messages are dropped rather than
   crashing the session.
 
-The dataclasses here mirror the schemas and are what the reference (Python)
-implementation actually builds and parses.
+The dataclasses here are the canonical wire contract and are what the
+reference (Python) implementation actually builds and parses.
 """
 
 from __future__ import annotations

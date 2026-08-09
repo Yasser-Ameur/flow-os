@@ -8,7 +8,6 @@ changes are guaranteed within a schema version. The types are:
 * :mod:`~flowforge_contracts.artifact` — artifact descriptors.
 * :mod:`~flowforge_contracts.events` — structured plugin events.
 * :mod:`~flowforge_contracts.protocol` — the wire protocol.
-* :mod:`~flowforge_contracts.schemas` — JSON Schema definitions.
 * :mod:`~flowforge_contracts._wire` — JSON encoding helpers.
 """
 

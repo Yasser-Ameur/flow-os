@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import flowforge.infrastructure.plugins.discovery as discovery_module
-from flowforge.infrastructure.plugins.discovery import EntryPointPluginDiscovery
+from flowforge.infrastructure.plugins.discovery import CAPABILITY_GROUP, EntryPointPluginDiscovery
 from flowforge_contracts.capability import CapabilityManifest, NodeContract
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     import pytest
 
 
@@ -218,3 +219,19 @@ async def test_discover_filters_by_configured_group(
     manifests = await discovery.discover([str(tmp_path)])
 
     assert [manifest.id for manifest in manifests] == ["acme.other"]
+
+
+def test_capabilities_group_is_an_entry_point_group_not_a_package() -> None:
+    assert CAPABILITY_GROUP == "flowforge.capabilities"
+    assert importlib.util.find_spec("flowforge.capabilities") is None
+
+
+def test_no_code_imports_capabilities_as_a_module() -> None:
+    src = Path(__file__).resolve().parents[2] / "src"
+    pattern = re.compile(r"^\s*(?:import|from)\s+flowforge\.capabilities\b")
+    offenders = []
+    for path in sorted((src / "flowforge").rglob("*.py")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if pattern.match(line):
+                offenders.append(f"{path}:{lineno}")
+    assert offenders == []

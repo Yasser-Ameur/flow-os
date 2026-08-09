@@ -6,6 +6,10 @@ mapping, or a zero-arg callable returning either. :class:`EntryPointPluginDiscov
 finds the distributions installed under the requested directories and returns
 their manifests, so the application layer can register them without knowing how
 they were packaged.
+
+``flowforge.capabilities`` is an entry-point *group name*, not a Python package
+or module: no ``flowforge.capabilities`` package exists and nothing should import
+it. Plugins register the group via packaging metadata, never by importing it.
 """
 
 from __future__ import annotations

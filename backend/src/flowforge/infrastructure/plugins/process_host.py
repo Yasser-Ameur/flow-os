@@ -81,8 +81,8 @@ class ProcessPluginHost:
 
     Args:
         command: Subprocess argv used to launch a plugin. Defaults to running
-            the ``flowforge_sdk.plugin`` module with the current interpreter,
-            which is how in-repo reference plugins are hosted.
+            the ``flowforge.infrastructure.plugins.process_plugin`` module
+            with the current interpreter.
         request_timeout: Seconds to wait for an RPC response before failing.
         notification_handler: Optional handler for plugin-initiated
             notifications (progress, logs, completion, ...).
@@ -104,7 +104,7 @@ class ProcessPluginHost:
             else (
                 sys.executable,
                 "-m",
-                "flowforge_sdk.plugin",
+                "flowforge.infrastructure.plugins.process_plugin",
             )
         )
         self._timeout = request_timeout
