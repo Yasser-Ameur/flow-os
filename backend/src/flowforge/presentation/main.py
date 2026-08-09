@@ -43,6 +43,7 @@ from flowforge.infrastructure.persistence import (
 )
 from flowforge.infrastructure.plugins.discovery import EntryPointPluginDiscovery
 from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
+from flowforge.infrastructure.plugins.node_binding import bind_entry_point_nodes
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.queue_arq import ArqJobQueue
 from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
@@ -157,8 +158,10 @@ def create_app(
         scheduler: Job scheduler; defaults to one wired to the configured
             stores. When overridden, callers are responsible for keeping the
             scheduler's own dependencies consistent with the injected stores.
-        registry: Node registry used by the scheduler and exposed through
-            the ``/nodes`` endpoints; defaults to entry-point discovery.
+        registry: Authoritative node registry used by the scheduler and exposed
+            through the ``/nodes`` endpoints; defaults to a capability-backed
+            registry. When supplied, the caller owns execution resolution and
+            the discovered plugins are not registered there.
         queue: Job queue used by the scheduler; defaults to the in-memory
             queue in development and the ARQ-backed queue in production.
         start_worker: When true, the application lifespan runs the job
@@ -189,9 +192,14 @@ def create_app(
     configure_logging(settings)
     tracer = setup_tracing(settings)
     metrics = Metrics()
-    node_registry = registry or EntryPointNodeRegistry()
     capability_registry = CapabilityRegistry()
-    plugin_host = plugin_host or InProcessPluginHost(node_registry)
+    entry_point_registry = EntryPointNodeRegistry()
+    if registry is not None:
+        authoritative_registry = registry
+    else:
+        bind_entry_point_nodes(capability_registry, entry_point_registry)
+        authoritative_registry = capability_registry
+    plugin_host = plugin_host or InProcessPluginHost(entry_point_registry)
     plugin_discovery = plugin_discovery or EntryPointPluginDiscovery()
     plugin_lifecycle = PluginLifecycleService(discovery=plugin_discovery, host=plugin_host)
     resolved_plugin_directories = (
@@ -227,7 +235,7 @@ def create_app(
     app_scheduler = scheduler or Scheduler(
         queue=job_queue,
         provider=workflow_repository,
-        registry=node_registry,
+        registry=authoritative_registry,
         executions=execution_repository,
         bus=event_bus,
     )
@@ -269,12 +277,11 @@ def create_app(
     app = FastAPI(title="FlowOS API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
     app.state.executions = execution_repository
-    app.state.registry = node_registry
+    app.state.registry = authoritative_registry
     app.state.scheduler = app_scheduler
     app.state.queue = job_queue
     app.state.bus = event_bus
     app.state.plugins = plugin_lifecycle
-    app.state.capabilities = capability_registry
     app.state.users = user_repository
     app.state.auth = auth_service
     app.state.audit = audit_service
