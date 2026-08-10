@@ -57,6 +57,7 @@ from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
+    StoredCredentialProvider,
 )
 from flowforge.infrastructure.secrets import FernetSecretCipher
 from flowforge.infrastructure.security import Argon2PasswordHasher, JwtTokenService
@@ -258,6 +259,7 @@ def create_app(
         executions=execution_repository,
         checkpoints=checkpoint_store,
         bus=event_bus,
+        credential_provider=StoredCredentialProvider(credential_repository),
     )
     auth_service = AuthService(
         users=user_repository,

@@ -13,6 +13,8 @@ API, including authentication).
 | `order_gate.json`        | Conditional branch: `core.condition` gates two downstream paths; the large order is confirmed, the small order fails with `core.fail`. Includes a parallel branch (`greeting`) and cross-branch data reuse. |
 | `http_request.json`      | Outbound HTTP: `core.http.request` fetches a URL supplied by a constant node and a template reports the status. |
 | `minigoogle_search.json` | Search integration: `mini.google.search` queries a MiniGoogle instance and a `core.condition` branches on whether results came back. |
+| `notifly_notification.json` | Notification integration: `notifly.send` sends through NotiFly, `notifly.poll` waits for a terminal status, and a `core.condition` branches on delivery. |
+| `pulse_publish_consume.json` | Broker integration: `pulse.create_topic`, `pulse.publish`, and `pulse.consume` round-trip messages through a Pulse broker; a `core.condition` branches on whether records came back. |
 
 ### Running the order gate
 
@@ -94,3 +96,39 @@ curl http://localhost:8000/nodes -H 'Authorization: Bearer <token>'
 See [docs/minigoogle.md](../docs/minigoogle.md) for the full integration
 guide, including the Docker Compose setup (`docker compose up` runs MiniGoogle
 on port `8080`).
+
+## `notifly_nodes/`
+
+A uv workspace member plugin exposing NotiFly as workflow nodes
+(`notifly.send`, `notifly.poll`, `notifly.cancel`, `notifly.preview`). It is
+installed automatically by `uv sync` and inside the Docker image; restart the
+backend after installing and the nodes appear in the registry.
+
+```bash
+# point the plugin at a NotiFly instance (optional; defaults to localhost)
+$env:NOTIFLY_URL = "http://localhost:8000"
+
+curl http://localhost:8000/nodes -H 'Authorization: Bearer <token>'
+```
+
+See [docs/notifly.md](../docs/notifly.md) for the full integration guide,
+including local setup (alembic migrations + uvicorn) and the live integration
+tests.
+
+## `pulse_nodes/`
+
+A uv workspace member plugin exposing [Pulse](https://github.com/anomalyco/pulse)
+as workflow nodes (`pulse.broker_info`, `pulse.create_topic`, `pulse.publish`,
+`pulse.consume`). It is installed automatically by `uv sync` and inside the
+Docker image; restart the backend after installing and the nodes appear in the
+registry.
+
+```bash
+# point the plugin at a Pulse broker (optional; defaults to 127.0.0.1:9090)
+$env:PULSE_ADDR = "127.0.0.1:9090"
+
+curl http://localhost:8000/nodes -H 'Authorization: Bearer <token>'
+```
+
+See [docs/pulse.md](../docs/pulse.md) for the full integration guide, including
+building the Go broker and the environment-gated live integration tests.

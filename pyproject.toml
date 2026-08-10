@@ -1,15 +1,16 @@
 [tool.uv.workspace]
-members = ["backend", "sdk", "contracts", "examples/minigoogle_nodes"]
+members = ["backend", "sdk", "contracts", "examples/minigoogle_nodes", "examples/notifly_nodes", "examples/pulse_nodes"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-src = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src", "backend/tests"]
+src = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src", "examples/notifly_nodes/src", "examples/pulse_nodes/src/flowos_pulse_nodes", "backend/tests"]
 extend-exclude = [
   "frontend",
   "docs",
   ".github",
   ".venv",
+  "examples/pulse_nodes/src/pulse",
 ]
 
 [tool.ruff.lint]
@@ -58,15 +59,20 @@ indent-style = "space"
 
 [tool.mypy]
 python_version = "3.13"
-files = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src"]
+files = ["backend/src", "sdk/src", "contracts/src", "examples/minigoogle_nodes/src", "examples/notifly_nodes/src", "examples/pulse_nodes/src/flowos_pulse_nodes"]
 strict = true
 plugins = ["pydantic.mypy"]
 warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 
+[[tool.mypy.overrides]]
+module = ["pulse.*"]
+ignore_errors = true
+follow_imports = "skip"
+
 [tool.pytest.ini_options]
-testpaths = ["backend/tests", "sdk/tests", "contracts/tests", "examples/minigoogle_nodes/tests"]
+testpaths = ["backend/tests", "sdk/tests", "contracts/tests", "examples/minigoogle_nodes/tests", "examples/notifly_nodes/tests", "examples/pulse_nodes/tests"]
 asyncio_mode = "auto"
 addopts = "-ra --strict-markers"
 markers = [

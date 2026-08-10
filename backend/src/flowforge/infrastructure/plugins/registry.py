@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from flowforge.application.ports import NodeRunner, PluginHost
     from flowforge.domain.ids import PluginId
-    from flowforge_contracts.capability import CapabilityManifest
+    from flowforge_contracts.capability import CapabilityManifest, CredentialRequirement
     from flowforge_sdk import NodeContext, NodeManifest, NodeResult
 
 
@@ -80,6 +80,7 @@ class _HostRunner:
             inputs=context.inputs,
             execution_id=str(context.execution_id),
             config=context.config,
+            credentials=context.credentials,
             trace_id=str(context.workflow_id),
         )
         result = await self._host.execute(self._plugin_id, request)
@@ -201,6 +202,20 @@ class CapabilityRegistry:
         return tuple(
             self._runners[node_type].manifest for node_type in sorted(self._runners, key=str)
         )
+
+    def requirements(self, node_type: str) -> Sequence[CredentialRequirement]:
+        """Return the credential requirements declared for *node_type*.
+
+        Delegates to the binding's :class:`NodeContract`; an unbound node type
+        returns an empty sequence so credential resolution stays lenient.
+        """
+        binding = self._by_node_type.get(node_type)
+        if binding is None:
+            return ()
+        for node in binding.manifest.nodes:
+            if node.node_type == node_type:
+                return node.required_credentials
+        return ()
 
     async def execute(self, node_type: str, request: ExecuteRequest) -> ExecuteResult:
         """Dispatch *request* to the plugin that provides *node_type*.

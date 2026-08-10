@@ -59,6 +59,15 @@ class EntryPointNodeRegistry:
             )
         ]
 
+    def requirements(self, node_type: str) -> tuple[()]:
+        """Return an empty credential requirement list.
+
+        SDK ``NodeManifest`` values carry no ``required_credentials``, so
+        entry-point nodes never declare credentials; the authoritative
+        capability registry supplies requirements for hosted plugins.
+        """
+        return ()
+
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return

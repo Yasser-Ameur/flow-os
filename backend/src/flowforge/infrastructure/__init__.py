@@ -16,6 +16,7 @@ from flowforge.infrastructure.repositories import (
     InMemoryExecutionRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
+    StoredCredentialProvider,
 )
 from flowforge.infrastructure.security import HmacTokenService, Pbkdf2PasswordHasher
 
@@ -29,4 +30,5 @@ __all__ = [
     "InMemoryWorkflowRepository",
     "MemoryJobQueue",
     "Pbkdf2PasswordHasher",
+    "StoredCredentialProvider",
 ]

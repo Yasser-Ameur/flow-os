@@ -48,6 +48,7 @@ dev = [
   "pytest-asyncio>=0.25,<1",
   "pytest-cov>=6,<7",
   "ruff>=0.9,<1",
+  "types-grpcio>=1.70,<2",
 ]
 
 [build-system]

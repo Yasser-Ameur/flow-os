@@ -31,8 +31,19 @@ Static metadata describing the node type. The core uses it for the registry
 | `input_keys`   | `tuple[str, ...]`           | Enumerated input names the node consumes.           |
 | `output_keys`  | `tuple[str, ...]`           | Enumerated output names the node produces.          |
 | `config_schema`| `Mapping` (default `{}`)    | JSON-schema-like description of accepted config.    |
+| `required_credentials` | `tuple[CredentialRequirementSpec, ...]` (default `()`) | Credentials the engine must resolve before the node runs. |
 
 `node_type` and `display_name` must not be blank.
+
+Declaring `required_credentials` opts the node into engine credential
+resolution. Each `CredentialRequirementSpec` names the stored credential, its
+type, an optional purpose string, and the scopes (payload keys) the node may
+see. At run time the engine resolves each requirement against the workflow's
+stored credentials, honoring the workflow-level `config["credential"]`
+convention (a string names one stored credential; a mapping names one per
+requirement; absent uses the requirement's own `name`), and injects the scoped
+payload into `context.credentials`. Secrets are never written to checkpoints,
+outputs, or audit records.
 
 ### `NodeContext`
 
@@ -47,12 +58,14 @@ input arrives through this frozen value object, reconstructed for every attempt.
 | `node_name`        | `str`                         | Human-readable node name.                                 |
 | `attempt`          | `int`                         | One-based attempt number (`1` is the first run).          |
 | `config`           | `Mapping[str, object]`        | The node's configuration from the workflow definition.    |
+| `credentials`      | `Mapping[str, Mapping[str, str]]` | Scoped credential payloads resolved by the engine, keyed by requirement name. |
 | `inputs`           | `Mapping[str, object]`        | Resolved upstream outputs, keyed by source node id.       |
 | `workflow_inputs`  | `Mapping[str, object]`        | The run payload (`workflow` in expressions).              |
 
 `config`, `inputs`, and `workflow_inputs` are exposed as immutable proxies.
 Configuration strings are interpolated by the engine before `run`, so they may
-contain `{{ workflow.key }}` placeholders resolved from run data.
+contain `{{ workflow.key }}` placeholders resolved from run data. Nodes without
+declared credential requirements receive an empty `credentials` mapping.
 
 ### `NodeResult`
 

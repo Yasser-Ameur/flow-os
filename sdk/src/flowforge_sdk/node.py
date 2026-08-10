@@ -65,6 +65,70 @@ class NodeOutcome(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class CredentialRequirementSpec:
+    """A credential requirement a node declares in its manifest.
+
+    The resolved secret is delivered to the node in
+    :attr:`NodeContext.credentials` under this requirement's ``name``.
+    ``scopes`` limits which fields of the stored credential the node may read;
+    empty means the full credential payload.
+
+    Attributes:
+        name: Local handle the node uses to address the credential (for
+            example ``"notifly.api_key"``).
+        credential_type: Kind of credential (``"api_key"``, ``"bearer"``,
+            ``"basic"``, or a plugin-defined type).
+        purpose: Human-readable explanation of why the credential is needed.
+        scopes: Subset of the credential's fields the node may read; empty
+            means the full credential payload.
+        optional: Whether the node can still run without this credential.
+    """
+
+    name: str
+    credential_type: str = "api_key"
+    purpose: str = ""
+    scopes: tuple[str, ...] = ()
+    optional: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("credential requirement name must not be blank")
+        if not self.credential_type.strip():
+            raise ValueError("credential_type must not be blank")
+        object.__setattr__(self, "scopes", tuple(self.scopes))
+
+    def to_mapping(self) -> dict[str, object]:
+        """Serialize to the language-neutral JSON representation."""
+        return {
+            "name": self.name,
+            "credential_type": self.credential_type,
+            "purpose": self.purpose,
+            "scopes": list(self.scopes),
+            "optional": self.optional,
+        }
+
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, object]) -> CredentialRequirementSpec:
+        """Build a requirement from its JSON representation.
+
+        Raises:
+            ValueError: If a field has the wrong type.
+        """
+        scopes = _as_sequence(mapping.get("scopes"), field="scopes") or ()
+        optional = mapping.get("optional")
+        if optional is not None and not isinstance(optional, bool):
+            raise ValueError(f"optional must be a boolean, got {type(optional).__name__}")
+        return cls(
+            name=_as_str(mapping.get("name"), field="name") or "",
+            credential_type=_as_str(mapping.get("credential_type"), field="credential_type")
+            or "api_key",
+            purpose=_as_str(mapping.get("purpose"), field="purpose") or "",
+            scopes=tuple(str(scope) for scope in scopes),
+            optional=bool(optional),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class NodeManifest:
     """Static metadata describing a node type.
 
@@ -84,6 +148,8 @@ class NodeManifest:
         output_keys: Names of outputs this node produces, if enumerated.
         config_schema: JSON-schema-like mapping describing the accepted
             configuration fields.
+        required_credentials: Credentials the node needs at run time; their
+            resolved values are delivered through :attr:`NodeContext.credentials`.
     """
 
     node_type: str
@@ -95,12 +161,20 @@ class NodeManifest:
     input_keys: tuple[str, ...] = ()
     output_keys: tuple[str, ...] = ()
     config_schema: Mapping[str, object] = field(default_factory=dict)
+    required_credentials: tuple[CredentialRequirementSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.node_type.strip():
             raise ValueError("node_type must not be blank")
         if not self.display_name.strip():
             raise ValueError("display_name must not be blank")
+        object.__setattr__(self, "input_keys", tuple(self.input_keys))
+        object.__setattr__(self, "output_keys", tuple(self.output_keys))
+        object.__setattr__(self, "config_schema", dict(self.config_schema))
+        requirements = tuple(self.required_credentials)
+        if any(not isinstance(item, CredentialRequirementSpec) for item in requirements):
+            raise ValueError("required_credentials must contain CredentialRequirementSpec items")
+        object.__setattr__(self, "required_credentials", requirements)
 
     def to_mapping(self) -> dict[str, object]:
         """Serialize to the language-neutral JSON representation."""
@@ -114,6 +188,9 @@ class NodeManifest:
             "input_keys": list(self.input_keys),
             "output_keys": list(self.output_keys),
             "config_schema": dict(self.config_schema),
+            "required_credentials": [
+                requirement.to_mapping() for requirement in self.required_credentials
+            ],
         }
 
     @classmethod
@@ -124,6 +201,15 @@ class NodeManifest:
             ValueError: If a field has the wrong type or ``node_type``/
                 ``display_name`` are blank.
         """
+        required_credentials = tuple(
+            CredentialRequirementSpec.from_mapping(
+                _as_mapping(item, field="required_credentials item") or {}
+            )
+            for item in (
+                _as_sequence(mapping.get("required_credentials"), field="required_credentials")
+                or ()
+            )
+        )
         return cls(
             node_type=_as_str(mapping.get("node_type"), field="node_type") or "",
             display_name=_as_str(mapping.get("display_name"), field="display_name") or "",
@@ -142,6 +228,7 @@ class NodeManifest:
             config_schema=dict(
                 _as_mapping(mapping.get("config_schema"), field="config_schema") or {}
             ),
+            required_credentials=required_credentials,
         )
 
 
@@ -193,6 +280,11 @@ class NodeContext:
             source node id.
         workflow_inputs: The payload the workflow was executed with; exposed
             to nodes so they can react to run-specific data.
+        credentials: Resolved secrets the node declared in its manifest's
+            ``required_credentials``, keyed by requirement name. Values are
+            scoped to the fields the node may read and are never persisted to
+            checkpoints or audit records; an empty mapping means the node needs
+            no credentials.
     """
 
     workflow_id: UUID
@@ -203,6 +295,7 @@ class NodeContext:
     config: Mapping[str, object] = field(default_factory=dict)
     inputs: Mapping[str, object] = field(default_factory=dict)
     workflow_inputs: Mapping[str, object] = field(default_factory=dict)
+    credentials: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
@@ -210,6 +303,7 @@ class NodeContext:
         object.__setattr__(self, "config", MappingProxyType(dict(self.config)))
         object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
         object.__setattr__(self, "workflow_inputs", MappingProxyType(dict(self.workflow_inputs)))
+        object.__setattr__(self, "credentials", MappingProxyType(dict(self.credentials)))
 
 
 class BaseNode(ABC):

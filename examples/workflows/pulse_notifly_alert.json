@@ -1,0 +1,29 @@
+{
+  "name": "Pulse & NotiFly alert",
+  "description": "Ingests events from the Pulse broker and raises a NotiFly notification per ingested event. Demonstrates trace/correlation propagation (trace_id, correlation_id default to the FlowOS execution id), idempotent sends (idempotency_key defaults to the execution id), and credential resolution (the notifly.send node reads its API key from the injected 'notifly.api_key' credential instead of inlining it in config). Configure 'address' (default 127.0.0.1:9090), create a stored credential named 'notifly.api_key', and override the topic name if it already exists.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "payload", "config": { "value": { "address": "127.0.0.1:9090", "topic": "flowos-alerts", "event": "order_alert", "name": "Alice", "recipients": { "email": "ops@example.com" } } } },
+    { "id": "n2", "node_type": "pulse.create_topic", "name": "create topic", "config": { "address": "{{ inputs.n1.address }}", "name": "{{ inputs.n1.topic }}", "partitions": 1 } },
+    { "id": "n3", "node_type": "pulse.publish", "name": "publish", "config": { "address": "{{ inputs.n1.address }}", "topic": "{{ inputs.n1.topic }}", "messages": [ { "event_id": "{{ this.execution_id }}-1", "payload": { "event": "{{ inputs.n1.event }}", "customer": "{{ inputs.n1.name }}" } } ] } },
+    { "id": "n4", "node_type": "pulse.consume", "name": "consume", "config": { "address": "{{ inputs.n1.address }}", "topic": "{{ inputs.n1.topic }}", "max_records": 10, "max_wait_seconds": 5 } },
+    { "id": "n5", "node_type": "notifly.send", "name": "alert", "config": { "credential": "notifly.api_key", "event": "{{ inputs.n1.event }}", "variables": { "name": "{{ inputs.n1.name }}", "payload": "{{ inputs.n4.records }}" }, "recipients": "{{ inputs.n1.recipients }}" } },
+    { "id": "n6", "node_type": "core.template", "name": "report", "config": { "template": "Ingested $count event(s), notification $notification_id (status '$status')." } },
+    { "id": "n7", "node_type": "core.condition", "name": "delivered", "config": { "expression": "input.count > 0" } },
+    { "id": "n8", "node_type": "core.fail", "name": "no records", "config": { "message": "No records consumed from topic." } },
+    { "id": "n9", "node_type": "core.noop", "name": "done", "config": {} }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n3", "target": "n4" },
+    { "id": "e4", "source": "n4", "target": "n5" },
+    { "id": "e5", "source": "n1", "target": "n6" },
+    { "id": "e6", "source": "n3", "target": "n6" },
+    { "id": "e7", "source": "n5", "target": "n6" },
+    { "id": "e8", "source": "n4", "target": "n7" },
+    { "id": "e9", "source": "n5", "target": "n7" },
+    { "id": "e10", "source": "n6", "target": "n7" },
+    { "id": "e11", "source": "n7", "target": "n8", "condition": "output.result == false" },
+    { "id": "e12", "source": "n7", "target": "n9", "condition": "output.result == true" }
+  ]
+}

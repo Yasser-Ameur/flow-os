@@ -308,6 +308,16 @@ class NodeContract:
             icon=manifest.icon,
             version=manifest.version,
             config_schema=dict(manifest.config_schema) if manifest.config_schema else None,
+            required_credentials=tuple(
+                CredentialRequirement(
+                    name=spec.name,
+                    credential_type=spec.credential_type,
+                    purpose=spec.purpose,
+                    scopes=spec.scopes,
+                    optional=spec.optional,
+                )
+                for spec in manifest.required_credentials
+            ),
             extra=extra,
         )
 

@@ -25,7 +25,9 @@ from flowforge.application.contracts import (
 )
 from flowforge.application.credentials import (
     CredentialResolutionError,
+    credential_reference,
     resolve_credentials,
+    resolve_credentials_for_config,
 )
 from flowforge.application.events import EventBus, ExecutionEvent
 from flowforge.application.executor import WorkflowExecutor
@@ -62,10 +64,12 @@ __all__ = [
     "Scheduler",
     "WorkflowExecutor",
     "compile_workflow",
+    "credential_reference",
     "evaluate",
     "interpolate",
     "manifest_to_identity",
     "resolve_credentials",
+    "resolve_credentials_for_config",
     "satisfies",
     "validate_manifest",
 ]

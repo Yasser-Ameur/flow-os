@@ -21,6 +21,10 @@ from random import Random
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
 
+from flowforge.application.credentials import (
+    CredentialResolutionError,
+    resolve_credentials_for_config,
+)
 from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
@@ -52,7 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from flowforge.application.compiler import CompiledExecutionPlan, CompiledNode
-    from flowforge.application.ports import NodeRegistry
+    from flowforge.application.ports import CredentialProvider, NodeRegistry
     from flowforge.domain.ids import NodeId
     from flowforge.domain.policies import TimeoutPolicy
 
@@ -83,6 +87,9 @@ class WorkflowExecutor:
         registry: Resolves node type keys to runners.
         bus: Optional event bus; events are published to a fresh bus by
             default.
+        credential_provider: Optional provider that resolves each node's
+            declared credentials before it runs. When unset (or when a node
+            declares none), nodes receive an empty credential mapping.
     """
 
     def __init__(
@@ -91,10 +98,12 @@ class WorkflowExecutor:
         plan: CompiledExecutionPlan,
         registry: NodeRegistry,
         bus: EventBus | None = None,
+        credential_provider: CredentialProvider | None = None,
     ) -> None:
         self._plan = plan
         self._registry = registry
         self._bus = bus if bus is not None else EventBus()
+        self._credential_provider = credential_provider
         self._cancel_event = asyncio.Event()
         self._random = Random()
         self._execution_id: ExecutionId
@@ -409,6 +418,16 @@ class WorkflowExecutor:
                         attempt=attempt,
                     ),
                 )
+            except CredentialResolutionError as exc:
+                return _AttemptOutcome(
+                    "failed",
+                    error=ExecutionError(
+                        ErrorKind.CONFIGURATION,
+                        str(exc),
+                        node_id=compiled.node_id,
+                        attempt=attempt,
+                    ),
+                )
             except Exception as exc:
                 return _AttemptOutcome(
                     "failed",
@@ -448,28 +467,62 @@ class WorkflowExecutor:
         attempt: int,
     ) -> NodeResult:
         runner = self._registry.get(compiled.node_type)
+        execution_id = str(self._execution_id)
+        config = _interpolate_config(
+            compiled.config,
+            {
+                "inputs": inputs,
+                "workflow": workflow_inputs,
+                "execution_id": execution_id,
+                "this": {
+                    "node_id": compiled.node_id,
+                    "node_name": compiled.name,
+                    "attempt": attempt,
+                    "execution_id": execution_id,
+                },
+            },
+        )
+        credentials = await self._resolve_credentials(compiled, config)
         context = NodeContext(
             workflow_id=cast("UUID", self._plan.workflow_id),
             execution_id=cast("UUID", self._execution_id),
             node_id=str(compiled.node_id),
             node_name=compiled.name,
             attempt=attempt,
-            config=_interpolate_config(
-                compiled.config,
-                {
-                    "inputs": inputs,
-                    "workflow": workflow_inputs,
-                    "this": {
-                        "node_id": compiled.node_id,
-                        "node_name": compiled.name,
-                        "attempt": attempt,
-                    },
-                },
-            ),
+            config=config,
             inputs=cast("Mapping[str, object]", inputs),
             workflow_inputs=workflow_inputs,
+            credentials=credentials,
         )
         return await runner.run(context)
+
+    async def _resolve_credentials(
+        self, compiled: CompiledNode, config: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """Resolve the node's declared credentials against its configuration.
+
+        Requirements come from the registry's capability contract; the stored
+        credential each requirement maps to is chosen by the
+        ``config["credential"]`` convention (see
+        :func:`flowforge.application.credentials.credential_reference`). A
+        node with no declared requirements, or an executor without a provider,
+        receives an empty mapping. Secrets live only in the returned context
+        and are never written to checkpoints or audit records.
+        """
+        if self._credential_provider is None:
+            return {}
+        resolve_requirements = getattr(self._registry, "requirements", None)
+        if resolve_requirements is None:
+            return {}
+        requirements = resolve_requirements(compiled.node_type)
+        if not requirements:
+            return {}
+        resolved = await resolve_credentials_for_config(
+            self._credential_provider,
+            requirements,
+            config=config,
+        )
+        return cast("Mapping[str, object]", resolved)
 
     async def _sleep_or_cancel(self, seconds: float) -> None:
         if seconds <= 0:

@@ -8,7 +8,9 @@ import pytest
 
 from flowforge.application.credentials import (
     CredentialResolutionError,
+    credential_reference,
     resolve_credentials,
+    resolve_credentials_for_config,
 )
 from flowforge_contracts.capability import CredentialRequirement
 
@@ -21,12 +23,16 @@ class _FakeProvider:
 
     def __init__(self, store: Mapping[str, Mapping[str, str]]) -> None:
         self._store = store
-        self.requests: list[tuple[str, Sequence[str]]] = []
+        self.requests: list[tuple[str, Sequence[str], str | None]] = []
 
     async def resolve(
-        self, credential_name: str, *, scopes: Sequence[str] = ()
+        self,
+        credential_name: str,
+        *,
+        scopes: Sequence[str] = (),
+        credential_type: str | None = None,
     ) -> Mapping[str, str]:
-        self.requests.append((credential_name, tuple(scopes)))
+        self.requests.append((credential_name, tuple(scopes), credential_type))
         if credential_name not in self._store:
             raise KeyError(credential_name)
         payload = self._store[credential_name]
@@ -53,7 +59,7 @@ async def test_resolves_scoped_payload() -> None:
     provider = _FakeProvider({"key": {"value": "secret", "owner": "alice"}})
     resolved = await resolve_credentials(provider, [_requirement("key", scopes=("value",))])
     assert resolved == {"key": {"value": "secret"}}
-    assert provider.requests == [("key", ("value",))]
+    assert provider.requests == [("key", ("value",), "api_key")]
 
 
 async def test_missing_optional_credential_is_omitted() -> None:
@@ -92,3 +98,56 @@ async def test_multiple_requirements_all_resolved() -> None:
 async def test_empty_requirements_returns_empty() -> None:
     resolved = await resolve_credentials(_FakeProvider({}), [])
     assert resolved == {}
+
+
+async def test_credential_reference_defaults_to_requirement_name() -> None:
+    requirements = [_requirement("key"), _requirement("token")]
+    assert credential_reference(requirements, {}) == {"key": "key", "token": "token"}
+
+
+async def test_credential_reference_string_names_every_requirement() -> None:
+    requirements = [_requirement("key")]
+    assert credential_reference(requirements, {"credential": "notifly-prod"}) == {
+        "key": "notifly-prod"
+    }
+
+
+async def test_credential_reference_mapping_names_each_requirement() -> None:
+    requirements = [_requirement("key"), _requirement("token")]
+    assert credential_reference(
+        requirements, {"credential": {"key": "notifly-prod", "token": "github-prod"}}
+    ) == {"key": "notifly-prod", "token": "github-prod"}
+
+
+async def test_credential_reference_blank_string_falls_back_to_default() -> None:
+    requirements = [_requirement("key")]
+    assert credential_reference(requirements, {"credential": "  "}) == {"key": "key"}
+
+
+async def test_credential_reference_rejects_blank_mapping_entry() -> None:
+    requirements = [_requirement("key")]
+    with pytest.raises(CredentialResolutionError, match="non-empty string"):
+        credential_reference(requirements, {"credential": {"key": ""}})
+
+
+async def test_credential_reference_rejects_non_string_non_mapping() -> None:
+    requirements = [_requirement("key")]
+    with pytest.raises(CredentialResolutionError, match="must be a stored credential name"):
+        credential_reference(requirements, {"credential": 42})
+
+
+async def test_resolve_for_config_string_reference() -> None:
+    provider = _FakeProvider({"notifly-prod": {"value": "secret"}})
+    resolved = await resolve_credentials_for_config(
+        provider, [_requirement("api_key")], config={"credential": "notifly-prod"}
+    )
+    assert resolved == {"api_key": {"value": "secret"}}
+    assert provider.requests == [("notifly-prod", (), "api_key")]
+
+
+async def test_resolve_for_config_missing_required_reference_raises() -> None:
+    provider = _FakeProvider({})
+    with pytest.raises(CredentialResolutionError, match="notifly-prod"):
+        await resolve_credentials_for_config(
+            provider, [_requirement("api_key")], config={"credential": "notifly-prod"}
+        )

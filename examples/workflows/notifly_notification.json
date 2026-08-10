@@ -1,0 +1,23 @@
+{
+  "name": "NotiFly notification",
+  "description": "Sends a welcome notification through NotiFly, polls until the send terminalizes, and reports the outcome. Configure 'api_key' with a NotiFly application key.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "payload", "config": { "value": { "event": "user_welcome", "variables": { "name": "Alice" }, "recipients": { "email": "alice@example.com" } } } },
+    { "id": "n2", "node_type": "notifly.send", "name": "send", "config": { "api_key": "notifly_key_here", "event": "{{ inputs.n1.event }}", "variables": "{{ inputs.n1.variables }}", "recipients": "{{ inputs.n1.recipients }}", "idempotency_key": "welcome-alice-1" } },
+    { "id": "n3", "node_type": "notifly.poll", "name": "await send", "config": { "api_key": "notifly_key_here", "notification_id": "{{ inputs.n2.notification_id }}", "max_wait_seconds": 60 } },
+    { "id": "n4", "node_type": "core.template", "name": "report", "config": { "template": "Notification $notification_id reached status '$status'." } },
+    { "id": "n5", "node_type": "core.condition", "name": "delivered", "config": { "expression": "input.status == 'sent'" } },
+    { "id": "n6", "node_type": "core.fail", "name": "undelivered", "config": { "message": "Notification did not reach a terminal 'sent' status." } },
+    { "id": "n7", "node_type": "core.noop", "name": "done", "config": {} }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n3", "target": "n4" },
+    { "id": "e4", "source": "n1", "target": "n4" },
+    { "id": "e5", "source": "n3", "target": "n5" },
+    { "id": "e6", "source": "n4", "target": "n5" },
+    { "id": "e7", "source": "n5", "target": "n6", "condition": "output.result == false" },
+    { "id": "e8", "source": "n5", "target": "n7", "condition": "output.result == true" }
+  ]
+}

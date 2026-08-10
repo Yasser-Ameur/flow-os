@@ -96,7 +96,7 @@ flowos/
 ├── contracts/      # Language-neutral wire contracts for the plugin protocol
 ├── frontend/       # React + TypeScript graph editor and management UI
 ├── docs/           # architecture, database, SDK, engine, API, deployment, developer
-├── examples/       # sample workflows, a reference plugin, and MiniGoogle nodes
+├── examples/       # sample workflows, a reference plugin, and MiniGoogle/NotiFly/Pulse nodes
 ├── services/       # vendored services as git submodules (MiniGoogle search engine)
 ├── .github/        # GitHub Actions CI/CD
 └── docker-compose.yml
@@ -154,10 +154,12 @@ implementation status table above.
 
 Guides for the architecture, database schema, plugin SDK, execution engine,
 API reference, deployment, and developer onboarding live under [`docs/`](docs/).
-Sample workflows, a reference plugin, and the MiniGoogle integration nodes live
-under [`examples/`](examples/); see [`docs/minigoogle.md`](docs/minigoogle.md)
-for the search-engine integration. The live API reference is served at `/docs`
-when the API is running.
+Sample workflows, a reference plugin, and the MiniGoogle, NotiFly, and Pulse
+integration nodes live under [`examples/`](examples/); see
+[`docs/minigoogle.md`](docs/minigoogle.md),
+[`docs/notifly.md`](docs/notifly.md), and
+[`docs/pulse.md`](docs/pulse.md) for the integration guides. The live API
+reference is served at `/docs` when the API is running.
 
 ## Contributing
 

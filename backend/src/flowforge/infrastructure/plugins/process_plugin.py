@@ -207,6 +207,7 @@ def _build_context(request: ExecuteRequest) -> NodeContext:
         attempt=1,
         config=request.config,
         inputs=request.inputs,
+        credentials=request.credentials,
     )
 
 

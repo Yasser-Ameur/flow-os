@@ -10,7 +10,7 @@ from flowforge_contracts.capability import (
     NodeContract,
     RuntimeKind,
 )
-from flowforge_sdk import NodeManifest
+from flowforge_sdk import CredentialRequirementSpec, NodeManifest
 
 
 def _node(node_type: str = "mini.google.search", **kwargs: object) -> NodeContract:
@@ -66,6 +66,29 @@ class TestNodeContractFromManifest:
             )
         )
         assert dict(contract.config_schema or {}) == {"max_results": {"type": "integer"}}
+
+    def test_required_credentials_carried_over(self) -> None:
+        contract = NodeContract.from_manifest(
+            NodeManifest(
+                node_type="a.b",
+                display_name="B",
+                required_credentials=(
+                    CredentialRequirementSpec(
+                        name="notifly.api_key",
+                        credential_type="api_key",
+                        purpose="NotiFly API key",
+                        scopes=("value",),
+                    ),
+                ),
+            )
+        )
+        assert len(contract.required_credentials) == 1
+        requirement = contract.required_credentials[0]
+        assert requirement.name == "notifly.api_key"
+        assert requirement.credential_type == "api_key"
+        assert requirement.purpose == "NotiFly API key"
+        assert requirement.scopes == ("value",)
+        assert requirement.optional is False
 
     def test_empty_config_schema_is_untyped(self) -> None:
         contract = NodeContract.from_manifest(NodeManifest(node_type="a.b", display_name="B"))

@@ -60,5 +60,8 @@ jobs:
       - name: Type check
         run: uv run --package flowforge mypy
 
-      - name: Test with coverage
-        run: uv run --package flowforge pytest --cov --cov-fail-under=95
+      - name: Test
+        run: uv run --package flowforge coverage run -m pytest
+
+      - name: Enforce coverage floor
+        run: uv run --package flowforge coverage report --fail-under=95

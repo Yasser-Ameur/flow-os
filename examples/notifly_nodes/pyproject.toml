@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flowos-notifly-nodes"
+version = "0.1.0"
+description = "FlowOS plugin exposing NotiFly notification orchestration nodes."
+requires-python = ">=3.13"
+dependencies = [
+  "flowforge-sdk",
+  "httpx>=0.28,<1",
+]
+
+[project.entry-points."flowforge.nodes"]
+send = "flowos_notifly_nodes.nodes:SendNode"
+poll = "flowos_notifly_nodes.nodes:PollNode"
+cancel = "flowos_notifly_nodes.nodes:CancelNode"
+preview = "flowos_notifly_nodes.nodes:PreviewNode"
+
+[tool.uv.sources]
+flowforge-sdk = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flowos_notifly_nodes"]

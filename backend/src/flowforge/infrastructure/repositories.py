@@ -12,8 +12,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
+    from flowforge.application.ports import CredentialRepository
     from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.checkpoint import ExecutionCheckpoint
     from flowforge.domain.credentials import Credential
@@ -156,6 +157,44 @@ class InMemoryCredentialRepository:
     async def list(self) -> Sequence[Credential]:
         """Return every stored credential, in insertion order."""
         return tuple(self._credentials.values())
+
+
+class StoredCredentialProvider:
+    """Resolves stored credentials for nodes through ``CredentialRepository``.
+
+    Implements :class:`CredentialProvider`. A credential is located by its
+    ``name`` (the label assigned when it was stored) and, when the requirement
+    names one, must match the expected ``credential_type``. Only the fields
+    listed in the requirement's ``scopes`` are returned (empty scopes mean the
+    full payload); the repository never exposes the payload to callers beyond
+    what this provider hands to the node.
+    """
+
+    def __init__(self, repository: CredentialRepository) -> None:
+        self._repository = repository
+
+    async def resolve(
+        self,
+        credential_name: str,
+        *,
+        scopes: Sequence[str] = (),
+        credential_type: str | None = None,
+    ) -> Mapping[str, str]:
+        stored = await self._find_by_name(credential_name)
+        if stored is None:
+            raise KeyError(credential_name)
+        if credential_type is not None and stored.credential_type.value != credential_type:
+            raise KeyError(credential_name)
+        payload = stored.payload
+        if not scopes:
+            return dict(payload)
+        return {key: payload[key] for key in scopes if key in payload}
+
+    async def _find_by_name(self, credential_name: str) -> Credential | None:
+        for stored in await self._repository.list():
+            if stored.name == credential_name:
+                return stored
+        return None
 
 
 class InMemoryAuditLogRepository:

@@ -1,0 +1,26 @@
+{
+  "name": "Pulse publish & consume",
+  "description": "Creates a topic on the Pulse broker, publishes two messages, consumes them back, and renders a summary. Configure 'address' (default 127.0.0.1:9090) and override the topic name if it already exists.",
+  "nodes": [
+    { "id": "n1", "node_type": "core.constant", "name": "payload", "config": { "value": { "address": "127.0.0.1:9090", "topic": "flowos-example", "messages": [ { "event_id": "evt-1", "payload": "hello" }, { "event_id": "evt-2", "payload": "world" } ] } } },
+    { "id": "n2", "node_type": "pulse.create_topic", "name": "create topic", "config": { "address": "{{ inputs.n1.address }}", "name": "{{ inputs.n1.topic }}", "partitions": 1 } },
+    { "id": "n3", "node_type": "pulse.publish", "name": "publish", "config": { "address": "{{ inputs.n1.address }}", "topic": "{{ inputs.n1.topic }}", "messages": "{{ inputs.n1.messages }}" } },
+    { "id": "n4", "node_type": "pulse.consume", "name": "consume", "config": { "address": "{{ inputs.n1.address }}", "topic": "{{ inputs.n1.topic }}", "max_records": 10, "max_wait_seconds": 5 } },
+    { "id": "n5", "node_type": "core.template", "name": "summary", "config": { "template": "Published $count messages to $topic at offsets $offsets." } },
+    { "id": "n6", "node_type": "core.condition", "name": "delivered", "config": { "expression": "input.count > 0" } },
+    { "id": "n7", "node_type": "core.fail", "name": "no records", "config": { "message": "No records consumed from topic." } },
+    { "id": "n8", "node_type": "core.noop", "name": "done", "config": {} }
+  ],
+  "edges": [
+    { "id": "e1", "source": "n1", "target": "n2" },
+    { "id": "e2", "source": "n2", "target": "n3" },
+    { "id": "e3", "source": "n3", "target": "n4" },
+    { "id": "e4", "source": "n1", "target": "n5" },
+    { "id": "e5", "source": "n3", "target": "n5" },
+    { "id": "e6", "source": "n4", "target": "n5" },
+    { "id": "e7", "source": "n4", "target": "n6" },
+    { "id": "e8", "source": "n5", "target": "n6" },
+    { "id": "e9", "source": "n6", "target": "n7", "condition": "output.result == false" },
+    { "id": "e10", "source": "n6", "target": "n8", "condition": "output.result == true" }
+  ]
+}

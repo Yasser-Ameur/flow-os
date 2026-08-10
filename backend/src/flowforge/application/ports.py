@@ -43,7 +43,7 @@ if TYPE_CHECKING:
         WorkflowId,
     )
     from flowforge.domain.workflow import Workflow
-    from flowforge_contracts.capability import CapabilityManifest
+    from flowforge_contracts.capability import CapabilityManifest, CredentialRequirement
     from flowforge_contracts.protocol import (
         ExecuteRequest,
         ExecuteResult,
@@ -88,6 +88,14 @@ class NodeRegistry(Protocol):
 
     def list(self) -> Sequence[NodeManifest]:
         """Return the manifest of every registered node type, in a stable order."""
+        ...
+
+    def requirements(self, node_type: str) -> Sequence[CredentialRequirement]:
+        """Return the credential requirements declared for ``node_type``.
+
+        Nodes that need no credentials return an empty sequence; an unknown
+        node type behaves the same way so discovery remains lenient.
+        """
         ...
 
 
@@ -422,9 +430,16 @@ class CredentialProvider(Protocol):
     """
 
     async def resolve(
-        self, credential_name: str, *, scopes: Sequence[str] = ()
+        self,
+        credential_name: str,
+        *,
+        scopes: Sequence[str] = (),
+        credential_type: str | None = None,
     ) -> Mapping[str, str]:
         """Return the scoped credential payload for *credential_name*.
+
+        When *credential_type* is given, the stored credential must be of
+        that type or the credential is treated as unavailable.
 
         Raises:
             KeyError: If no credential is available for *credential_name*.

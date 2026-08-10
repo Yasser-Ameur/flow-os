@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -34,6 +34,7 @@ from flowforge.domain.execution import (
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
 from flowforge.domain.workflow import Edge, Node, Workflow
+from flowforge_contracts.capability import CredentialRequirement
 from flowforge_sdk import NodeContext, NodeResult
 
 if TYPE_CHECKING:
@@ -55,17 +56,51 @@ class Runner:
 class FakeRegistry:
     """Registry mapping node types to scripted behaviours."""
 
-    def __init__(self, runners: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        runners: Mapping[str, object],
+        *,
+        requirements: Mapping[str, Sequence[CredentialRequirement]] | None = None,
+    ) -> None:
         self._runners = {
             node_type: behavior if hasattr(behavior, "run") else Runner(behavior)
             for node_type, behavior in runners.items()
         }
+        self._requirements = requirements or {}
 
     def get(self, node_type: str) -> object:
         return self._runners[node_type]
 
     def __contains__(self, node_type: object) -> bool:
         return node_type in self._runners
+
+    def list(self) -> Sequence[object]:
+        return ()
+
+    def requirements(self, node_type: str) -> Sequence[CredentialRequirement]:
+        return self._requirements.get(node_type, ())
+
+
+class _CredentialProvider:
+    """CredentialProvider port backed by a behaviour coroutine."""
+
+    def __init__(self, behavior: object) -> None:
+        self._behavior = behavior
+
+    async def resolve(
+        self,
+        credential_name: str,
+        *,
+        scopes: Sequence[str] = (),
+        credential_type: str | None = None,
+    ) -> object:
+        return await self._behavior(  # type: ignore[misc]
+            credential_name, scopes=scopes, credential_type=credential_type
+        )
+
+
+def _provider(behavior: object) -> _CredentialProvider:
+    return _CredentialProvider(behavior)
 
 
 def _node(
@@ -487,6 +522,8 @@ async def test_config_interpolation() -> None:
                 "items": context.config["items"],
                 "nested": context.config["nested"],
                 "this_node": context.config["this_node"],
+                "this_exec": context.config["this_exec"],
+                "exec_id": context.config["exec_id"],
                 "factor": context.config["factor"],
             }
         )
@@ -501,6 +538,8 @@ async def test_config_interpolation() -> None:
                 items=["{{ inputs.a.greeting }}"],
                 nested={"x": "{{ inputs.a.greeting }}"},
                 this_node="{{ this.node_name }}",
+                this_exec="{{ this.execution_id }}",
+                exec_id="{{ execution_id }}",
                 factor=7,
             ),
         ],
@@ -516,7 +555,38 @@ async def test_config_interpolation() -> None:
     assert output["items"] == ["hi"]
     assert output["nested"] == {"x": "hi"}
     assert output["this_node"] == "node b"
+    assert output["this_exec"] == output["exec_id"]
+    assert UUID(output["exec_id"]) == state.execution_id
     assert output["factor"] == 7
+
+
+async def test_execution_id_interpolation_stable_across_retries() -> None:
+    calls = 0
+    execution_ids: list[str] = []
+
+    async def flaky(context: NodeContext) -> NodeResult:
+        nonlocal calls
+        calls += 1
+        execution_ids.append(str(context.config["execution_id"]))
+        if calls == 1:
+            return NodeResult.failure("boom")
+        return NodeResult.success({"ok": True})
+
+    plan = _plan(
+        [
+            _node(
+                "a",
+                execution_id="{{ execution_id }}",
+                retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+            )
+        ],
+        [],
+    )
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": flaky})).execute()
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert len(execution_ids) == 2
+    assert execution_ids[0] == execution_ids[1]
+    assert UUID(execution_ids[0]) == state.execution_id
 
 
 async def test_resume_continues_without_rerunning_completed() -> None:
@@ -698,3 +768,105 @@ async def test_execution_started_event_carries_ids() -> None:
     started = next(event for event in events if event.kind == KIND_EXECUTION_STARTED)
     assert started.execution_id == execution_id
     assert started.workflow_id == plan.workflow_id
+
+
+async def test_node_receives_resolved_credentials() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.credentials))
+        return NodeResult.success({"received": dict(context.credentials)})
+
+    async def provider(name: str, *, scopes: Sequence[str], credential_type: str | None) -> object:
+        assert name == "notifly-prod"
+        assert credential_type == "api_key"
+        return {"value": "secret"}
+
+    requirements = [CredentialRequirement(name="api_key", credential_type="api_key")]
+    plan = _plan([_node("a", "caller", credential="notifly-prod")], [])
+    executor = WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"caller": a}, requirements={"caller": requirements}),
+        credential_provider=_provider(provider),
+    )
+    state = await executor.execute()
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert seen == [{"api_key": {"value": "secret"}}]
+
+
+async def test_node_without_requirements_receives_empty_credentials() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.credentials))
+        return NodeResult.success()
+
+    async def provider(name: str, *, scopes: Sequence[str], credential_type: str | None) -> object:
+        raise AssertionError("provider must not be consulted")
+
+    plan = _plan([_node("a")], [])
+    executor = WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"a": a}),
+        credential_provider=_provider(provider),
+    )
+    state = await executor.execute()
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert seen == [{}]
+
+
+async def test_node_without_provider_receives_empty_credentials() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.credentials))
+        return NodeResult.success()
+
+    plan = _plan([_node("a")], [])
+    state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a})).execute()
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert seen == [{}]
+
+
+async def test_missing_required_credential_fails_with_configuration_error() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        raise AssertionError("node must not run without its credential")
+
+    async def provider(name: str, *, scopes: Sequence[str], credential_type: str | None) -> object:
+        raise KeyError(name)
+
+    requirements = [CredentialRequirement(name="api_key", credential_type="api_key")]
+    plan = _plan([_node("a", "caller", credential="missing-prod")], [])
+    executor = WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"caller": a}, requirements={"caller": requirements}),
+        credential_provider=_provider(provider),
+    )
+    state = await executor.execute()
+    assert state.status is ExecutionStatus.FAILED
+    assert state.error is not None
+    assert state.error.kind is ErrorKind.CONFIGURATION
+    assert "missing-prod" in state.error.message
+
+
+async def test_credential_config_reference_is_interpolated_first() -> None:
+    seen: list[Mapping[str, object]] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.credentials))
+        return NodeResult.success()
+
+    async def provider(name: str, *, scopes: Sequence[str], credential_type: str | None) -> object:
+        assert name == "resolved-name"
+        return {"value": "secret"}
+
+    requirements = [CredentialRequirement(name="api_key", credential_type="api_key")]
+    plan = _plan([_node("a", "caller", credential="{{ workflow.name }}")], [])
+    executor = WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"caller": a}, requirements={"caller": requirements}),
+        credential_provider=_provider(provider),
+    )
+    state = await executor.execute(inputs={"name": "resolved-name"})
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert seen == [{"api_key": {"value": "secret"}}]

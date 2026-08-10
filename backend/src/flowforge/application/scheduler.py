@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
     from flowforge.application.ports import (
         CheckpointStore,
+        CredentialProvider,
         ExecutionRepository,
         JobQueue,
         NodeRegistry,
@@ -71,6 +72,8 @@ class Scheduler:
             wired, a checkpoint is saved after every run and jobs submitted
             with ``resume_from`` continue from their stored state instead of
             starting over.
+        credential_provider: Optional provider that resolves each node's
+            declared credentials at run time; threaded into the executor.
     """
 
     def __init__(
@@ -82,6 +85,7 @@ class Scheduler:
         bus: EventBus | None = None,
         executions: ExecutionRepository | None = None,
         checkpoints: CheckpointStore | None = None,
+        credential_provider: CredentialProvider | None = None,
     ) -> None:
         self._queue = queue
         self._provider = provider
@@ -89,6 +93,7 @@ class Scheduler:
         self._bus = bus if bus is not None else EventBus()
         self._executions = executions
         self._checkpoints = checkpoints
+        self._credential_provider = credential_provider
 
     async def submit(
         self,
@@ -197,7 +202,12 @@ class Scheduler:
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
             return
 
-        executor = WorkflowExecutor(plan=plan, registry=self._registry, bus=self._bus)
+        executor = WorkflowExecutor(
+            plan=plan,
+            registry=self._registry,
+            bus=self._bus,
+            credential_provider=self._credential_provider,
+        )
         checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         if self._checkpoints is not None:
             payload = dict(job.payload)

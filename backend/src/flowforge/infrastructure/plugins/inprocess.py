@@ -115,6 +115,7 @@ class InProcessPluginHost:
             attempt=1,
             config=request.config,
             inputs=request.inputs,
+            credentials=request.credentials,
         )
 
     @staticmethod

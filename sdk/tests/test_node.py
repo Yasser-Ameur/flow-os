@@ -6,7 +6,14 @@ from uuid import uuid4
 
 import pytest
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeOutcome, NodeResult
+from flowforge_sdk import (
+    BaseNode,
+    CredentialRequirementSpec,
+    NodeContext,
+    NodeManifest,
+    NodeOutcome,
+    NodeResult,
+)
 
 
 class EchoNode(BaseNode):
@@ -69,6 +76,7 @@ def test_manifest_to_mapping() -> None:
         "input_keys": ["query"],
         "output_keys": ["result", "suggestions"],
         "config_schema": {"max_results": {"type": "integer"}},
+        "required_credentials": [],
     }
 
 
@@ -84,6 +92,7 @@ def test_manifest_to_mapping_defaults() -> None:
         "input_keys": [],
         "output_keys": [],
         "config_schema": {},
+        "required_credentials": [],
     }
 
 
@@ -107,10 +116,35 @@ def test_manifest_from_mapping_defaults() -> None:
     assert manifest.description == ""
     assert manifest.category == "core"
     assert manifest.icon == ""
+    assert manifest.required_credentials == ()
     assert manifest.version == "1.0.0"
     assert manifest.input_keys == ()
     assert manifest.output_keys == ()
     assert manifest.config_schema == {}
+
+
+def test_manifest_required_credentials_round_trip() -> None:
+    manifest = NodeManifest(
+        node_type="notifly.send",
+        display_name="Send",
+        required_credentials=(
+            CredentialRequirementSpec(
+                name="notifly.api_key",
+                credential_type="api_key",
+                purpose="NotiFly application API key",
+                scopes=("value",),
+            ),
+        ),
+    )
+    restored = NodeManifest.from_mapping(manifest.to_mapping())
+    assert restored == manifest
+
+
+def test_manifest_from_mapping_rejects_malformed_credentials() -> None:
+    with pytest.raises(ValueError, match="must be an object"):
+        NodeManifest.from_mapping(
+            {"node_type": "a.b", "display_name": "B", "required_credentials": ["nope"]}
+        )
 
 
 @pytest.mark.parametrize(

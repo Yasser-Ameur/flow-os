@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flowos-pulse-nodes"
+version = "0.1.0"
+description = "FlowOS plugin exposing Pulse pub/sub broker nodes."
+requires-python = ">=3.13"
+dependencies = [
+  "flowforge-sdk",
+  "grpcio>=1.70,<2",
+  "protobuf>=5.26,<8",
+]
+
+[project.entry-points."flowforge.nodes"]
+publish = "flowos_pulse_nodes.nodes:PublishNode"
+consume = "flowos_pulse_nodes.nodes:ConsumeNode"
+create_topic = "flowos_pulse_nodes.nodes:CreateTopicNode"
+broker_info = "flowos_pulse_nodes.nodes:BrokerInfoNode"
+
+[tool.uv.sources]
+flowforge-sdk = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flowos_pulse_nodes", "src/pulse"]
