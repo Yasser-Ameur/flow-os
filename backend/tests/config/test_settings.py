@@ -19,7 +19,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     monkeypatch.setenv("FLOWOS_LOG_FORMAT", "json")
     monkeypatch.setenv("FLOWOS_OTEL_ENDPOINT", "http://collector:4318/v1/traces")
     monkeypatch.setenv("FLOWOS_OTEL_SERVICE_NAME", "flowos-test")
-    monkeypatch.setenv("FLOWOS_PLUGIN_DIRECTORIES", "C:/plugins/a" + os.pathsep + "C:/plugins/b")
+    monkeypatch.setenv("FLOWOS_PLUGIN_DIRECTORIES", "/plugins/a" + os.pathsep + "/plugins/b")
 
     settings = Settings.from_env()
 
@@ -34,7 +34,7 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     assert settings.json_logs
     assert settings.otel_endpoint == "http://collector:4318/v1/traces"
     assert settings.otel_service_name == "flowos-test"
-    assert settings.plugin_directories == ("C:/plugins/a", "C:/plugins/b")
+    assert settings.plugin_directories == ("/plugins/a", "/plugins/b")
 
 
 def test_from_env_falls_back_to_legacy_names(monkeypatch: object) -> None:
