@@ -7,8 +7,10 @@ import pytest
 from flowforge_contracts.artifact import Artifact, ArtifactKind
 from flowforge_contracts.capability import CapabilityManifest, NodeContract
 from flowforge_contracts.protocol import (
+    FEATURE_EXECUTION_CONTEXT,
     MAX_MESSAGE_SIZE_BYTES,
     PROTOCOL_VERSION,
+    RUNTIME_FEATURES,
     CancelRequest,
     CancelResult,
     CapabilityDescriptor,
@@ -28,6 +30,8 @@ from flowforge_contracts.protocol import (
     RpcMethod,
     ValidateRequest,
     ValidateResult,
+    is_protocol_compatible,
+    parse_protocol_version,
 )
 
 
@@ -67,11 +71,18 @@ class TestProtocolConstants:
 
 
 class TestProtocolCapabilities:
-    def test_defaults(self) -> None:
+    def test_defaults_describe_this_implementation(self) -> None:
         caps = ProtocolCapabilities()
         assert caps.protocol_version == PROTOCOL_VERSION
-        assert caps.features == ()
+        assert caps.features == RUNTIME_FEATURES
+        assert caps.supports(FEATURE_EXECUTION_CONTEXT)
         assert caps.max_message_size_bytes == MAX_MESSAGE_SIZE_BYTES
+
+    def test_parsed_capabilities_only_report_advertised_features(self) -> None:
+        """An absent feature must always read as unsupported, never as the default."""
+        caps = ProtocolCapabilities.from_mapping({"protocol_version": PROTOCOL_VERSION})
+        assert caps.features == ()
+        assert not caps.supports(FEATURE_EXECUTION_CONTEXT)
 
     def test_blank_version_rejected(self) -> None:
         with pytest.raises(ValueError, match="protocol_version"):
@@ -405,3 +416,88 @@ class TestJsonRpcMessages:
         )
         assert JsonRpcResponse.from_mapping(response.to_mapping()) == response
         assert response.ok is False
+
+
+class TestProtocolVersioning:
+    """Version checks are major-locked, minor-forward, and fail closed."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("1.0", (1, 0)), ("2.13", (2, 13)), (" 1.4 ", (1, 4))]
+    )
+    def test_parses_a_dotted_pair(self, value: str, expected: tuple[int, int]) -> None:
+        assert parse_protocol_version(value) == expected
+
+    @pytest.mark.parametrize("value", ["1", "1.2.3", "", "x.y", "1.x", "-1.0", "1.-2"])
+    def test_rejects_malformed_versions(self, value: str) -> None:
+        with pytest.raises(ValueError, match="protocol version"):
+            parse_protocol_version(value)
+
+    @pytest.mark.parametrize("offered", ["1.0", "1.1", "1.20"])
+    def test_same_major_and_at_least_the_required_minor_is_compatible(self, offered: str) -> None:
+        assert is_protocol_compatible(offered, minimum="1.0")
+
+    def test_an_older_minor_is_incompatible(self) -> None:
+        assert not is_protocol_compatible("1.0", minimum="1.5")
+
+    @pytest.mark.parametrize("offered", ["2.0", "0.9"])
+    def test_a_different_major_is_incompatible(self, offered: str) -> None:
+        """A major bump is a breaking change in either direction."""
+        assert not is_protocol_compatible(offered, minimum="1.0")
+
+    @pytest.mark.parametrize("offered", ["", "one.two", "1", "1.2.3"])
+    def test_an_unparseable_version_is_incompatible(self, offered: str) -> None:
+        """Version checking fails closed rather than assuming compatibility."""
+        assert not is_protocol_compatible(offered)
+
+    def test_an_unparseable_minimum_is_incompatible(self) -> None:
+        assert not is_protocol_compatible(PROTOCOL_VERSION, minimum="nonsense")
+
+    def test_this_implementation_satisfies_its_own_version(self) -> None:
+        assert is_protocol_compatible(PROTOCOL_VERSION)
+
+
+class TestExecuteRequestContext:
+    """The execution context an out-of-process node needs to behave identically."""
+
+    def test_context_fields_round_trip(self) -> None:
+        request = ExecuteRequest(
+            node_type="acme.a",
+            execution_id="e1",
+            workflow_id="w1",
+            node_id="n1",
+            node_name="First",
+            attempt=4,
+            workflow_inputs={"k": "v"},
+            correlation_id="e1:n1",
+            trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+        )
+
+        assert ExecuteRequest.from_mapping(request.to_mapping()) == request
+
+    def test_context_fields_are_optional_on_the_wire(self) -> None:
+        """An older host omits them; the plugin must still parse the request."""
+        request = ExecuteRequest.from_mapping({"node_type": "acme.a"})
+
+        assert request.workflow_id is None
+        assert request.node_id is None
+        assert request.attempt == 1
+        assert request.workflow_inputs == {}
+        assert request.correlation_id is None
+
+    def test_unset_context_fields_are_omitted_from_the_wire(self) -> None:
+        """Keeps the envelope small and old plugins free of unknown keys."""
+        wire = ExecuteRequest(node_type="acme.a").to_mapping()
+
+        for key in ("workflow_id", "node_id", "node_name", "attempt", "correlation_id"):
+            assert key not in wire
+
+    def test_attempt_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="attempt"):
+            ExecuteRequest(node_type="acme.a", attempt=0)
+
+    def test_a_workflow_id_is_not_a_trace_id(self) -> None:
+        """They are separate fields and neither defaults from the other."""
+        request = ExecuteRequest(node_type="acme.a", workflow_id="w1")
+
+        assert request.trace_id is None
+        assert request.to_mapping()["workflow_id"] == "w1"

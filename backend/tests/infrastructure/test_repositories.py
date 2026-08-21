@@ -12,6 +12,7 @@ from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditEvent, AuditOutcome
 from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
 from flowforge.domain.credentials import Credential, CredentialType
+from flowforge.domain.errors import WorkflowVersionMismatchError
 from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role, User
 from flowforge.domain.ids import (
@@ -117,6 +118,20 @@ async def test_workflow_save_upserts_by_id() -> None:
     assert (await repo.list())[0].version == 2
 
 
+async def test_workflow_save_compare_and_swap_rejects_stale_version() -> None:
+    repo = InMemoryWorkflowRepository()
+    workflow = _workflow()
+    await repo.save(workflow)
+    winner = workflow.next_version()
+    await repo.save(winner, expected_version=1)
+
+    with pytest.raises(WorkflowVersionMismatchError) as excinfo:
+        await repo.save(workflow.with_version(3), expected_version=1)
+
+    assert excinfo.value.actual_version == 2
+    assert await repo.get(workflow.id) is winner
+
+
 async def test_workflow_list_returns_insertion_order() -> None:
     repo = InMemoryWorkflowRepository()
     first = _workflow()
@@ -211,6 +226,19 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+async def test_execution_event_records_are_bounded_and_report_drops() -> None:
+    repo = InMemoryExecutionRepository()
+    execution_id = ExecutionId(uuid4())
+    records = [{"event_id": str(uuid4()), "kind": f"event.{index}"} for index in range(3)]
+
+    for record in records:
+        await repo.append_event_record(execution_id, record, limit=2)
+
+    history = await repo.load_event_records(execution_id)
+    assert history.records == tuple(records[1:])
+    assert history.dropped == 1
 
 
 def _checkpoint(*, execution_id: ExecutionId | None = None) -> ExecutionCheckpoint:

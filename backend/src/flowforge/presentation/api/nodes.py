@@ -8,7 +8,7 @@ from flowforge.presentation.api.dependencies import (
     get_node_registry,
     require_permission,
 )
-from flowforge.presentation.api.schemas import NodeManifestRead
+from flowforge.presentation.api.schemas import CredentialRequirementRead, NodeManifestRead
 from flowforge_sdk import NodeManifest
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
@@ -48,4 +48,13 @@ def _read(manifest: NodeManifest) -> NodeManifestRead:
         input_keys=list(manifest.input_keys),
         output_keys=list(manifest.output_keys),
         config_schema=dict(manifest.config_schema),
+        required_credentials=[
+            CredentialRequirementRead(
+                name=requirement.name,
+                credential_type=requirement.credential_type,
+                purpose=requirement.purpose,
+                optional=requirement.optional,
+            )
+            for requirement in manifest.required_credentials
+        ],
     )

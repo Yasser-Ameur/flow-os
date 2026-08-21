@@ -12,14 +12,20 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from flowforge.domain.graph import parallel_batches
+from flowforge.domain.graph import parallel_batches, reachable_from
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from flowforge.domain.ids import NodeId, WorkflowId
-    from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
-    from flowforge.domain.workflow import NodeConfig, Workflow
+    from flowforge.domain.ids import EdgeId, NodeId, WorkflowId
+    from flowforge.domain.policies import NodeEffect, RetryPolicy, TimeoutPolicy
+    from flowforge.domain.workflow import (
+        InputAggregation,
+        JoinPolicy,
+        LoopExhaustion,
+        NodeConfig,
+        Workflow,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,10 +41,20 @@ class CompiledEdge:
             that key is routed to the target.
     """
 
+    edge_id: EdgeId
     source: NodeId
     target: NodeId
     condition: str | None = None
     data_key: str | None = None
+    input_key: str | None = None
+    aggregation: InputAggregation | None = None
+    max_iterations: int | None = None
+    on_exhaustion: LoopExhaustion | None = None
+
+    @property
+    def is_loop(self) -> bool:
+        """Whether this is an explicit bounded feedback edge."""
+        return self.max_iterations is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +73,8 @@ class CompiledNode:
             expressions resolved against upstream outputs at run time.
         retry_policy: Effective retry policy, or ``None`` for no retries.
         timeout_policy: Effective timeout policy, or ``None`` for no bound.
+        effect: Author's override of the node type's declared effect, or
+            ``None`` to use the registry's declaration.
         incoming: Edges entering this node.
         outgoing: Edges leaving this node.
     """
@@ -67,8 +85,20 @@ class CompiledNode:
     config: NodeConfig
     retry_policy: RetryPolicy | None
     timeout_policy: TimeoutPolicy | None
+    effect: NodeEffect | None
+    join_policy: JoinPolicy
+    join_threshold: int | None
     incoming: tuple[CompiledEdge, ...]
     outgoing: tuple[CompiledEdge, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledLoop:
+    """A single-entry/single-exit bounded loop region."""
+
+    edge: CompiledEdge
+    body: frozenset[NodeId]
+    batches: tuple[tuple[NodeId, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +114,7 @@ class CompiledExecutionPlan:
             ``0`` holds the entry nodes.
         default_retry_policy: Workflow-wide retry default.
         default_timeout_policy: Workflow-wide timeout default.
+        max_duration_seconds: Wall-clock budget for one run attempt.
     """
 
     workflow_id: WorkflowId
@@ -91,12 +122,15 @@ class CompiledExecutionPlan:
     version: int
     nodes: Mapping[NodeId, CompiledNode]
     batches: tuple[tuple[NodeId, ...], ...]
+    loops: tuple[CompiledLoop, ...] = ()
     default_retry_policy: RetryPolicy | None = None
     default_timeout_policy: TimeoutPolicy | None = None
+    max_duration_seconds: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
         object.__setattr__(self, "batches", tuple(tuple(batch) for batch in self.batches))
+        object.__setattr__(self, "loops", tuple(self.loops))
 
     @property
     def entry_nodes(self) -> tuple[NodeId, ...]:
@@ -125,10 +159,15 @@ def compile_workflow(workflow: Workflow) -> CompiledExecutionPlan:
     incoming_by_target: dict[NodeId, list[CompiledEdge]] = {}
     for edge in workflow.edges:
         compiled = CompiledEdge(
+            edge_id=edge.id,
             source=edge.source,
             target=edge.target,
             condition=edge.condition,
             data_key=edge.data_key,
+            input_key=edge.input_key,
+            aggregation=edge.aggregation,
+            max_iterations=edge.loop.max_iterations if edge.loop is not None else None,
+            on_exhaustion=edge.loop.on_exhaustion if edge.loop is not None else None,
         )
         outgoing_by_source.setdefault(edge.source, []).append(compiled)
         incoming_by_target.setdefault(edge.target, []).append(compiled)
@@ -142,13 +181,17 @@ def compile_workflow(workflow: Workflow) -> CompiledExecutionPlan:
             config=node.config,
             retry_policy=node.retry_policy or workflow.default_retry_policy,
             timeout_policy=node.timeout_policy or workflow.default_timeout_policy,
+            effect=node.effect,
+            join_policy=node.join_policy,
+            join_threshold=node.join_threshold,
             incoming=tuple(incoming_by_target.get(node_id, ())),
             outgoing=tuple(outgoing_by_source.get(node_id, ())),
         )
 
     node_ids = list(workflow.nodes)
-    endpoints = [(edge.source, edge.target) for edge in workflow.edges]
+    endpoints = [(edge.source, edge.target) for edge in workflow.edges if edge.loop is None]
     batches: Sequence[Sequence[NodeId]] = parallel_batches(node_ids, endpoints)
+    loops = _compile_loops(workflow, outgoing_by_source, endpoints)
 
     return CompiledExecutionPlan(
         workflow_id=workflow.id,
@@ -156,6 +199,64 @@ def compile_workflow(workflow: Workflow) -> CompiledExecutionPlan:
         version=workflow.version,
         nodes=nodes,
         batches=tuple(tuple(batch) for batch in batches),
+        loops=loops,
         default_retry_policy=workflow.default_retry_policy,
         default_timeout_policy=workflow.default_timeout_policy,
+        max_duration_seconds=workflow.max_duration_seconds,
     )
+
+
+def _compile_loops(
+    workflow: Workflow,
+    outgoing_by_source: Mapping[NodeId, list[CompiledEdge]],
+    forward_edges: Sequence[tuple[NodeId, NodeId]],
+) -> tuple[CompiledLoop, ...]:
+    """Compile bounded feedback edges into isolated deterministic regions.
+
+    V1 intentionally requires loop regions to be disjoint and single-entry /
+    single-exit. Those constraints make checkpoint resume and final-output
+    routing unambiguous while still supporting ordinary sequential and
+    parallel loop bodies.
+    """
+    reverse = [(target, source) for source, target in forward_edges]
+    compiled: list[CompiledLoop] = []
+    occupied: set[NodeId] = set()
+    for edge in workflow.edges:
+        if edge.loop is None:
+            continue
+        descendants = reachable_from({edge.target}, forward_edges)
+        ancestors = reachable_from({edge.source}, reverse)
+        body = frozenset(descendants & ancestors)
+        if edge.source not in body or edge.target not in body:
+            raise ValueError(f"loop edge {edge.id} does not close a forward path")
+        overlap = occupied & body
+        if overlap:
+            joined = ", ".join(sorted(map(str, overlap)))
+            raise ValueError(f"loop edge {edge.id} overlaps another loop at: {joined}")
+        for source, target in forward_edges:
+            if source not in body and target in body and target != edge.target:
+                raise ValueError(
+                    f"loop edge {edge.id} has non-entry inbound edge {source}->{target}"
+                )
+            if source in body and target not in body and source != edge.source:
+                raise ValueError(
+                    f"loop edge {edge.id} has non-exit outbound edge {source}->{target}"
+                )
+        induced = [
+            (source, target)
+            for source, target in forward_edges
+            if source in body and target in body
+        ]
+        body_order = [node_id for node_id in workflow.nodes if node_id in body]
+        loop_edge = next(
+            item for item in outgoing_by_source[edge.source] if item.edge_id == edge.id
+        )
+        compiled.append(
+            CompiledLoop(
+                edge=loop_edge,
+                body=body,
+                batches=tuple(tuple(batch) for batch in parallel_batches(body_order, induced)),
+            )
+        )
+        occupied.update(body)
+    return tuple(compiled)

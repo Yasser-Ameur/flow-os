@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from flowforge.application.lifecycle import LifecycleError, PluginLifecycleService
+from flowforge.application.ports import PluginPackage
 from flowforge.domain.ids import PluginId
 from flowforge.domain.plugin import PluginStatus
 
@@ -58,14 +59,19 @@ class _FakeBindings:
         self.bound.append(manifest)
 
 
+def _package(manifest: CapabilityManifest) -> PluginPackage:
+    """Wrap *manifest* as the package a distribution would publish it from."""
+    return PluginPackage(distribution=manifest.id.replace(".", "-"), manifest=manifest)
+
+
 class _FakeDiscovery:
     def __init__(self, manifests: Sequence[CapabilityManifest] = ()) -> None:
-        self._manifests = manifests
+        self._packages = [_package(manifest) for manifest in manifests]
         self.directories: list[Sequence[str]] = []
 
-    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
+    async def discover(self, directories: Sequence[str]) -> Sequence[PluginPackage]:
         self.directories.append(list(directories))
-        return self._manifests
+        return self._packages
 
 
 class _FakeHost:
@@ -85,14 +91,12 @@ class _FakeHost:
         self.initialized: list[PluginId] = []
         self.shutdown_calls: list[PluginId] = []
 
-    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
+    async def start(self, plugin_id: PluginId, package: PluginPackage) -> None:
         if self.start_error is not None:
             raise self.start_error
         self.started.append(plugin_id)
 
-    async def initialize(
-        self, plugin_id: PluginId, manifest: CapabilityManifest
-    ) -> HandshakeResult:
+    async def initialize(self, plugin_id: PluginId, package: PluginPackage) -> HandshakeResult:
         self.initialized.append(plugin_id)
         return self.initialize_result
 
@@ -219,6 +223,18 @@ class TestStartPlugin:
         assert state.status is PluginStatus.FAILED
         assert "no such transport" in (state.error or "")
 
+    async def test_empty_start_error_marks_failed_without_crashing(self) -> None:
+        host = _FakeHost(start_error=NotImplementedError())
+        service, _ = await _service(manifests=[_manifest()], host=host)
+        await service.discover([])
+        plugin_id = _plugin_id(service)
+
+        await service.start_plugin(plugin_id)
+
+        state = service.get(plugin_id)
+        assert state.status is PluginStatus.FAILED
+        assert state.error == "NotImplementedError"
+
 
 class TestStartAll:
     async def test_starts_and_binds_every_ready_plugin(self) -> None:
@@ -314,7 +330,7 @@ class TestShutdown:
 
 class TestShutdownAll:
     async def test_shuts_down_initialized_plugins(self) -> None:
-        service, host = await _service(manifests=[_manifest(), _manifest()])
+        service, host = await _service(manifests=[_manifest(), _other_manifest()])
         await service.discover([])
         for plugin in service.plugins:
             await service.initialize(plugin.plugin_id)
@@ -335,6 +351,20 @@ class TestShutdownAll:
         assert host.shutdown_calls == []
 
 
+class TestDuplicateCapabilities:
+    async def test_second_distribution_publishing_the_same_capability_is_skipped(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Two packages claiming one capability id is ambiguous; the first wins."""
+        service, _ = await _service(manifests=[_manifest(), _manifest()])
+        with caplog.at_level("WARNING"):
+            identities = await service.discover([])
+
+        assert [identity.id for identity in identities] == ["mini.google"]
+        assert len(service.plugins) == 1
+        assert "already published by" in caplog.text
+
+
 class TestRegistryQueries:
     async def test_get_unknown_plugin_raises_key_error(self) -> None:
         service, _ = await _service()
@@ -350,7 +380,7 @@ class TestRegistryQueries:
         assert service.get_by_capability("missing.capability") is None
 
     async def test_plugins_returns_all_states(self) -> None:
-        service, _ = await _service(manifests=[_manifest(), _manifest()])
+        service, _ = await _service(manifests=[_manifest(), _other_manifest()])
         await service.discover([])
         assert len(service.plugins) == 2
 

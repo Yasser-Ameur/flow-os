@@ -8,6 +8,7 @@ rejected loudly instead of being partially restored.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -67,7 +68,15 @@ def _state(*, with_output: object = None) -> ExecutionState:
 
 
 def test_serialize_deserialize_round_trips() -> None:
-    state = _state()
+    state = replace(
+        _state(),
+        workflow_version=7,
+        workflow_snapshot={
+            "name": "original",
+            "nodes": [{"id": "a", "config": {"value": 1}}],
+        },
+        schedule_sequence=37,
+    )
     checkpoint = ExecutionCheckpoint(
         schema_version=CHECKPOINT_SCHEMA_VERSION,
         workflow_version=7,
@@ -80,6 +89,29 @@ def test_serialize_deserialize_round_trips() -> None:
 
     assert restored == checkpoint
     assert restored.inputs == {"customer": {"id": 42}, "dry_run": True}
+    assert restored.state.schedule_sequence == 37
+    assert restored.state.workflow_version == 7
+    assert restored.state.workflow_snapshot["name"] == "original"
+
+
+def test_legacy_checkpoint_defaults_identity_sequence_safely() -> None:
+    envelope = serialize_checkpoint(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            workflow_version=4,
+            state=_state(),
+        )
+    )
+    envelope["schema_version"] = 1
+    del envelope["state"]["workflow_version"]
+    del envelope["state"]["workflow_snapshot"]
+    del envelope["state"]["schedule_sequence"]
+
+    restored = deserialize_checkpoint(envelope)
+
+    assert restored.state.workflow_version == 4
+    assert restored.state.workflow_snapshot == {}
+    assert restored.state.schedule_sequence == 0
 
 
 def test_inputs_default_to_empty_and_are_json_safe() -> None:
@@ -117,8 +149,6 @@ def test_envelope_is_json_safe_dict() -> None:
 
 
 def test_non_scalar_outputs_are_stringified() -> None:
-    from dataclasses import replace
-
     state = _state()
     node = state.nodes[NodeId("a")]
     node = replace(node, output={"value": uuid4()})

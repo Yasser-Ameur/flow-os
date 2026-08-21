@@ -42,6 +42,18 @@ class PluginStatus(StrEnum):
     STOPPING = "stopping"
     """The host has sent ``shutdown`` and is waiting for the plugin to exit."""
 
+    BACKOFF = "backoff"
+    """The plugin died and is waiting out a delay before being restarted.
+
+    Deliberately distinct from ``FAILED``. ``FAILED`` means the runtime has
+    given up; ``BACKOFF`` means it has not. An operator watching a deployment
+    needs to tell "this will heal itself in a moment" from "this needs me",
+    and a supervisor needs a state in which the plugin is unbound but still
+    owned. A ``DEGRADED`` state was considered and rejected: it would describe
+    the same situation as ``BACKOFF`` plus a restart count, and
+    :attr:`PluginState.restart_count` already carries that.
+    """
+
     STOPPED = "stopped"
     """The plugin has exited cleanly."""
 
@@ -54,14 +66,31 @@ _PLUGIN_TRANSITIONS: dict[PluginStatus, frozenset[PluginStatus]] = {
     PluginStatus.DISCOVERED: frozenset(
         {PluginStatus.INITIALIZING, PluginStatus.STOPPED, PluginStatus.FAILED}
     ),
-    PluginStatus.INITIALIZING: frozenset({PluginStatus.READY, PluginStatus.FAILED}),
+    PluginStatus.INITIALIZING: frozenset(
+        {PluginStatus.READY, PluginStatus.BACKOFF, PluginStatus.FAILED}
+    ),
     PluginStatus.READY: frozenset(
-        {PluginStatus.RUNNING, PluginStatus.STOPPING, PluginStatus.FAILED}
+        {
+            PluginStatus.RUNNING,
+            PluginStatus.STOPPING,
+            PluginStatus.BACKOFF,
+            PluginStatus.FAILED,
+        }
     ),
     PluginStatus.RUNNING: frozenset(
-        {PluginStatus.READY, PluginStatus.STOPPING, PluginStatus.FAILED}
+        {
+            PluginStatus.READY,
+            PluginStatus.STOPPING,
+            PluginStatus.BACKOFF,
+            PluginStatus.FAILED,
+        }
     ),
     PluginStatus.STOPPING: frozenset({PluginStatus.STOPPED, PluginStatus.FAILED}),
+    # A backed-off plugin either gets another go, is stopped by a host
+    # shutdown, or exhausts its restart budget and is given up on.
+    PluginStatus.BACKOFF: frozenset(
+        {PluginStatus.INITIALIZING, PluginStatus.STOPPED, PluginStatus.FAILED}
+    ),
 }
 
 
@@ -97,6 +126,16 @@ class PluginState:
             or ``FAILED``).
         active_executions: Number of in-flight executions; zero unless the
             status is ``RUNNING`` or ``STOPPING``.
+        restart_count: How many times the supervisor has restarted this plugin
+            since discovery. Never reset, so an operator can see churn even
+            after the plugin has settled.
+        consecutive_failures: Crashes since the plugin last ran stably. Reset
+            once a restart proves durable, which is what lets a plugin that
+            merely hiccups recover its full restart budget instead of slowly
+            using it up over days.
+        last_crash_at: When the plugin most recently died unexpectedly.
+        restart_at: When the supervisor intends to try again; set only in
+            ``BACKOFF``.
     """
 
     plugin_id: PluginId
@@ -110,10 +149,18 @@ class PluginState:
     stopped_at: datetime | None = None
     finished_at: datetime | None = None
     active_executions: int = 0
+    restart_count: int = 0
+    consecutive_failures: int = 0
+    last_crash_at: datetime | None = None
+    restart_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.active_executions < 0:
             raise ValueError(f"active_executions must be >= 0, got {self.active_executions}")
+        if self.restart_count < 0:
+            raise ValueError(f"restart_count must be >= 0, got {self.restart_count}")
+        if self.consecutive_failures < 0:
+            raise ValueError(f"consecutive_failures must be >= 0, got {self.consecutive_failures}")
         if self.status is PluginStatus.FAILED and not self.error:
             raise ValueError("error must be set when status is FAILED")
 
@@ -148,10 +195,49 @@ class PluginState:
             finished_at=finished_at,
             active_executions=(
                 0
-                if target in (PluginStatus.STOPPING, PluginStatus.STOPPED, PluginStatus.FAILED)
+                if target
+                in (
+                    PluginStatus.STOPPING,
+                    PluginStatus.STOPPED,
+                    PluginStatus.FAILED,
+                    PluginStatus.BACKOFF,
+                )
                 else self.active_executions
             ),
+            # Leaving BACKOFF clears the intent; entering it is recorded by
+            # ``enter_backoff`` which knows the delay.
+            restart_at=None if target is not PluginStatus.BACKOFF else self.restart_at,
         )
+
+    def record_crash(self, *, at: datetime | None = None) -> PluginState:
+        """Record that the plugin died unexpectedly.
+
+        Bookkeeping only — it does not move the status, because the supervisor
+        decides whether the crash leads to ``BACKOFF`` or ``FAILED``.
+        """
+        now = at or datetime.now(UTC)
+        return replace(
+            self,
+            consecutive_failures=self.consecutive_failures + 1,
+            last_crash_at=now,
+        )
+
+    def enter_backoff(self, *, restart_at: datetime, error: str) -> PluginState:
+        """Move to ``BACKOFF``, remembering when the retry is due."""
+        state = self.transition(PluginStatus.BACKOFF)
+        return replace(state, restart_at=restart_at, error=error)
+
+    def record_restart(self) -> PluginState:
+        """Count a restart attempt as it begins."""
+        return replace(self, restart_count=self.restart_count + 1)
+
+    def record_stable(self) -> PluginState:
+        """Forget the crash streak after the plugin has run stably.
+
+        A plugin that crashes once a week is not a crash loop, and should not
+        eventually exhaust a budget meant to catch one.
+        """
+        return replace(self, consecutive_failures=0, error=None)
 
     def start_execution(self) -> PluginState:
         """Record that a new execution has been dispatched to this plugin.
@@ -192,6 +278,16 @@ class PluginState:
     def is_terminal(self) -> bool:
         """Whether the plugin has reached a terminal status."""
         return self.status in (PluginStatus.STOPPED, PluginStatus.FAILED)
+
+    @property
+    def is_supervised(self) -> bool:
+        """Whether the supervisor still owns this plugin's lifecycle.
+
+        True while a restart is pending. Distinguishes "not usable right now"
+        from "not coming back", which the ``/plugins`` API and operators both
+        need.
+        """
+        return self.status is PluginStatus.BACKOFF
 
     @property
     def can_accept_work(self) -> bool:

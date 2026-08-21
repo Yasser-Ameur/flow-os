@@ -6,7 +6,7 @@ handling, and gives you a place to deliberately terminate a workflow.
 
 from __future__ import annotations
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 
 class FailNode(BaseNode):
@@ -25,6 +25,7 @@ class FailNode(BaseNode):
                 "description": "Error message surfaced on the failure.",
             }
         },
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:

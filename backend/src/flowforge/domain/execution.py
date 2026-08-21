@@ -10,6 +10,7 @@ as confusing runtime failures.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -19,9 +20,34 @@ from typing import TYPE_CHECKING
 from flowforge.domain.errors import InvalidTransitionError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 
-    from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
+
+_SNAPSHOT_SCALARS = (str, int, float, bool)
+
+
+def _freeze_snapshot(value: object) -> object:
+    """Return an immutable, JSON-safe copy of workflow identity data."""
+    if value is None or isinstance(value, _SNAPSHOT_SCALARS):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(key): _freeze_snapshot(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_snapshot(item) for item in value)
+    return str(value)
+
+
+def workflow_snapshot_data(snapshot: Mapping[str, object]) -> dict[str, object]:
+    """Return a mutable JSON-native projection of a frozen snapshot."""
+
+    def thaw(value: object) -> object:
+        if isinstance(value, Mapping):
+            return {str(key): thaw(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return [thaw(item) for item in value]
+        return value
+
+    return {str(key): thaw(value) for key, value in snapshot.items()}
 
 
 class NodeStatus(StrEnum):
@@ -34,6 +60,25 @@ class NodeStatus(StrEnum):
     SKIPPED = "skipped"
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
+
+    UNKNOWN = "unknown"
+    """The attempt's outcome is not knowable.
+
+    Distinct from ``FAILED`` on purpose. ``FAILED`` means the node ran and
+    reported failure — the node itself asserts what happened. ``UNKNOWN`` means
+    the answer was lost in transit: the plugin process died, the transport
+    closed, or the request timed out without a response. The work may have
+    completed, may have half-completed, or may never have started, and the
+    runtime cannot tell which.
+
+    Collapsing the two would be actively dangerous: retrying a lost answer for
+    a node that already performed a payment, sent a notification, or published
+    a message duplicates that side effect. ``UNKNOWN`` is therefore terminal —
+    the runtime stops and surfaces the ambiguity to a human rather than
+    guessing. A node whose declared effect makes repetition safe never reaches
+    this status; it is retried instead (see
+    :class:`~flowforge.domain.policies.NodeEffect`).
+    """
 
 
 class ExecutionStatus(StrEnum):
@@ -56,11 +101,41 @@ class ErrorKind(StrEnum):
     RUNTIME = "runtime"
     CANCELLED = "cancelled"
 
+    INDETERMINATE = "indeterminate"
+    """The outcome was lost in transit and may or may not have taken effect.
+
+    Pairs with :attr:`NodeStatus.UNKNOWN`. An operator seeing this kind must
+    treat the node's external side effect as *possibly applied* and reconcile
+    manually; the runtime deliberately refuses to guess.
+    """
+
+
+#: Node statuses that end a node's participation in a run.
+#:
+#: ``UNKNOWN`` is final for the same reason it exists: re-running a node whose
+#: outcome was lost is exactly the duplicate side effect the status is there to
+#: prevent. A resume must not quietly retry it either.
+TERMINAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
+    {
+        NodeStatus.SUCCEEDED,
+        NodeStatus.FAILED,
+        NodeStatus.SKIPPED,
+        NodeStatus.TIMED_OUT,
+        NodeStatus.CANCELLED,
+        NodeStatus.UNKNOWN,
+    }
+)
 
 _NODE_TRANSITIONS: dict[NodeStatus, frozenset[NodeStatus]] = {
     NodeStatus.PENDING: frozenset({NodeStatus.RUNNING, NodeStatus.SKIPPED, NodeStatus.CANCELLED}),
     NodeStatus.RUNNING: frozenset(
-        {NodeStatus.SUCCEEDED, NodeStatus.FAILED, NodeStatus.TIMED_OUT, NodeStatus.CANCELLED}
+        {
+            NodeStatus.SUCCEEDED,
+            NodeStatus.FAILED,
+            NodeStatus.TIMED_OUT,
+            NodeStatus.CANCELLED,
+            NodeStatus.UNKNOWN,
+        }
     ),
 }
 
@@ -174,8 +249,8 @@ class NodeExecution:
         """Complete the running attempt with the given terminal status.
 
         Args:
-            status: One of ``SUCCEEDED``, ``FAILED``, ``TIMED_OUT``, or
-                ``CANCELLED``.
+            status: One of ``SUCCEEDED``, ``FAILED``, ``TIMED_OUT``,
+                ``CANCELLED``, or ``UNKNOWN``.
             error: Failure to record on the finished attempt, if any.
             at: Timestamp of the transition; defaults to the current UTC time.
 
@@ -212,6 +287,12 @@ class NodeExecution:
             raise InvalidTransitionError(f"cannot skip node from status {self.status.value}")
         return replace(self, status=NodeStatus.SKIPPED)
 
+    def requeue(self) -> NodeExecution:
+        """Prepare a completed loop-body node for its next iteration."""
+        if self.status not in (NodeStatus.SUCCEEDED, NodeStatus.SKIPPED):
+            raise InvalidTransitionError(f"cannot requeue node from status {self.status.value}")
+        return replace(self, status=NodeStatus.PENDING, output=None)
+
     def cancel(self, *, at: datetime | None = None) -> NodeExecution:
         """Cancel a node that never started or is still running."""
         allowed = _NODE_TRANSITIONS.get(self.status, frozenset())
@@ -244,6 +325,14 @@ class ExecutionState:
         finished_at: When the execution reached a terminal status.
         nodes: Read-only mapping of node id to node execution state.
         error: Terminal failure recorded on the execution, if any.
+        workflow_version: Immutable revision of the workflow that was
+            compiled for this run. ``None`` exists only for legacy snapshots
+            and pre-resolution pending jobs.
+        workflow_snapshot: Full safe definition used by the run. It excludes
+            webhook secrets and is recursively frozen so later workflow edits
+            cannot mutate execution history by aliasing nested config values.
+        schedule_sequence: Durable high-water mark of emitted execution event
+            ordering. A resumed executor starts after this value.
     """
 
     execution_id: ExecutionId
@@ -253,12 +342,25 @@ class ExecutionState:
     finished_at: datetime | None = None
     nodes: Mapping[NodeId, NodeExecution] = field(default_factory=dict)
     error: ExecutionError | None = None
+    loop_iterations: Mapping[EdgeId, int] = field(default_factory=dict)
+    workflow_version: int | None = None
+    workflow_snapshot: Mapping[str, object] = field(default_factory=dict)
+    schedule_sequence: int = 0
 
     def __post_init__(self) -> None:
+        if self.workflow_version is not None and self.workflow_version < 1:
+            raise ValueError(f"workflow_version must be >= 1 when set, got {self.workflow_version}")
+        if self.schedule_sequence < 0:
+            raise ValueError(f"schedule_sequence must be >= 0, got {self.schedule_sequence}")
         for node_id, node in self.nodes.items():
             if node.node_id != node_id:
                 raise ValueError(f"node key {node_id} does not match node.node_id {node.node_id}")
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
+        object.__setattr__(self, "loop_iterations", MappingProxyType(dict(self.loop_iterations)))
+        frozen_snapshot = _freeze_snapshot(self.workflow_snapshot)
+        if not isinstance(frozen_snapshot, Mapping):  # pragma: no cover - field typing guards this
+            raise ValueError("workflow_snapshot must be a mapping")
+        object.__setattr__(self, "workflow_snapshot", frozen_snapshot)
 
     def transition(self, status: ExecutionStatus, *, at: datetime | None = None) -> ExecutionState:
         """Return a copy of this execution with the given status.
@@ -291,3 +393,16 @@ class ExecutionState:
         nodes = dict(self.nodes)
         nodes[node.node_id] = node
         return replace(self, nodes=nodes)
+
+    def with_loop_iteration(self, edge_id: EdgeId, iteration: int) -> ExecutionState:
+        """Record the durable one-based completed iteration for a loop."""
+        if iteration < 1:
+            raise ValueError(f"loop iteration must be >= 1, got {iteration}")
+        iterations = dict(self.loop_iterations)
+        previous = iterations.get(edge_id, 0)
+        if iteration < previous:
+            raise ValueError(
+                f"loop {edge_id} iteration cannot move backwards from {previous} to {iteration}"
+            )
+        iterations[edge_id] = iteration
+        return replace(self, loop_iterations=iterations)

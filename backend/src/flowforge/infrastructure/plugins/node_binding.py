@@ -27,14 +27,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class NodeBindingError(Exception):
+    """Raised when an entry-point node type cannot be registered.
+
+    Deliberately fatal: an ambiguous or unadaptable node registration means
+    the deployment does not provide what its installed packages claim, and
+    starting anyway would hide that from the operator.
+    """
+
+
 def bind_entry_point_nodes(target: CapabilityRegistry, source: NodeRegistry) -> int:
     """Bind every node discovered through *source* into *target*.
 
     Each entry-point node becomes a single-node in-process capability derived
     from its SDK :class:`~flowforge_sdk.NodeManifest` via
-    :meth:`NodeContract.from_manifest`. Node types that collide with an
-    already-bound type (or whose manifest cannot be adapted) are skipped and
-    logged rather than aborting the pass.
+    :meth:`NodeContract.from_manifest`.
+
+    Binding **fails closed**: a node type that cannot be bound — because
+    another installed distribution already claims it, or because its manifest
+    cannot be adapted — aborts the whole pass. A silently dropped node type
+    would mean the running service quietly disagrees with what is installed,
+    and every workflow using that node would fail at execution time with a
+    confusing "unknown node type" instead of at startup with the real reason.
 
     Args:
         target: The capability registry to populate.
@@ -43,6 +57,9 @@ def bind_entry_point_nodes(target: CapabilityRegistry, source: NodeRegistry) -> 
 
     Returns:
         The number of node types bound.
+
+    Raises:
+        NodeBindingError: If any node type cannot be bound.
     """
     bound = 0
     for manifest in source.list():
@@ -54,9 +71,11 @@ def bind_entry_point_nodes(target: CapabilityRegistry, source: NodeRegistry) -> 
                 runner=runner,
             )
         except ValueError as exc:
-            logger.warning("Skipping node type %r: %s", manifest.node_type, exc)
-            continue
+            raise NodeBindingError(
+                f"cannot register built-in node type {manifest.node_type!r}: {exc}"
+            ) from None
         bound += 1
+    logger.info("Bound %d entry-point node type(s)", bound)
     return bound
 
 

@@ -1,17 +1,28 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "flowos-demo-nodes"
 version = "0.1.0"
-description = "Reference FlowOS plugin demonstrating the node SDK."
+description = "Reference FlowOS plugin demonstrating the node SDK and capability packaging."
 requires-python = ">=3.13"
-dependencies = ["flowforge-sdk>=0.1.0"]
+dependencies = ["flowforge-sdk"]
 
+# The capability manifest: what this plugin is, and which node types it owns.
+# The host discovers this group, validates the manifest, and holds the plugin
+# runtime to exactly the node types it declares.
+[project.entry-points."flowforge.capabilities"]
+"flowos.demo" = "flowos_demo_nodes:CAPABILITY"
+
+# The node implementations the capability's node types resolve to. Only entry
+# points published by *this* distribution are visible to its runtime.
 [project.entry-points."flowforge.nodes"]
-sum = "flowos_demo_nodes.nodes:SumNode"
-uppercase = "flowos_demo_nodes.nodes:UppercaseNode"
+"flowos.demo.sum" = "flowos_demo_nodes.nodes:SumNode"
+"flowos.demo.uppercase" = "flowos_demo_nodes.nodes:UppercaseNode"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.uv.sources]
+flowforge-sdk = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flowos_demo_nodes"]

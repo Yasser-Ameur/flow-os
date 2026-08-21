@@ -45,6 +45,22 @@ if TYPE_CHECKING:
 #: Version of the plugin protocol this package implements.
 PROTOCOL_VERSION = "1.0"
 
+#: Optional protocol features this implementation supports.
+#:
+#: Features are additive capability flags negotiated during ``initialize``.
+#: A peer that does not advertise a feature must be assumed not to implement
+#: it, so a host can degrade instead of failing.
+#:
+#: * ``execution-context`` — :class:`ExecuteRequest` carries the full workflow
+#:   execution context (``workflow_id``, ``node_id``, ``node_name``,
+#:   ``attempt``, ``workflow_inputs``, ``correlation_id``), so an
+#:   out-of-process node observes the same
+#:   :class:`~flowforge_sdk.NodeContext` an in-process node would.
+FEATURE_EXECUTION_CONTEXT = "execution-context"
+
+#: Every optional feature this implementation supports.
+RUNTIME_FEATURES: tuple[str, ...] = (FEATURE_EXECUTION_CONTEXT,)
+
 #: Largest newline-delimited JSON message a session may carry, in bytes.
 MAX_MESSAGE_SIZE_BYTES = 10 * 1024 * 1024
 
@@ -64,6 +80,40 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 SERVER_ERROR_BASE = -32000
+
+
+def parse_protocol_version(value: str) -> tuple[int, int]:
+    """Return ``(major, minor)`` for a ``"MAJOR.MINOR"`` protocol version.
+
+    Raises:
+        ValueError: If *value* is not a dotted pair of non-negative integers.
+    """
+    parts = value.strip().split(".")
+    if len(parts) != 2:
+        raise ValueError(f"protocol version must be 'MAJOR.MINOR', got {value!r}")
+    try:
+        major, minor = (int(part) for part in parts)
+    except ValueError:
+        raise ValueError(f"protocol version must be 'MAJOR.MINOR', got {value!r}") from None
+    if major < 0 or minor < 0:
+        raise ValueError(f"protocol version components must be non-negative, got {value!r}")
+    return major, minor
+
+
+def is_protocol_compatible(offered: str, *, minimum: str = PROTOCOL_VERSION) -> bool:
+    """Return whether an *offered* protocol version satisfies *minimum*.
+
+    Compatibility is major-locked and minor-forward: the major versions must
+    match exactly (a major bump is a breaking change), and the offered minor
+    must be at least the required minor. Unparseable versions are incompatible
+    — version checking fails closed.
+    """
+    try:
+        offered_parts = parse_protocol_version(offered)
+        minimum_parts = parse_protocol_version(minimum)
+    except ValueError:
+        return False
+    return offered_parts[0] == minimum_parts[0] and offered_parts[1] >= minimum_parts[1]
 
 
 class ProtocolErrorCode(IntEnum):
@@ -139,11 +189,21 @@ class ExecutionStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ProtocolCapabilities:
-    """Negotiated capability set between host and plugin during handshake."""
+    """Negotiated capability set between host and plugin during handshake.
+
+    Constructed with no arguments this describes *this* implementation, so a
+    host and a plugin both advertise :data:`RUNTIME_FEATURES` by default.
+    Parsed from the wire, ``features`` reflects only what the peer actually
+    listed — an absent feature always means "not supported".
+    """
 
     protocol_version: str = PROTOCOL_VERSION
-    features: tuple[str, ...] = ()
+    features: tuple[str, ...] = RUNTIME_FEATURES
     max_message_size_bytes: int = MAX_MESSAGE_SIZE_BYTES
+
+    def supports(self, feature: str) -> bool:
+        """Return whether the peer advertised *feature*."""
+        return feature in self.features
 
     def __post_init__(self) -> None:
         if not self.protocol_version.strip():
@@ -263,7 +323,39 @@ class CapabilityDescriptor:
 
 @dataclass(frozen=True, slots=True)
 class ExecuteRequest:
-    """A request to run a capability node."""
+    """A request to run a capability node.
+
+    Carries the whole execution context so an out-of-process node observes the
+    same :class:`~flowforge_sdk.NodeContext` an in-process node would. Every
+    context field is optional on the wire: a host that predates the
+    ``execution-context`` feature simply omits them and the plugin falls back
+    to defaults.
+
+    Identifier semantics (see ``docs/observability.md``) — these are five
+    distinct things and must never be conflated:
+
+    Attributes:
+        node_type: Node type key to run.
+        inputs: Resolved inputs delivered through incoming edges.
+        execution_id: The workflow run. Stable across node retries *and*
+            across a resume of the same run.
+        config: Node configuration, already interpolated by the host.
+        credentials: Scoped secrets the node declared. Never logged, never
+            checkpointed.
+        request_timeout: Host deadline for this call, in seconds.
+        trace_id: W3C trace id (32 lowercase hex characters) of the enclosing
+            distributed trace, when tracing is active. *Not* a workflow id.
+        workflow_id: The workflow definition. Stable across all of its runs.
+        node_id: The node within the workflow definition.
+        node_name: Human-readable name of the node.
+        attempt: One-based attempt number within this execution; the only
+            identifier that changes on retry.
+        workflow_inputs: The payload the run was started with.
+        correlation_id: Business correlation key for this logical node
+            operation, stable across retries (``"<execution_id>:<node_id>"``).
+            This is what an external service should echo back, and what a
+            node should derive an idempotency key from.
+    """
 
     node_type: str
     inputs: Mapping[str, object] = field(default_factory=dict)
@@ -272,15 +364,24 @@ class ExecuteRequest:
     credentials: Mapping[str, object] = field(default_factory=dict)
     request_timeout: float | None = None
     trace_id: str | None = None
+    workflow_id: str | None = None
+    node_id: str | None = None
+    node_name: str | None = None
+    attempt: int = 1
+    workflow_inputs: Mapping[str, object] = field(default_factory=dict)
+    correlation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.node_type.strip():
             raise ValueError("node_type must not be blank")
         if self.request_timeout is not None and self.request_timeout <= 0:
             raise ValueError(f"request_timeout must be positive, got {self.request_timeout}")
+        if self.attempt < 1:
+            raise ValueError(f"attempt must be >= 1, got {self.attempt}")
         object.__setattr__(self, "inputs", freeze_mapping(self.inputs))
         object.__setattr__(self, "config", freeze_mapping(self.config))
         object.__setattr__(self, "credentials", freeze_mapping(self.credentials))
+        object.__setattr__(self, "workflow_inputs", freeze_mapping(self.workflow_inputs))
 
     def to_mapping(self) -> dict[str, object]:
         """Serialize to the language-neutral JSON representation."""
@@ -296,6 +397,18 @@ class ExecuteRequest:
             data["request_timeout"] = self.request_timeout
         if self.trace_id is not None:
             data["trace_id"] = self.trace_id
+        if self.workflow_id is not None:
+            data["workflow_id"] = self.workflow_id
+        if self.node_id is not None:
+            data["node_id"] = self.node_id
+        if self.node_name is not None:
+            data["node_name"] = self.node_name
+        if self.attempt != 1:
+            data["attempt"] = self.attempt
+        if self.workflow_inputs:
+            data["workflow_inputs"] = to_wire(self.workflow_inputs)
+        if self.correlation_id is not None:
+            data["correlation_id"] = self.correlation_id
         return data
 
     @classmethod
@@ -319,6 +432,13 @@ class ExecuteRequest:
             credentials=as_mapping(mapping.get("credentials"), field="credentials") or {},
             request_timeout=None if timeout is None else float(timeout),
             trace_id=as_str(mapping.get("trace_id"), field="trace_id"),
+            workflow_id=as_str(mapping.get("workflow_id"), field="workflow_id"),
+            node_id=as_str(mapping.get("node_id"), field="node_id"),
+            node_name=as_str(mapping.get("node_name"), field="node_name"),
+            attempt=as_int(mapping.get("attempt"), field="attempt", default=1) or 1,
+            workflow_inputs=as_mapping(mapping.get("workflow_inputs"), field="workflow_inputs")
+            or {},
+            correlation_id=as_str(mapping.get("correlation_id"), field="correlation_id"),
         )
 
 

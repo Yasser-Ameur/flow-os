@@ -17,6 +17,7 @@ server maps handler failures onto the protocol's error codes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Protocol
@@ -80,26 +81,46 @@ class RpcServer:
         self._name = name
 
     async def serve(self) -> None:
-        """Read and answer requests until the host closes the transport."""
+        """Read and answer requests until the host closes the transport.
+
+        Requests are dispatched as independent tasks so control-plane RPCs
+        such as ``cancel`` and ``shutdown`` can be received while an
+        ``execute`` call is still running. Request ids keep responses
+        correlated even when they complete out of order. Every task is
+        cancelled and joined before the server exits, preventing plugin work
+        from leaking beyond transport shutdown.
+        """
         logger.debug("%s: serving requests", self._name or "server")
-        while True:
-            try:
-                message = await self._transport.recv()
-            except TransportError as exc:
-                logger.debug("%s: transport failed: %s", self._name or "server", exc)
-                return
-            if message is None:
-                logger.debug("%s: transport closed", self._name or "server")
-                return
-            if not isinstance(message, Mapping):
-                continue
-            if "method" not in message or "id" not in message:
-                continue
-            method = str(message.get("method") or "")
-            request_id = str(message.get("id") or "")
-            params_raw = message.get("params")
-            params = params_raw if isinstance(params_raw, Mapping) else {}
-            await self._handle_request(method, request_id, params)
+        requests: set[asyncio.Task[None]] = set()
+        try:
+            while True:
+                try:
+                    message = await self._transport.recv()
+                except TransportError as exc:
+                    logger.debug("%s: transport failed: %s", self._name or "server", exc)
+                    return
+                if message is None:
+                    logger.debug("%s: transport closed", self._name or "server")
+                    return
+                if not isinstance(message, Mapping):
+                    continue
+                if "method" not in message or "id" not in message:
+                    continue
+                method = str(message.get("method") or "")
+                request_id = str(message.get("id") or "")
+                params_raw = message.get("params")
+                params = params_raw if isinstance(params_raw, Mapping) else {}
+                task = asyncio.create_task(
+                    self._handle_request(method, request_id, params),
+                    name=f"{self._name or 'rpc'}-{method}-{request_id}",
+                )
+                requests.add(task)
+                task.add_done_callback(requests.discard)
+        finally:
+            for task in requests:
+                task.cancel()
+            if requests:
+                await asyncio.gather(*requests, return_exceptions=True)
 
     async def _handle_request(
         self,

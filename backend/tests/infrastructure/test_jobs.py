@@ -10,7 +10,7 @@ import pytest
 from flowforge.application.ports import Job
 from flowforge.domain.ids import WorkflowId
 from flowforge.infrastructure import jobs as jobs_module
-from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.jobs import JobQueueFullError, MemoryJobQueue
 
 _CREATED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -124,6 +124,34 @@ async def test_enqueue_rejects_id_of_claimed_job() -> None:
     await queue.claim()
     with pytest.raises(ValueError, match="already enqueued"):
         await queue.enqueue(_job("job"))
+
+
+async def test_enqueue_explicitly_rejects_when_backlog_is_full() -> None:
+    queue = MemoryJobQueue(max_pending=2)
+    first = _job("first")
+    second = _job("second")
+    await queue.enqueue(first)
+    await queue.enqueue(second)
+
+    with pytest.raises(JobQueueFullError, match=r"full \(2 outstanding jobs\)"):
+        await queue.enqueue(_job("rejected"))
+
+    assert await queue.claim() == first
+    assert await queue.claim() == second
+
+
+async def test_claimed_jobs_still_count_toward_memory_capacity() -> None:
+    queue = MemoryJobQueue(max_pending=1)
+    await queue.enqueue(_job("claimed"))
+    await queue.claim()
+
+    with pytest.raises(JobQueueFullError):
+        await queue.enqueue(_job("would-grow-total-backlog"))
+
+
+def test_memory_queue_rejects_invalid_capacity() -> None:
+    with pytest.raises(ValueError, match="max_pending"):
+        MemoryJobQueue(max_pending=0)
 
 
 async def test_expired_claim_becomes_available_again(monkeypatch: pytest.MonkeyPatch) -> None:

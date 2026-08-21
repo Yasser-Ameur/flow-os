@@ -13,6 +13,9 @@ from flowforge.application.events import (
     KIND_NODE_FAILED,
     EventBus,
     ExecutionEvent,
+    event_from_record,
+    event_to_record,
+    safe_debug_value,
 )
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 
@@ -135,3 +138,121 @@ def test_event_payload_fields() -> None:
     event = _event(kind=KIND_NODE_FAILED, node_id=NodeId("n1"), attempt=2, error=None)
     assert event.node_id == NodeId("n1")
     assert event.attempt == 2
+
+
+async def test_event_history_is_bounded_per_execution() -> None:
+    bus = EventBus(history_limit=2)
+    first = _event()
+    second = ExecutionEvent(
+        kind=KIND_NODE_FAILED,
+        execution_id=first.execution_id,
+        workflow_id=first.workflow_id,
+    )
+    third = ExecutionEvent(
+        kind=KIND_EXECUTION_SUCCEEDED,
+        execution_id=first.execution_id,
+        workflow_id=first.workflow_id,
+    )
+
+    await bus.publish(first)
+    await bus.publish(second)
+    await bus.publish(third)
+
+    assert bus.history(first.execution_id) == (second, third)
+    snapshot = bus.history_snapshot(first.execution_id)
+    assert snapshot.retained == 2
+    assert snapshot.dropped == 1
+
+
+async def test_subscribe_with_history_does_not_duplicate_future_events() -> None:
+    bus = EventBus()
+    previous = _event()
+    await bus.publish(previous)
+    received: list[ExecutionEvent] = []
+
+    async def handler(event: ExecutionEvent) -> None:
+        received.append(event)
+
+    replay = bus.subscribe_with_history(previous.execution_id, handler)
+    future = ExecutionEvent(
+        kind=KIND_EXECUTION_SUCCEEDED,
+        execution_id=previous.execution_id,
+        workflow_id=previous.workflow_id,
+    )
+    await bus.publish(future)
+    bus.unsubscribe_execution(previous.execution_id, handler)
+
+    assert replay == (previous,)
+    assert received == [future]
+
+
+async def test_event_history_bounds_number_of_executions() -> None:
+    bus = EventBus(max_execution_histories=1)
+    old = _event()
+    new = _event()
+    await bus.publish(old)
+    await bus.publish(new)
+
+    assert bus.history(old.execution_id) == ()
+    assert bus.history(new.execution_id) == (new,)
+
+
+def test_safe_debug_value_redacts_cycles_and_caps_output() -> None:
+    value: dict[str, object] = {
+        "access_token": "should-not-leak",
+        "nested": {"password": "also-secret"},
+        "long": "x" * 500,
+    }
+    value["self"] = value
+
+    rendered = safe_debug_value(value, max_chars=180, max_string_chars=100)
+    text = str(rendered)
+
+    assert "should-not-leak" not in text
+    assert "also-secret" not in text
+    assert "[REDACTED]" in text
+    assert len(text) <= 180
+    assert "truncated" in text
+
+
+def test_event_record_roundtrip_is_safe_and_keeps_replay_identity() -> None:
+    output: dict[str, object] = {"password": "secret"}
+    output["self"] = output
+    event = _event(output=output)
+
+    restored = event_from_record(event_to_record(event))
+
+    assert restored.event_id == event.event_id
+    assert restored.execution_id == event.execution_id
+    assert restored.output == {"password": "[REDACTED]", "self": "[Circular]"}
+
+
+async def test_durable_store_replays_across_bus_restart_with_drop_metadata() -> None:
+    from flowforge.infrastructure.repositories import InMemoryExecutionRepository
+
+    store = InMemoryExecutionRepository()
+    first_bus = EventBus(history_limit=2, history_store=store)
+    first = _event()
+    second = ExecutionEvent(
+        kind=KIND_NODE_FAILED,
+        execution_id=first.execution_id,
+        workflow_id=first.workflow_id,
+    )
+    third = ExecutionEvent(
+        kind=KIND_EXECUTION_SUCCEEDED,
+        execution_id=first.execution_id,
+        workflow_id=first.workflow_id,
+    )
+    for event in (first, second, third):
+        await first_bus.publish(event)
+
+    async def handler(event: ExecutionEvent) -> None:
+        raise AssertionError(f"unexpected live event {event.kind}")
+
+    restarted_bus = EventBus(history_limit=2, history_store=store)
+    replay = await restarted_bus.subscribe_with_replay(first.execution_id, handler)
+    restarted_bus.unsubscribe_execution(first.execution_id, handler)
+
+    assert [event.event_id for event in replay.events] == [second.event_id, third.event_id]
+    assert replay.retained == 2
+    assert replay.dropped == 1

@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from flowforge.domain.checkpoint import deserialize_checkpoint, serialize_checkpoint
+from flowforge.domain.execution import workflow_snapshot_data
 from flowforge.infrastructure.models import ExecutionRow
 
 if TYPE_CHECKING:
@@ -45,6 +46,11 @@ class SqlCheckpointStore:
                 row = ExecutionRow(
                     execution_id=checkpoint.state.execution_id,
                     workflow_id=checkpoint.state.workflow_id,
+                    workflow_version=checkpoint.state.workflow_version,
+                    workflow_snapshot=(
+                        workflow_snapshot_data(checkpoint.state.workflow_snapshot) or None
+                    ),
+                    schedule_sequence=checkpoint.state.schedule_sequence,
                     status=checkpoint.state.status.value,
                     started_at=checkpoint.state.started_at,
                     finished_at=checkpoint.state.finished_at,
@@ -52,6 +58,36 @@ class SqlCheckpointStore:
                 )
                 session.add(row)
             else:
+                snapshot = workflow_snapshot_data(checkpoint.state.workflow_snapshot)
+                if row.workflow_id != checkpoint.state.workflow_id:
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} workflow identity is immutable"
+                    )
+                if (
+                    row.workflow_version is not None
+                    and row.workflow_version != checkpoint.state.workflow_version
+                ):
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} workflow version is immutable"
+                    )
+                if (
+                    row.workflow_snapshot is not None
+                    and snapshot
+                    and row.workflow_snapshot != snapshot
+                ):
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} workflow snapshot is immutable"
+                    )
+                if checkpoint.state.schedule_sequence < row.schedule_sequence:
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} "
+                        "schedule_sequence cannot move backwards"
+                    )
+                if row.workflow_version is None:
+                    row.workflow_version = checkpoint.state.workflow_version
+                if row.workflow_snapshot is None and snapshot:
+                    row.workflow_snapshot = snapshot
+                row.schedule_sequence = checkpoint.state.schedule_sequence
                 row.checkpoint = serialize_checkpoint(checkpoint)
             await session.commit()
 

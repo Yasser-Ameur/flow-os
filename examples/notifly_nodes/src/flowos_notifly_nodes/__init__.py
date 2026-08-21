@@ -17,6 +17,34 @@ nodes appear under ``GET /nodes`` as ``notifly.*``.
 
 from __future__ import annotations
 
+from flowforge_sdk import PluginPermission, capability_manifest
 from flowos_notifly_nodes.nodes import CancelNode, PollNode, PreviewNode, SendNode
 
-__all__ = ["CancelNode", "PollNode", "PreviewNode", "SendNode"]
+#: The capability this distribution publishes.
+#:
+#: Registered under the ``flowforge.capabilities`` entry-point group so the
+#: host discovers, validates, and isolates this plugin as a unit. The node list
+#: is derived from the node classes themselves, so the manifest can never
+#: promise a node type this package does not implement.
+CAPABILITY = capability_manifest(
+    capability_id="notifly",
+    display_name="NotiFly",
+    version="1.0.0",
+    description="Send, poll, cancel, and preview notifications through NotiFly.",
+    author="FlowOS",
+    icon="send",
+    tags=("notifications", "messaging"),
+    categories=("notifly",),
+    # Declared for operator review before installation. CREDENTIALS is
+    # enforced: without it the host refuses to register nodes that ask
+    # for secrets.
+    permissions=(PluginPermission.NETWORK, PluginPermission.CREDENTIALS),
+    nodes=[
+        SendNode.manifest,
+        PollNode.manifest,
+        CancelNode.manifest,
+        PreviewNode.manifest,
+    ],
+)
+
+__all__ = ["CAPABILITY", "CancelNode", "PollNode", "PreviewNode", "SendNode"]

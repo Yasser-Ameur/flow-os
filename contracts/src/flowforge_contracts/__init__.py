@@ -18,6 +18,8 @@ from flowforge_contracts.capability import (
     CapabilityManifest,
     CredentialRequirement,
     NodeContract,
+    NodeEffect,
+    PluginPermission,
     RuntimeKind,
 )
 from flowforge_contracts.events import (
@@ -25,6 +27,13 @@ from flowforge_contracts.events import (
     EventSeverity,
     PluginEvent,
     Progress,
+)
+from flowforge_contracts.graph import (
+    GraphEdgeContract,
+    GraphNodeContract,
+    InputAggregation,
+    JoinPolicy,
+    LoopContract,
 )
 from flowforge_contracts.protocol import (
     PROTOCOL_VERSION,
@@ -47,11 +56,18 @@ __all__ = [
     "EventKind",
     "EventSeverity",
     "ExecutionStatus",
+    "GraphEdgeContract",
+    "GraphNodeContract",
     "HandshakeResult",
     "Heartbeat",
+    "InputAggregation",
+    "JoinPolicy",
+    "LoopContract",
     "NodeContract",
+    "NodeEffect",
     "NotificationType",
     "PluginEvent",
+    "PluginPermission",
     "Progress",
     "ProtocolCapabilities",
     "RpcMethod",

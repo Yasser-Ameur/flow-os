@@ -59,9 +59,15 @@ pytestmark = pytest.mark.skipif(
 def notifly_env() -> dict[str, str]:
     """Create a NotiFly application and template, returning their keys."""
     with httpx.Client(timeout=_PROBE_TIMEOUT * 5) as client:
-        app_body = client.post(
-            f"{NOTIFLY_URL}/v1/apps", json={"name": f"flowos-it-{uuid4().hex[:8]}"}
-        ).json()
+        try:
+            app_response = client.post(
+                f"{NOTIFLY_URL}/v1/apps", json={"name": f"flowos-it-{uuid4().hex[:8]}"}
+            )
+        except httpx.HTTPError:
+            pytest.skip(f"NotiFly instance at {NOTIFLY_URL} stopped after collection")
+        if app_response.status_code != 201:
+            pytest.skip(f"target at {NOTIFLY_URL} is reachable but is not a ready NotiFly API")
+        app_body = app_response.json()
         api_key = app_body["api_key"]
         headers = {"X-Notifly-Key": api_key}
         template = client.post(f"{NOTIFLY_URL}/v1/templates", json=TEMPLATE_BODY, headers=headers)

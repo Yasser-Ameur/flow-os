@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_TIMEOUT = 10.0
@@ -83,6 +83,11 @@ class HttpRequestNode(BaseNode):
                 "description": "Request timeout in seconds (default 10).",
             },
         },
+        # A generic HTTP call cannot know its own method at
+        # registration time. A POST that times out may well have been applied,
+        # so the safe default holds; a workflow author who knows a particular
+        # use is a read sets `effect` on the node instead.
+        effect=NodeEffect.UNSAFE,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:

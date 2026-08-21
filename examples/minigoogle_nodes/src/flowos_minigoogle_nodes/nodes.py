@@ -14,19 +14,54 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from urllib.parse import urlparse
 
 import httpx
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import (
+    BaseNode,
+    NodeContext,
+    NodeEffect,
+    NodeManifest,
+    NodeResult,
+    resolve_endpoint,
+)
 
+#: Operator-configured MiniGoogle endpoint. Workflow configuration may point a
+#: node elsewhere, but only at this host, a host the operator declared in
+#: ``MINIGOOGLE_ALLOWED_HOSTS``, or a public address — see
+#: :func:`~flowforge_sdk.resolve_endpoint`.
 DEFAULT_BASE_URL = os.environ.get("MINIGOOGLE_URL", "http://127.0.0.1:8080")
+#: Extra hosts the operator allows a workflow to target, comma-separated.
+ALLOWED_HOSTS = tuple(
+    part.strip()
+    for part in os.environ.get("MINIGOOGLE_ALLOWED_HOSTS", "").split(",")
+    if part.strip()
+)
 REQUEST_TIMEOUT_SECONDS = 10.0
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 
 class MiniGoogleError(Exception):
     """Raised when a MiniGoogle request cannot be completed."""
+
+
+def _traceparent(trace_id: str | None) -> str | None:
+    """Return a W3C ``traceparent`` header value for *trace_id*, if usable."""
+    if trace_id is None or len(trace_id) != 32:
+        return None
+    try:
+        int(trace_id, 16)
+    except ValueError:
+        return None
+    return f"00-{trace_id}-{trace_id[:16]}-01"
+
+
+def _headers(context: NodeContext) -> dict[str, str]:
+    """Build correlation headers so a MiniGoogle call is traceable to its run."""
+    headers = {"X-Correlation-ID": context.correlation_id}
+    traceparent = _traceparent(context.trace_id)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
+    return headers
 
 
 async def _call(
@@ -36,6 +71,7 @@ async def _call(
     method: str = "GET",
     payload: object | None = None,
     params: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> object:
     """Perform a request against MiniGoogle and return the parsed response."""
@@ -44,7 +80,11 @@ async def _call(
             transport=transport, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
         ) as client:
             response = await client.request(
-                method, f"{base_url}{path}", json=payload, params=params
+                method,
+                f"{base_url}{path}",
+                json=payload,
+                params=params,
+                headers=dict(headers) if headers else None,
             )
     except httpx.HTTPError as exc:
         raise MiniGoogleError(f"minigoogle request failed: {exc}") from None
@@ -57,18 +97,17 @@ async def _call(
 
 
 def _base_url(config: Mapping[str, object]) -> str:
-    """Resolve and validate the MiniGoogle base URL from node configuration."""
-    raw = config.get("base_url")
-    if raw is None:
-        url = DEFAULT_BASE_URL
-    elif isinstance(raw, str) and raw.strip():
-        url = raw.strip()
-    else:
-        raise ValueError("config key 'base_url' must be a non-empty string")
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
-        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
-    return url.rstrip("/")
+    """Resolve and validate the MiniGoogle base URL from node configuration.
+
+    Node configuration is written by workflow authors, so an unchecked
+    ``base_url`` would turn these nodes into a general-purpose fetcher able to
+    read internal HTTP endpoints — bypassing the SSRF guard the platform
+    applies to ``core.http.request``. Only the operator's own endpoint,
+    operator-declared hosts, and public addresses are reachable.
+    """
+    return resolve_endpoint(
+        config.get("base_url"), default=DEFAULT_BASE_URL, allowed_hosts=ALLOWED_HOSTS
+    )
 
 
 def _positive_int(config: Mapping[str, object], key: str, default: int) -> int:
@@ -105,6 +144,8 @@ class SearchNode(BaseNode):
                 "description": "Results per page (default 10).",
             },
         },
+        # Queries the index; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -123,6 +164,7 @@ class SearchNode(BaseNode):
                 path="/api/v1/search",
                 method="POST",
                 payload={"query": query, "page": page, "pageSize": page_size},
+                headers=_headers(context),
                 transport=self._transport,
             )
         except (ValueError, MiniGoogleError) as exc:
@@ -158,6 +200,8 @@ class SuggestNode(BaseNode):
                 "http://127.0.0.1:8080).",
             },
         },
+        # Queries the index; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -173,6 +217,7 @@ class SuggestNode(BaseNode):
                 base_url=url,
                 path="/api/v1/suggest",
                 params={"q": prefix},
+                headers=_headers(context),
                 transport=self._transport,
             )
         except (ValueError, MiniGoogleError) as exc:
@@ -205,6 +250,8 @@ class StatsNode(BaseNode):
                 "http://127.0.0.1:8080).",
             },
         },
+        # Reads counters; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -213,7 +260,12 @@ class StatsNode(BaseNode):
     async def run(self, context: NodeContext) -> NodeResult:
         try:
             url = _base_url(context.config)
-            data = await _call(base_url=url, path="/api/v1/stats", transport=self._transport)
+            data = await _call(
+                base_url=url,
+                path="/api/v1/stats",
+                headers=_headers(context),
+                transport=self._transport,
+            )
         except (ValueError, MiniGoogleError) as exc:
             return NodeResult.failure(str(exc))
         if not isinstance(data, Mapping):
@@ -247,6 +299,9 @@ class CrawlNode(BaseNode):
                 "http://127.0.0.1:8080).",
             },
         },
+        # Re-crawling the same URL re-indexes the same
+        # document rather than creating a second one.
+        effect=NodeEffect.IDEMPOTENT,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -263,6 +318,7 @@ class CrawlNode(BaseNode):
                 path="/api/v1/crawl",
                 method="POST",
                 payload={"url": target},
+                headers=_headers(context),
                 transport=self._transport,
             )
         except (ValueError, MiniGoogleError) as exc:

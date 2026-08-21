@@ -1,17 +1,32 @@
 """Out-of-process plugin runtime entry point.
 
 Spawned by :class:`~flowforge.infrastructure.plugins.process_host.ProcessPluginHost`
-as ``python -m flowforge.infrastructure.plugins.process_plugin``, this module
-runs inside a dedicated operating-system process. It speaks the plugin
-protocol over stdio (newline-delimited JSON) using the same transport and RPC
-server the in-process runtime uses, and dispatches requests to the same
-entry-point node runners
-(:class:`~flowforge.infrastructure.registry.EntryPointNodeRegistry`).
+as::
 
-The runtime is generic: it loads every installed ``flowforge.nodes`` entry
-point, serves all of them, and reports a synthesized
-:class:`~flowforge_contracts.capability.CapabilityManifest` during the
-``initialize`` handshake.
+    python -m flowforge.infrastructure.plugins.process_plugin \\
+        --distribution <installed-distribution> --capability <capability-id>
+
+this module runs inside a dedicated operating-system process. It speaks the
+plugin protocol over stdio (newline-delimited JSON) using the same transport
+and RPC server the in-process runtime uses.
+
+Isolation
+---------
+
+The runtime is **not** generic. It serves exactly one capability of exactly one
+installed distribution, resolved through
+:func:`~flowforge.infrastructure.plugins.isolation.load_capability_runtime`:
+
+* only entry points published by ``--distribution`` are loaded, so unrelated
+  plugins installed in the same environment are never imported or exposed;
+* only node types the resolved capability manifest declares are served, so
+  ``execute`` answers ``CAPABILITY_NOT_FOUND`` for anything else;
+* a manifest that declares a node the distribution does not implement aborts
+  startup with a non-zero exit, so the divergence is a bounded start failure
+  rather than a runtime surprise.
+
+The ``initialize`` handshake reports the plugin's *own* manifest, so the host
+can reconcile what it discovered against what the process actually provides.
 
 Stdio notes
 -----------
@@ -33,37 +48,44 @@ corrupting the protocol. The transport writes through the private descriptor;
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
 import sys
 import threading
 from typing import TYPE_CHECKING
-from uuid import UUID, uuid4
 
+from flowforge.infrastructure.plugins.isolation import (
+    PluginIsolationError,
+    load_capability_runtime,
+)
+from flowforge.infrastructure.plugins.node_context import build_node_context, to_execute_result
 from flowforge.infrastructure.protocol.server import RpcRequestError, RpcServer
 from flowforge.infrastructure.protocol.transport import MessageTransport
-from flowforge.infrastructure.registry import EntryPointNodeRegistry
-from flowforge_contracts.capability import CapabilityManifest, NodeContract, RuntimeKind
 from flowforge_contracts.protocol import (
     MAX_MESSAGE_SIZE_BYTES,
     PROTOCOL_VERSION,
+    RUNTIME_FEATURES,
+    CancelRequest,
+    CancelResult,
     ErrorCode,
     ExecuteRequest,
     ExecuteResult,
-    ExecutionStatus,
     HandshakeResult,
     ProtocolCapabilities,
     RpcMethod,
     ValidateRequest,
     ValidateResult,
+    is_protocol_compatible,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from flowforge.application.ports import NodeRegistry, NodeRunner
-    from flowforge_sdk import NodeContext, NodeResult
+    from flowforge_contracts.capability import CapabilityManifest
+    from flowforge_sdk import NodeResult
 
 logger = logging.getLogger(__name__)
 
@@ -196,41 +218,24 @@ def connect_stdio(
     return reader, _StdioWriter(loop, write_fd)
 
 
-def _build_context(request: ExecuteRequest) -> NodeContext:
-    from flowforge_sdk import NodeContext
-
-    return NodeContext(
-        workflow_id=_to_uuid(request.trace_id) or uuid4(),
-        execution_id=_to_uuid(request.execution_id) or uuid4(),
-        node_id=request.node_type,
-        node_name=request.node_type,
-        attempt=1,
-        config=request.config,
-        inputs=request.inputs,
-        credentials=request.credentials,
-    )
-
-
-def _to_uuid(value: str | None) -> UUID | None:
-    if value is None:
-        return None
-    try:
-        return UUID(value)
-    except ValueError:
-        return None
-
-
 class PluginRuntimeHandler:
-    """Serves the plugin protocol from a node registry.
+    """Serves the plugin protocol for exactly one capability.
 
-    Mirrors
-    :class:`~flowforge.infrastructure.plugins.inprocess.InProcessPluginHost`
-    request handling: ``execute`` builds an SDK :class:`NodeContext`, runs the
-    resolved runner, and translates the outcome back to a protocol result.
+    The handler owns a capability manifest and a registry scoped to that
+    manifest's node types. It reports the manifest verbatim during
+    ``initialize`` — never a synthesized one — so the host can reconcile what
+    it discovered against what this process actually provides, and it refuses
+    to execute any node type the manifest does not declare.
+
+    Args:
+        manifest: The capability this process serves.
+        registry: Registry scoped to *manifest*'s node types.
     """
 
-    def __init__(self, registry: NodeRegistry) -> None:
+    def __init__(self, manifest: CapabilityManifest, registry: NodeRegistry) -> None:
+        self._manifest = manifest
         self._registry = registry
+        self._executions: dict[str, set[asyncio.Task[object]]] = {}
 
     async def handle(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
         if method == RpcMethod.INITIALIZE.value:
@@ -245,35 +250,31 @@ class PluginRuntimeHandler:
                 valid=request.node_type in self._registry,
             ).to_mapping()
         if method == RpcMethod.CANCEL.value:
-            return {}
+            return self._cancel(CancelRequest.from_mapping(params)).to_mapping()
         if method == RpcMethod.HEARTBEAT.value:
             return {}
         if method == RpcMethod.SHUTDOWN.value:
+            self._cancel_all()
             return {}
         raise KeyError(method)
 
     def _initialize(self, params: Mapping[str, object]) -> Mapping[str, object]:
         version = params.get("protocol_version")
-        if version != PROTOCOL_VERSION:
+        if not isinstance(version, str) or not is_protocol_compatible(
+            version, minimum=self._manifest.min_protocol_version
+        ):
             raise RpcRequestError(
                 ErrorCode.UNSUPPORTED_VERSION.value,
-                f"unsupported protocol version {version!r}",
+                f"unsupported protocol version {version!r}; capability "
+                f"{self._manifest.id!r} requires >= "
+                f"{self._manifest.min_protocol_version} (runtime speaks {PROTOCOL_VERSION})",
             )
         return HandshakeResult(
-            capabilities=ProtocolCapabilities(),
-            manifest=self._manifest(),
+            capabilities=ProtocolCapabilities(
+                protocol_version=PROTOCOL_VERSION, features=RUNTIME_FEATURES
+            ),
+            manifest=self._manifest,
         ).to_mapping()
-
-    def _manifest(self) -> CapabilityManifest:
-        contracts = tuple(NodeContract.from_manifest(item) for item in self._registry.list())
-        return CapabilityManifest(
-            id="flowforge.process",
-            namespace="flowforge.process",
-            display_name="FlowOS process plugin runtime",
-            version="0.1.0",
-            supported_runtime=RuntimeKind.PROCESS,
-            nodes=contracts,
-        )
 
     async def _execute(self, request: ExecuteRequest) -> ExecuteResult:
         try:
@@ -281,39 +282,52 @@ class PluginRuntimeHandler:
         except KeyError:
             raise RpcRequestError(
                 ErrorCode.CAPABILITY_NOT_FOUND.value,
-                f"capability {request.node_type!r} is not provided by this plugin",
+                f"node type {request.node_type!r} is not provided by capability "
+                f"{self._manifest.id!r}",
             ) from None
-        context = _build_context(request)
-        result: NodeResult = await runner.run(context)
-        execution_id = request.execution_id or str(context.execution_id)
-        if result.succeeded:
-            return ExecuteResult(
-                execution_id=execution_id,
-                status=ExecutionStatus.COMPLETED,
-                sync=True,
-                outputs=result.outputs,
-            )
-        return ExecuteResult(
-            execution_id=execution_id,
-            status=ExecutionStatus.FAILED,
-            sync=True,
-            outputs={},
-            error_code=ErrorCode.INTERNAL,
-            error=result.error,
-        )
+        context = build_node_context(request)
+        task = asyncio.current_task()
+        assert task is not None
+        active = self._executions.setdefault(request.execution_id, set())
+        active.add(task)
+        try:
+            result: NodeResult = await runner.run(context)
+        except asyncio.CancelledError:
+            raise RpcRequestError(
+                ErrorCode.CANCELLED.value,
+                f"execution {request.execution_id} was cancelled",
+            ) from None
+        finally:
+            active.discard(task)
+            if not active:
+                self._executions.pop(request.execution_id, None)
+        return to_execute_result(request, context, result)
+
+    def _cancel(self, request: CancelRequest) -> CancelResult:
+        """Cancel every in-flight node request for one workflow execution."""
+        for task in tuple(self._executions.get(request.execution_id, ())):
+            task.cancel()
+        return CancelResult(execution_id=request.execution_id)
+
+    def _cancel_all(self) -> None:
+        """Cancel all in-flight work during runtime shutdown."""
+        for tasks in tuple(self._executions.values()):
+            for task in tuple(tasks):
+                task.cancel()
 
 
 async def serve(
     *,
     read_fd: int = 0,
     write_fd: int = 1,
-    registry: NodeRegistry | None = None,
+    manifest: CapabilityManifest,
+    registry: NodeRegistry,
 ) -> None:
     """Serve host requests over stdio until the host closes the transport."""
     loop = asyncio.get_running_loop()
     reader, writer = connect_stdio(loop, read_fd=read_fd, write_fd=write_fd)
     transport = MessageTransport(reader, writer, name="process-plugin")
-    handler = PluginRuntimeHandler(registry=registry or EntryPointNodeRegistry())
+    handler = PluginRuntimeHandler(manifest, registry)
     server = RpcServer(transport, handler, name="process-plugin")
     try:
         await server.serve()
@@ -321,18 +335,58 @@ async def serve(
         await transport.aclose()
 
 
-def main() -> None:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse the runtime's command line.
+
+    Both arguments are required: a plugin process without an explicit identity
+    would have to guess what to serve, and guessing is exactly the isolation
+    failure this runtime exists to prevent.
+    """
+    parser = argparse.ArgumentParser(
+        prog="flowforge-process-plugin",
+        description="Serve one FlowOS capability of one installed distribution over stdio.",
+    )
+    parser.add_argument(
+        "--distribution",
+        required=True,
+        help="Name of the installed distribution that publishes the capability.",
+    )
+    parser.add_argument(
+        "--capability",
+        required=True,
+        help="Dotted id of the capability to serve.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``python -m flowforge.infrastructure.plugins.process_plugin``.
 
     Keeps stdout protocol-only: the protocol pipe is duplicated onto a private
     descriptor and file descriptor 1 is repointed at stderr, so any stray
     output written to stdout by the runtime, plugin imports, or third-party
     libraries reaches the host's diagnostics stream rather than the RPC pipe.
+
+    Returns the process exit code: ``0`` on a clean shutdown, ``2`` when the
+    requested capability cannot be loaded, so a mis-declared plugin fails
+    startup instead of serving nothing.
     """
     logging.basicConfig(
         stream=sys.stderr,
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = parse_args(argv)
+    try:
+        runtime = load_capability_runtime(args.distribution, args.capability)
+    except PluginIsolationError as exc:
+        logger.error("plugin runtime failed to start: %s", exc)
+        return 2
+    logger.info(
+        "serving capability %s from %s (%d node type(s))",
+        runtime.manifest.id,
+        args.distribution,
+        len(runtime.manifest.nodes),
     )
     protocol_fd = os.dup(1)
     try:
@@ -341,11 +395,18 @@ def main() -> None:
         os.close(protocol_fd)
         protocol_fd = 1
     try:
-        asyncio.run(serve(write_fd=protocol_fd))
+        asyncio.run(
+            serve(
+                write_fd=protocol_fd,
+                manifest=runtime.manifest,
+                registry=runtime.registry,
+            )
+        )
     finally:
         if protocol_fd != 1:
             os.close(protocol_fd)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

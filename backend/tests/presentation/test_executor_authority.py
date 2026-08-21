@@ -18,17 +18,24 @@ from httpx import ASGITransport, AsyncClient
 
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.executor import WorkflowExecutor
+from flowforge.application.ports import PluginPackage
 from flowforge.domain.execution import ErrorKind, ExecutionStatus, NodeStatus
 from flowforge.domain.identity import Role
 from flowforge.domain.ids import ExecutionId, NodeId, PluginId, WorkflowId
+from flowforge.domain.plugin import PluginStatus
 from flowforge.domain.workflow import Node, Workflow
-from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
+from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost, RuntimeLoader
+from flowforge.infrastructure.plugins.isolation import (
+    CapabilityNodeRegistry,
+    CapabilityRuntime,
+    capability_distributions,
+)
 from flowforge.infrastructure.plugins.process_host import ProcessPluginHost
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.security import Argon2PasswordHasher
 from flowforge.presentation.main import create_app
-from flowforge_contracts.capability import CapabilityManifest, NodeContract
+from flowforge_contracts.capability import CapabilityManifest, NodeContract, RuntimeKind
 from flowforge_contracts.protocol import HandshakeResult, ProtocolCapabilities
 from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 
@@ -37,6 +44,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fastapi import FastAPI
+
+
+#: Distribution name of the fabricated plugin used by the subprocess tests.
+PROCESS_DISTRIBUTION = "flowforge-fake-plugin"
 
 
 def _manifest(capability_id: str, node_type: str) -> CapabilityManifest:
@@ -49,26 +60,30 @@ def _manifest(capability_id: str, node_type: str) -> CapabilityManifest:
     )
 
 
-class _FakeDiscovery:
-    def __init__(self, manifests: Sequence[CapabilityManifest] = ()) -> None:
-        self._manifests = manifests
+def _package(
+    manifest: CapabilityManifest, distribution: str = PROCESS_DISTRIBUTION
+) -> PluginPackage:
+    return PluginPackage(distribution=distribution, manifest=manifest)
 
-    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
-        return self._manifests
+
+class _FakeDiscovery:
+    def __init__(self, packages: Sequence[PluginPackage] = ()) -> None:
+        self._packages = packages
+
+    async def discover(self, directories: Sequence[str]) -> Sequence[PluginPackage]:
+        return self._packages
 
 
 class _FakeHost:
     def __init__(self, *, fail_on_start: set[str] | None = None) -> None:
         self.fail_on_start = fail_on_start or set()
 
-    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
-        if manifest.id in self.fail_on_start:
-            raise OSError(f"cannot start {manifest.id}")
+    async def start(self, plugin_id: PluginId, package: PluginPackage) -> None:
+        if package.capability_id in self.fail_on_start:
+            raise OSError(f"cannot start {package.capability_id}")
 
-    async def initialize(
-        self, plugin_id: PluginId, manifest: CapabilityManifest
-    ) -> HandshakeResult:
-        return HandshakeResult(capabilities=ProtocolCapabilities(), manifest=manifest)
+    async def initialize(self, plugin_id: PluginId, package: PluginPackage) -> HandshakeResult:
+        return HandshakeResult(capabilities=ProtocolCapabilities(), manifest=package.manifest)
 
     async def shutdown(self, plugin_id: PluginId) -> None:
         return None
@@ -85,22 +100,16 @@ class _EchoNode(BaseNode):
         return NodeResult.success({"echoed": True})
 
 
-class _SingleNodeRegistry:
-    """A NodeRegistry exposing exactly one SDK node runner."""
+def _static_loader(manifest: CapabilityManifest, runner: BaseNode) -> RuntimeLoader:
+    """An in-process runtime loader serving one node without touching packaging."""
 
-    def __init__(self, runner: BaseNode) -> None:
-        self._runner = runner
+    def _load(distribution: str, capability_id: str) -> CapabilityRuntime:
+        return CapabilityRuntime(
+            manifest=manifest,
+            registry=CapabilityNodeRegistry(manifest, {runner.manifest.node_type: runner}),
+        )
 
-    def get(self, node_type: str) -> BaseNode:
-        if node_type != self._runner.manifest.node_type:
-            raise KeyError(node_type)
-        return self._runner
-
-    def __contains__(self, node_type: object) -> bool:
-        return node_type == self._runner.manifest.node_type
-
-    def list(self) -> list[NodeManifest]:
-        return [self._runner.manifest]
+    return _load
 
 
 def _workflow(node_type: str, *, name: str = "wf") -> Workflow:
@@ -146,15 +155,52 @@ def test_default_app_uses_capability_registry_as_authority() -> None:
     assert "core.http.request" in app.state.registry
 
 
-def test_capability_registry_has_parity_with_entry_point_discovery() -> None:
+def test_capability_owned_nodes_are_not_bound_before_their_plugin_starts() -> None:
+    """Composition time binds only the simple entry-point nodes.
+
+    A node type owned by a capability plugin belongs to the plugin lifecycle:
+    it becomes executable when its plugin is discovered, validated, and
+    started — never before. Binding it eagerly would make a plugin that fails
+    to start silently executable through the unisolated entry-point path.
+    """
     app = create_app(hasher=_hasher())
-    entry_point = EntryPointNodeRegistry()
+    capability_owned = capability_distributions()
+    assert capability_owned, "the workspace installs capability plugins"
 
-    entry_point_types = {manifest.node_type for manifest in entry_point.list()}
-    authoritative_types = {manifest.node_type for manifest in app.state.registry.list()}
+    bound = {manifest.node_type for manifest in app.state.registry.list()}
+    plain_nodes = {
+        manifest.node_type
+        for manifest in EntryPointNodeRegistry(exclude_distributions=capability_owned).list()
+    }
 
-    assert authoritative_types == entry_point_types
-    assert "core.noop" in authoritative_types
+    assert bound == plain_nodes
+    assert "core.noop" in bound
+    assert "notifly.send" not in bound
+
+
+@pytest.mark.asyncio
+async def test_capability_plugin_nodes_become_available_during_the_lifespan() -> None:
+    """The installed example plugins are discovered and bound for real."""
+    app = create_app(hasher=_hasher())
+
+    async with app.router.lifespan_context(app):
+        bound = {manifest.node_type for manifest in app.state.registry.list()}
+        assert "core.noop" in bound
+        assert {"notifly.send", "mini.google.search", "pulse.publish"} <= bound
+
+    statuses = {state.capability_id: state.status for state in app.state.plugins.plugins}
+    assert statuses["notifly"] is PluginStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_every_node_type_resolves_to_exactly_one_provider() -> None:
+    """Global node-type uniqueness across built-ins and every started plugin."""
+    app = create_app(hasher=_hasher())
+
+    async with app.router.lifespan_context(app):
+        node_types = [manifest.node_type for manifest in app.state.registry.list()]
+        assert len(node_types) == len(set(node_types))
+        assert node_types == sorted(node_types)
 
 
 @pytest.mark.asyncio
@@ -170,8 +216,9 @@ async def test_core_node_executes_through_authoritative_registry() -> None:
 
 @pytest.mark.asyncio
 async def test_plugin_node_executes_in_process_through_capability_registry() -> None:
-    host = InProcessPluginHost(_SingleNodeRegistry(_EchoNode()))
-    discovery = _FakeDiscovery([_manifest("acme.echo", "acme.echo.reply")])
+    echo_manifest = _manifest("acme.echo", "acme.echo.reply")
+    host = InProcessPluginHost(_static_loader(echo_manifest, _EchoNode()))
+    discovery = _FakeDiscovery([_package(_manifest("acme.echo", "acme.echo.reply"))])
     app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
 
     async with app.router.lifespan_context(app):
@@ -186,7 +233,7 @@ async def test_plugin_node_executes_in_process_through_capability_registry() -> 
 
 @pytest.mark.asyncio
 async def test_nodes_endpoint_reflects_authoritative_registry() -> None:
-    discovery = _FakeDiscovery([_manifest("acme.dummy", "acme.dummy.thing")])
+    discovery = _FakeDiscovery([_package(_manifest("acme.dummy", "acme.dummy.thing"))])
     app = create_app(plugin_discovery=discovery, plugin_host=_FakeHost(), hasher=_hasher())
 
     async with app.router.lifespan_context(app):
@@ -221,7 +268,7 @@ async def test_missing_node_fails_execution_as_configuration_error() -> None:
 
 @pytest.mark.asyncio
 async def test_unavailable_plugin_node_is_not_executable() -> None:
-    discovery = _FakeDiscovery([_manifest("acme.dummy", "acme.dummy.thing")])
+    discovery = _FakeDiscovery([_package(_manifest("acme.dummy", "acme.dummy.thing"))])
     host = _FakeHost(fail_on_start={"acme.dummy"})
     app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
 
@@ -253,6 +300,18 @@ async def test_executor_accepts_capability_registry_as_plain_node_registry() -> 
 _PROCESS_INTEGRATION_MODULE = """
 from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 
+MANIFEST = {
+    "id": "acme",
+    "namespace": "acme",
+    "display_name": "Acme",
+    "version": "1.0.0",
+    "supported_runtime": "process",
+    "nodes": [
+        {"node_type": "acme.integ", "display_name": "Integ"},
+        {"node_type": "acme.fail.node", "display_name": "FailNode"},
+    ],
+}
+
 
 class IntegNode(BaseNode):
     manifest = NodeManifest(node_type="acme.integ", display_name="Integ")
@@ -278,6 +337,7 @@ def _install_process_dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         encoding="utf-8",
     )
     (dist / "entry_points.txt").write_text(
+        "[flowforge.capabilities]\nacme = pluginnodes:MANIFEST\n\n"
         "[flowforge.nodes]\ninteg = pluginnodes:IntegNode\nintegfail = pluginnodes:FailNode\n",
         encoding="utf-8",
     )
@@ -288,6 +348,25 @@ def _install_process_dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     )
 
 
+def _process_manifest() -> CapabilityManifest:
+    """The manifest the fabricated process distribution publishes, verbatim.
+
+    The host binds what it discovered and the handshake must agree exactly, so
+    this mirrors ``MANIFEST`` in ``_PROCESS_INTEGRATION_MODULE``.
+    """
+    return CapabilityManifest(
+        id="acme",
+        namespace="acme",
+        display_name="Acme",
+        version="1.0.0",
+        supported_runtime=RuntimeKind.PROCESS,
+        nodes=(
+            NodeContract(node_type="acme.integ", display_name="Integ"),
+            NodeContract(node_type="acme.fail.node", display_name="FailNode"),
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_process_plugin_executes_workflow_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -295,9 +374,7 @@ async def test_process_plugin_executes_workflow_end_to_end(
     """Lifecycle → registry → executor → host → real subprocess → workflow success."""
     _install_process_dist(tmp_path, monkeypatch)
     host = ProcessPluginHost()
-    discovery = _FakeDiscovery(
-        [_manifest("acme", "acme.integ"), _manifest("acme.fail", "acme.integfail")]
-    )
+    discovery = _FakeDiscovery([_package(_process_manifest())])
     app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
 
     async with app.router.lifespan_context(app):
@@ -317,9 +394,7 @@ async def test_process_plugin_failure_fails_workflow_as_runtime_error(
     """A failing process-plugin node surfaces as a RUNTIME workflow error."""
     _install_process_dist(tmp_path, monkeypatch)
     host = ProcessPluginHost()
-    discovery = _FakeDiscovery(
-        [_manifest("acme", "acme.integ"), _manifest("acme.fail", "acme.fail.node")]
-    )
+    discovery = _FakeDiscovery([_package(_process_manifest())])
     app = create_app(plugin_discovery=discovery, plugin_host=host, hasher=_hasher())
 
     async with app.router.lifespan_context(app):

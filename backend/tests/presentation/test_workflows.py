@@ -36,7 +36,14 @@ async def test_create_workflow_returns_201_with_snapshot(
     assert payload["name"] == "demo"
     assert payload["version"] == 1
     assert payload["nodes"] == [
-        {"id": "a", "node_type": "core.noop", "name": "start", "config": {}}
+        {
+            "id": "a",
+            "node_type": "core.noop",
+            "name": "start",
+            "config": {},
+            "join_policy": "all",
+            "join_threshold": None,
+        }
     ]
     assert payload["edges"] == []
 
@@ -170,6 +177,7 @@ async def test_update_workflow_bumps_version(
                 {"id": "b", "node_type": "core.noop", "name": "finish"},
             ],
             "edges": [{"id": "ab", "source": "a", "target": "b"}],
+            "expected_version": 1,
         },
         headers=auth_headers,
     )
@@ -193,7 +201,7 @@ async def test_update_persists_and_is_returned_by_list(
     workflow_id = created["id"]
     await client.put(
         f"/workflows/{workflow_id}",
-        json=_workflow_body(name="renamed"),
+        json={**_workflow_body(name="renamed"), "expected_version": 1},
         headers=auth_headers,
     )
 
@@ -211,7 +219,7 @@ async def test_update_unknown_workflow_returns_404(
 
     response = await client.put(
         f"/workflows/{uuid4()}",
-        json=_workflow_body(),
+        json={**_workflow_body(), "expected_version": 1},
         headers=auth_headers,
     )
 
@@ -238,6 +246,7 @@ async def test_update_rejects_invalid_definition(
                 {"id": "ab", "source": "a", "target": "b"},
                 {"id": "ba", "source": "b", "target": "a"},
             ],
+            "expected_version": 1,
         },
         headers=auth_headers,
     )
@@ -245,6 +254,161 @@ async def test_update_rejects_invalid_definition(
     assert response.status_code == 422
     codes = {issue["code"] for issue in response.json()["detail"]}
     assert "cycle" in codes
+
+
+async def test_update_rejects_stale_expected_version_without_overwriting(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    created = (await client.post("/workflows", json=_workflow_body(), headers=auth_headers)).json()
+    workflow_id = created["id"]
+    first = await client.put(
+        f"/workflows/{workflow_id}",
+        json={**_workflow_body(name="winner"), "expected_version": 1},
+        headers=auth_headers,
+    )
+
+    stale = await client.put(
+        f"/workflows/{workflow_id}",
+        json={**_workflow_body(name="stale"), "expected_version": 1},
+        headers=auth_headers,
+    )
+
+    assert first.status_code == 200
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == {
+        "code": "version_mismatch",
+        "message": "workflow version changed: expected 1, current version is 2",
+        "expected_version": 1,
+        "actual_version": 2,
+    }
+    stored = (await client.get(f"/workflows/{workflow_id}", headers=auth_headers)).json()
+    assert stored["name"] == "winner"
+    assert stored["version"] == 2
+
+
+async def test_create_rejects_unregistered_node_before_persistence(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+
+    response = await client.post(
+        "/workflows",
+        json={
+            "name": "unknown",
+            "nodes": [{"id": "a", "node_type": "missing.node", "name": "missing"}],
+            "edges": [],
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    assert [issue["code"] for issue in response.json()["detail"]] == ["unknown_node_type"]
+    assert await app.state.workflows.list() == ()
+
+
+async def test_create_validates_node_config_against_registry_schema(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+
+    response = await client.post(
+        "/workflows",
+        json={
+            "name": "bad config",
+            "nodes": [
+                {
+                    "id": "delay",
+                    "node_type": "core.delay",
+                    "name": "delay",
+                    "config": {"seconds": "soon"},
+                }
+            ],
+            "edges": [],
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    assert {issue["code"] for issue in response.json()["detail"]} == {"invalid_node_config"}
+
+
+async def test_create_validates_conditions_and_named_edge_keys(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+
+    response = await client.post(
+        "/workflows",
+        json={
+            "name": "bad edge contract",
+            "nodes": [
+                {"id": "source", "node_type": "core.constant", "name": "source"},
+                {"id": "target", "node_type": "core.condition", "name": "target"},
+            ],
+            "edges": [
+                {
+                    "id": "edge",
+                    "source": "source",
+                    "target": "target",
+                    "condition": "output.value +",
+                    "data_key": "missing",
+                    "input_key": "missing",
+                }
+            ],
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    assert {issue["code"] for issue in response.json()["detail"]} == {
+        "invalid_condition",
+        "invalid_data_key",
+        "invalid_input_key",
+    }
+
+
+async def test_create_rejects_overlapping_loop_regions_before_persistence(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+
+    response = await client.post(
+        "/workflows",
+        json={
+            "name": "overlapping loops",
+            "nodes": [
+                {"id": node_id, "node_type": "core.noop", "name": node_id}
+                for node_id in ("a", "b", "c")
+            ],
+            "edges": [
+                {"id": "ab", "source": "a", "target": "b"},
+                {"id": "bc", "source": "b", "target": "c"},
+                {
+                    "id": "ca",
+                    "source": "c",
+                    "target": "a",
+                    "loop": {"max_iterations": 3},
+                },
+                {
+                    "id": "ba",
+                    "source": "b",
+                    "target": "a",
+                    "loop": {"max_iterations": 2},
+                },
+            ],
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    assert "overlapping_loop" in {issue["code"] for issue in response.json()["detail"]}
+    assert await app.state.workflows.list() == ()
 
 
 async def test_viewer_cannot_update_workflow(api: tuple[FastAPI, AsyncClient]) -> None:
@@ -266,7 +430,7 @@ async def test_viewer_cannot_update_workflow(api: tuple[FastAPI, AsyncClient]) -
 
     response = await client.put(
         f"/workflows/{created['id']}",
-        json=_workflow_body(name="renamed"),
+        json={**_workflow_body(name="renamed"), "expected_version": 1},
         headers=viewer_headers,
     )
 

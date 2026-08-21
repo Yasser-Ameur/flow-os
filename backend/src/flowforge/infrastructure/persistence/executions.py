@@ -9,14 +9,18 @@ latest snapshot per execution.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
+from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import select
 
+from flowforge.application.events import StoredEventRecords
 from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionState, ExecutionStatus
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.infrastructure.db import ensure_utc
-from flowforge.infrastructure.models import ExecutionRow
+from flowforge.infrastructure.models import ExecutionEventHistoryRow, ExecutionRow
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -50,11 +54,28 @@ def _deserialize_state(row: ExecutionRow) -> ExecutionState:
     return ExecutionState(
         execution_id=ExecutionId(row.execution_id),
         workflow_id=WorkflowId(row.workflow_id),
+        workflow_version=row.workflow_version,
+        workflow_snapshot=row.workflow_snapshot or {},
+        schedule_sequence=row.schedule_sequence,
         status=ExecutionStatus(row.status),
         started_at=ensure_utc(row.started_at),
         finished_at=ensure_utc(row.finished_at) if row.finished_at is not None else None,
         error=_deserialize_error(row.error),
     )
+
+
+def _json_safe(value: object) -> object:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def _snapshot_json(state: ExecutionState) -> dict[str, object]:
+    return {str(key): _json_safe(value) for key, value in state.workflow_snapshot.items()}
 
 
 class SqlExecutionRepository:
@@ -67,6 +88,7 @@ class SqlExecutionRepository:
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
+        self._event_history_lock = asyncio.Lock()
 
     async def save(self, state: ExecutionState) -> None:
         """Upsert ``state`` as the latest snapshot for its execution."""
@@ -77,6 +99,9 @@ class SqlExecutionRepository:
                     ExecutionRow(
                         execution_id=state.execution_id,
                         workflow_id=state.workflow_id,
+                        workflow_version=state.workflow_version,
+                        workflow_snapshot=_snapshot_json(state) or None,
+                        schedule_sequence=state.schedule_sequence,
                         status=state.status.value,
                         started_at=state.started_at,
                         finished_at=state.finished_at,
@@ -84,7 +109,36 @@ class SqlExecutionRepository:
                     )
                 )
             else:
-                row.workflow_id = state.workflow_id
+                if row.workflow_id != state.workflow_id:
+                    raise ValueError(
+                        f"execution {state.execution_id} workflow identity is immutable"
+                    )
+                if (
+                    row.workflow_version is not None
+                    and state.workflow_version is not None
+                    and row.workflow_version != state.workflow_version
+                ):
+                    raise ValueError(
+                        f"execution {state.execution_id} workflow version is immutable"
+                    )
+                snapshot = _snapshot_json(state)
+                if (
+                    row.workflow_snapshot is not None
+                    and snapshot
+                    and row.workflow_snapshot != snapshot
+                ):
+                    raise ValueError(
+                        f"execution {state.execution_id} workflow snapshot is immutable"
+                    )
+                if state.schedule_sequence < row.schedule_sequence:
+                    raise ValueError(
+                        f"execution {state.execution_id} schedule_sequence cannot move backwards"
+                    )
+                if row.workflow_version is None:
+                    row.workflow_version = state.workflow_version
+                if row.workflow_snapshot is None and snapshot:
+                    row.workflow_snapshot = snapshot
+                row.schedule_sequence = state.schedule_sequence
                 row.status = state.status.value
                 row.started_at = state.started_at
                 row.finished_at = state.finished_at
@@ -109,3 +163,44 @@ class SqlExecutionRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_state(row) for row in rows)
+
+    async def append_event_record(
+        self,
+        execution_id: ExecutionId,
+        record: Mapping[str, object],
+        *,
+        limit: int,
+    ) -> None:
+        """Append a JSON-safe event record and atomically prune old entries."""
+        if limit <= 0:
+            raise ValueError("event history limit must be positive")
+        # Event publication may fan out concurrently across ready nodes. The
+        # lock prevents read-modify-write loss within this API process; the
+        # row remains the durable restart boundary.
+        async with self._event_history_lock, self._session_factory() as session:
+            row = await session.get(ExecutionEventHistoryRow, execution_id)
+            if row is None:
+                row = ExecutionEventHistoryRow(
+                    execution_id=execution_id,
+                    events=[],
+                    dropped=0,
+                )
+                session.add(row)
+            records = [*row.events, deepcopy(dict(record))]
+            overflow = max(0, len(records) - limit)
+            if overflow:
+                records = records[overflow:]
+                row.dropped += overflow
+            row.events = records
+            await session.commit()
+
+    async def load_event_records(self, execution_id: ExecutionId) -> StoredEventRecords:
+        """Load retained event records and cumulative truncation metadata."""
+        async with self._session_factory() as session:
+            row = await session.get(ExecutionEventHistoryRow, execution_id)
+        if row is None:
+            return StoredEventRecords()
+        return StoredEventRecords(
+            records=tuple(deepcopy(record) for record in row.events),
+            dropped=row.dropped,
+        )

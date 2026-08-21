@@ -13,10 +13,22 @@ from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
 _DEFAULT_GROUP = "flowforge.nodes"
 
 
+class _FakeDistribution:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
 class _FakeEntryPoint:
-    def __init__(self, name: str, node_cls: type[BaseNode], group: str = _DEFAULT_GROUP) -> None:
+    def __init__(
+        self,
+        name: str,
+        node_cls: type[BaseNode],
+        group: str = _DEFAULT_GROUP,
+        distribution: str = "core-dist",
+    ) -> None:
         self.name = name
         self.group = group
+        self.dist = _FakeDistribution(distribution)
         self._node_cls = node_cls
 
     def load(self) -> type[BaseNode]:

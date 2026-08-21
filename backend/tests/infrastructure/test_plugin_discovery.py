@@ -16,9 +16,10 @@ if TYPE_CHECKING:
 
 
 class _FakeDistribution:
-    def __init__(self, base: Path, names: list[str]) -> None:
+    def __init__(self, base: Path, names: list[str], name: str = "fake-dist") -> None:
         self._base = base
         self._names = names
+        self.name = name
 
     @property
     def files(self) -> list[Path]:
@@ -79,9 +80,9 @@ async def test_discover_returns_manifests_under_directory(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert [manifest.id for manifest in manifests] == ["acme.one"]
+    assert [package.manifest.id for package in packages] == ["acme.one"]
 
 
 async def test_discover_skips_distributions_outside_directories(
@@ -102,9 +103,9 @@ async def test_discover_skips_distributions_outside_directories(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert manifests == []
+    assert packages == []
 
 
 async def test_discover_accepts_mapping_and_callable_forms(
@@ -129,9 +130,9 @@ async def test_discover_accepts_mapping_and_callable_forms(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert sorted(manifest.id for manifest in manifests) == ["acme.call", "acme.map"]
+    assert sorted(package.manifest.id for package in packages) == ["acme.call", "acme.map"]
 
 
 async def test_discover_accepts_object_with_to_mapping(
@@ -154,9 +155,9 @@ async def test_discover_accepts_object_with_to_mapping(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert [manifest.id for manifest in manifests] == ["acme.holder"]
+    assert [package.manifest.id for package in packages] == ["acme.holder"]
 
 
 async def test_discover_skips_invalid_and_broken_entry_points(
@@ -181,9 +182,9 @@ async def test_discover_skips_invalid_and_broken_entry_points(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert manifests == []
+    assert packages == []
 
 
 async def test_discover_skips_entry_point_without_distribution(
@@ -195,9 +196,9 @@ async def test_discover_skips_entry_point_without_distribution(
     )
     discovery = EntryPointPluginDiscovery()
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert manifests == []
+    assert packages == []
 
 
 async def test_discover_filters_by_configured_group(
@@ -216,9 +217,53 @@ async def test_discover_filters_by_configured_group(
     )
     discovery = EntryPointPluginDiscovery(group="other.group")
 
-    manifests = await discovery.discover([str(tmp_path)])
+    packages = await discovery.discover([str(tmp_path)])
 
-    assert [manifest.id for manifest in manifests] == ["acme.other"]
+    assert [package.manifest.id for package in packages] == ["acme.other"]
+
+
+async def test_discover_records_the_publishing_distribution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The distribution is the identity a host later launches the plugin by."""
+    _patch_entry_points(
+        monkeypatch,
+        [
+            _FakeEntryPoint(
+                "p1",
+                "flowforge.capabilities",
+                _manifest("acme.one"),
+                _FakeDistribution(tmp_path, ["p1/__init__.py"], name="acme-plugin"),
+            )
+        ],
+    )
+
+    packages = await EntryPointPluginDiscovery().discover([str(tmp_path)])
+
+    assert [(p.distribution, p.capability_id) for p in packages] == [("acme-plugin", "acme.one")]
+
+
+async def test_discover_without_directories_scans_every_installed_distribution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty directory list means "no restriction", not "trust nothing"."""
+    elsewhere = tmp_path.parent / "elsewhere-unrestricted"
+    elsewhere.mkdir(exist_ok=True)
+    _patch_entry_points(
+        monkeypatch,
+        [
+            _FakeEntryPoint(
+                "p1",
+                "flowforge.capabilities",
+                _manifest("acme.one"),
+                _FakeDistribution(elsewhere, ["p1/__init__.py"]),
+            )
+        ],
+    )
+
+    packages = await EntryPointPluginDiscovery().discover([])
+
+    assert [package.manifest.id for package in packages] == ["acme.one"]
 
 
 def test_capabilities_group_is_an_entry_point_group_not_a_package() -> None:

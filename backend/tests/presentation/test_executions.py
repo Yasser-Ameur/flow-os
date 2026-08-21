@@ -40,6 +40,8 @@ def _state(
     workflow_id: WorkflowId | None = None,
     status: ExecutionStatus = ExecutionStatus.SUCCEEDED,
     error: ExecutionError | None = None,
+    workflow_version: int | None = None,
+    workflow_snapshot: dict[str, object] | None = None,
 ) -> ExecutionState:
     return ExecutionState(
         execution_id=ExecutionId(uuid4()),
@@ -48,6 +50,8 @@ def _state(
         started_at=datetime.now(UTC),
         finished_at=datetime.now(UTC),
         error=error,
+        workflow_version=workflow_version,
+        workflow_snapshot=workflow_snapshot or {},
     )
 
 
@@ -107,6 +111,8 @@ async def test_get_execution_returns_snapshot(
     state = _state(
         status=ExecutionStatus.FAILED,
         error=ExecutionError(kind=ErrorKind.RUNTIME, message="boom"),
+        workflow_version=9,
+        workflow_snapshot={"name": "historical", "nodes": [{"id": "a"}]},
     )
     await executions.save(state)
 
@@ -116,6 +122,8 @@ async def test_get_execution_returns_snapshot(
     payload = response.json()
     assert payload["execution_id"] == str(state.execution_id)
     assert payload["status"] == "failed"
+    assert payload["workflow_version"] == 9
+    assert payload["workflow_snapshot"]["name"] == "historical"
     assert payload["error"]["kind"] == "runtime"
     assert payload["error"]["message"] == "boom"
 
@@ -129,6 +137,54 @@ async def test_get_unknown_execution_returns_404(
     response = await client.get(f"/executions/{uuid4()}", headers=auth_headers)
 
     assert response.status_code == 404
+
+
+async def test_cancel_execution_routes_request_to_scheduler(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PENDING)
+    await executions.save(state)
+
+    class RecordingScheduler:
+        def __init__(self) -> None:
+            self.cancelled: list[ExecutionId] = []
+
+        async def cancel(self, execution_id: ExecutionId) -> bool:
+            self.cancelled.append(execution_id)
+            return True
+
+    scheduler = RecordingScheduler()
+    app.state.scheduler = scheduler
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 202
+    assert scheduler.cancelled == [state.execution_id]
+
+
+async def test_cancel_execution_rejects_non_running_or_terminal_state(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    pending = _state(status=ExecutionStatus.PENDING)
+    finished = _state(status=ExecutionStatus.SUCCEEDED)
+    await executions.save(pending)
+    await executions.save(finished)
+
+    pending_response = await client.post(
+        f"/executions/{pending.execution_id}/cancel", headers=auth_headers
+    )
+    finished_response = await client.post(
+        f"/executions/{finished.execution_id}/cancel", headers=auth_headers
+    )
+
+    assert pending_response.status_code == 409
+    assert finished_response.status_code == 409
 
 
 async def test_workflow_executions_lists_history(

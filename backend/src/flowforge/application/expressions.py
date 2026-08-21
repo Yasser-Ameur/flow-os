@@ -100,6 +100,11 @@ def evaluate(expression: str, context: Mapping[str, object]) -> object:
     return _eval_node(_parse(expression), context)
 
 
+def validate_expression(expression: str) -> None:
+    """Parse ``expression`` without resolving its run-time references."""
+    _parse(expression)
+
+
 def satisfies(condition: str | None, context: Mapping[str, object]) -> bool:
     """Return whether ``condition`` is truthy when evaluated.
 

@@ -9,7 +9,13 @@ from uuid import uuid4
 import httpx
 
 from flowforge_sdk import NodeContext, NodeResult
-from flowos_notifly_nodes.nodes import CancelNode, PollNode, PreviewNode, SendNode
+from flowos_notifly_nodes.nodes import (
+    DEFAULT_BASE_URL,
+    CancelNode,
+    PollNode,
+    PreviewNode,
+    SendNode,
+)
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -146,8 +152,10 @@ async def test_send_auto_idempotency_and_correlation_defaults() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.read())
         assert set(payload) == {"event", "recipients"}
-        assert request.headers["Idempotency-Key"] == str(execution_id)
-        assert request.headers["X-Correlation-ID"] == str(execution_id)
+        # Per node, not per run: two send nodes in one workflow must not
+        # collide on one idempotency key.
+        assert request.headers["Idempotency-Key"] == f"{execution_id}:n1"
+        assert request.headers["X-Correlation-ID"] == f"{execution_id}:n1"
         return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
 
     result = await SendNode(transport=httpx.MockTransport(handler)).run(
@@ -168,7 +176,7 @@ async def test_send_explicit_idempotency_overrides_default() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["Idempotency-Key"] == "welcome-1"
-        assert request.headers["X-Correlation-ID"] == str(execution_id)
+        assert request.headers["X-Correlation-ID"] == f"{execution_id}:n1"
         return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
 
     result = await SendNode(transport=httpx.MockTransport(handler)).run(
@@ -189,7 +197,7 @@ async def test_send_explicit_correlation_overrides_default() -> None:
     execution_id = uuid4()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["Idempotency-Key"] == str(execution_id)
+        assert request.headers["Idempotency-Key"] == f"{execution_id}:n1"
         assert request.headers["X-Correlation-ID"] == "corr-123"
         return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
 
@@ -208,6 +216,7 @@ async def test_send_explicit_correlation_overrides_default() -> None:
 
 
 async def test_send_auto_identity_stable_across_retries() -> None:
+    """A retry must reuse the key so NotiFly replays instead of re-sending."""
     execution_id = uuid4()
     seen_keys: list[str] = []
 
@@ -232,7 +241,86 @@ async def test_send_auto_identity_stable_across_retries() -> None:
             )
         )
         assert result.succeeded
-    assert seen_keys == [str(execution_id)] * 3
+    assert seen_keys == [f"{execution_id}:n1"] * 3
+
+
+async def test_send_auto_identity_differs_between_nodes_of_one_run() -> None:
+    """Two send nodes in one workflow are two side effects, not a replay."""
+    execution_id = uuid4()
+    seen_keys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
+
+    node = SendNode(transport=httpx.MockTransport(handler))
+    for node_id in ("welcome", "receipt"):
+        result = await node.run(
+            NodeContext(
+                workflow_id=uuid4(),
+                execution_id=execution_id,
+                node_id=node_id,
+                node_name=node_id,
+                attempt=1,
+                config={
+                    "api_key": API_KEY,
+                    "event": "user_welcome",
+                    "recipients": {"email": "a@example.com"},
+                },
+            )
+        )
+        assert result.succeeded
+    assert seen_keys == [f"{execution_id}:welcome", f"{execution_id}:receipt"]
+    assert len(set(seen_keys)) == 2
+
+
+async def test_send_forwards_trace_context_as_traceparent() -> None:
+    """A real trace id travels to NotiFly as a W3C traceparent header."""
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
+
+    result = await SendNode(transport=httpx.MockTransport(handler)).run(
+        NodeContext(
+            workflow_id=uuid4(),
+            execution_id=uuid4(),
+            node_id="n1",
+            node_name="node",
+            attempt=1,
+            config={
+                "api_key": API_KEY,
+                "event": "user_welcome",
+                "recipients": {"email": "a@example.com"},
+            },
+            trace_id=trace_id,
+        )
+    )
+    assert result.succeeded
+    assert seen["traceparent"].startswith(f"00-{trace_id}-")
+
+
+async def test_send_omits_traceparent_without_a_trace() -> None:
+    """No active trace must not produce a fabricated all-zero traceparent."""
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
+
+    result = await SendNode(transport=httpx.MockTransport(handler)).run(
+        _context(
+            {
+                "api_key": API_KEY,
+                "event": "user_welcome",
+                "recipients": {"email": "a@example.com"},
+            }
+        )
+    )
+    assert result.succeeded
+    assert "traceparent" not in seen
 
 
 async def test_send_missing_event() -> None:
@@ -566,3 +654,37 @@ async def test_preview_invalid_payload() -> None:
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))
     ).run(_context({"api_key": API_KEY, "template_id": "a1b2c3d4-0000-0000-0000-000000000000"}))
     _assert_failure(result, "unexpected payload")
+
+
+async def test_base_url_may_not_target_an_undeclared_internal_host() -> None:
+    """An authenticated integration node must not become an SSRF primitive."""
+    result = await SendNode(transport=httpx.MockTransport(lambda _: httpx.Response(201))).run(
+        _context(
+            {
+                "api_key": API_KEY,
+                "event": "user_welcome",
+                "recipients": {"email": "a@example.com"},
+                "base_url": "http://169.254.169.254",
+            }
+        )
+    )
+
+    _assert_failure(result, "non-public host")
+
+
+async def test_base_url_may_target_the_operator_configured_default() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json={"notification": NOTIFICATION, "deliveries": [DELIVERY]})
+
+    result = await SendNode(transport=httpx.MockTransport(handler)).run(
+        _context(
+            {
+                "api_key": API_KEY,
+                "event": "user_welcome",
+                "recipients": {"email": "a@example.com"},
+                "base_url": DEFAULT_BASE_URL,
+            }
+        )
+    )
+
+    assert result.succeeded

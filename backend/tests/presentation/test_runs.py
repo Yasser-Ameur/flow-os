@@ -162,10 +162,28 @@ async def test_trigger_end_to_end_records_execution() -> None:
         assert state.workflow_id == workflow.id
         assert str(state.execution_id) == execution_id
         assert state.status is ExecutionStatus.SUCCEEDED
+        assert state.workflow_version == 1
+        assert state.workflow_snapshot["name"] == "wf"
+
+        edited = Workflow.create(
+            workflow_id=workflow.id,
+            name="edited-after-run",
+            version=2,
+            nodes=[Node(id=NodeId("a"), node_type="a", name="edited node")],
+            edges=[],
+        )
+        await workflows.save(edited, expected_version=1)
+
+        detail = await client.get(f"/executions/{execution_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["workflow_version"] == 1
+        assert detail.json()["workflow_snapshot"]["name"] == "wf"
+        assert detail.json()["workflow_snapshot"]["nodes"][0]["name"] == "start"
 
         history = await client.get(f"/workflows/{workflow.id}/executions", headers=headers)
         assert history.status_code == 200
         assert history.json()[0]["status"] == "succeeded"
+        assert history.json()[0]["workflow_version"] == 1
 
 
 async def test_trigger_resume_continues_failed_execution() -> None:

@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import httpx
 
+import flowos_minigoogle_nodes.nodes as nodes_module
 from flowforge_sdk import NodeContext, NodeResult
-from flowos_minigoogle_nodes.nodes import CrawlNode, SearchNode, StatsNode, SuggestNode
+from flowos_minigoogle_nodes.nodes import (
+    DEFAULT_BASE_URL,
+    CrawlNode,
+    SearchNode,
+    StatsNode,
+    SuggestNode,
+)
+
+if TYPE_CHECKING:
+    import pytest
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -220,3 +231,93 @@ async def test_crawl_missing_url() -> None:
         _context({})
     )
     _assert_failure(result, "'url'")
+
+
+async def test_search_sends_correlation_and_trace_headers() -> None:
+    """A MiniGoogle call is attributable to the exact FlowOS run and node."""
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(200, json={"results": [], "totalResults": 0})
+
+    context = NodeContext(
+        workflow_id=uuid4(),
+        execution_id=uuid4(),
+        node_id="n1",
+        node_name="node",
+        attempt=1,
+        config={"query": "python"},
+        trace_id=trace_id,
+    )
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(context)
+
+    assert result.succeeded
+    assert seen["x-correlation-id"] == context.correlation_id
+    assert seen["traceparent"].startswith(f"00-{trace_id}-")
+
+
+async def test_search_omits_traceparent_without_a_trace() -> None:
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(200, json={"results": []})
+
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(
+        _context({"query": "python"})
+    )
+
+    assert result.succeeded
+    assert "traceparent" not in seen
+
+
+async def test_base_url_may_not_target_an_undeclared_internal_host() -> None:
+    """Workflow config must not bypass the platform's outbound SSRF guard."""
+    result = await SearchNode(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    ).run(_context({"query": "python", "base_url": "http://169.254.169.254"}))
+
+    _assert_failure(result, "non-public host")
+
+
+async def test_base_url_may_target_a_public_host() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "search.example.com"
+        return httpx.Response(200, json={"results": []})
+
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(
+        _context({"query": "python", "base_url": "https://search.example.com"})
+    )
+
+    assert result.succeeded
+
+
+async def test_base_url_may_target_the_operator_configured_default() -> None:
+    """The localhost development default stays usable: the operator set it."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": []})
+
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(
+        _context({"query": "python", "base_url": DEFAULT_BASE_URL})
+    )
+
+    assert result.succeeded
+
+
+async def test_base_url_may_target_an_operator_declared_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(nodes_module, "ALLOWED_HOSTS", ("10.0.0.7",))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "10.0.0.7"
+        return httpx.Response(200, json={"results": []})
+
+    result = await SearchNode(transport=httpx.MockTransport(handler)).run(
+        _context({"query": "python", "base_url": "http://10.0.0.7:8080"})
+    )
+
+    assert result.succeeded

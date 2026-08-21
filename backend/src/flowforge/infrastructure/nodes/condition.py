@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from flowforge.application.expressions import ExpressionError, evaluate
 from flowforge.infrastructure.nodes._common import merge_inputs
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 
 class ConditionNode(BaseNode):
@@ -39,6 +39,7 @@ class ConditionNode(BaseNode):
                 ),
             }
         },
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:

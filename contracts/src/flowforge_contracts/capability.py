@@ -51,6 +51,105 @@ class RuntimeKind(StrEnum):
     REMOTE = "remote"
 
 
+class PluginPermission(StrEnum):
+    """What a plugin is allowed to reach, as opposed to what it provides.
+
+    ``nodes`` answers "what can this plugin do for me". Permissions answer the
+    separate question "what does it get to touch to do it" — and an operator
+    reviewing a third-party package needs the second answer before installing.
+
+    Kept deliberately small. This is a *declaration and review* surface, not a
+    sandbox: FlowOS cannot stop a Python plugin from opening a socket, and
+    pretending otherwise would be the false assurance this codebase avoids
+    elsewhere. Exactly one permission is enforced today —
+    :attr:`CREDENTIALS`, because the runtime is the one handing secrets over —
+    and the plugin API reports the rest as declared-but-unenforced so nobody
+    mistakes them for a boundary. A future sandboxed runtime can enforce more
+    without changing this vocabulary.
+    """
+
+    NETWORK = "network"
+    """Makes outbound network calls."""
+
+    FILESYSTEM = "filesystem"
+    """Reads or writes the local filesystem beyond its own package."""
+
+    CREDENTIALS = "credentials"
+    """Receives resolved credentials. **Enforced**: a plugin whose nodes
+    declare ``required_credentials`` without this permission is refused at
+    registration, so secrets are never handed to a package that did not ask
+    for them in its manifest."""
+
+    ENVIRONMENT = "environment"
+    """Reads process environment variables."""
+
+    SUBPROCESS = "subprocess"
+    """Spawns further processes of its own."""
+
+
+class NodeEffect(StrEnum):
+    """What a node does to the outside world, and how it may be retried.
+
+    Mirrors ``flowforge_sdk.NodeEffect`` on the wire. The host uses it to
+    decide whether a node whose outcome was *lost* (plugin died, transport
+    closed, request timed out) may be retried, or must be surfaced as unknown
+    so a duplicate side effect is not created.
+
+    ``UNSAFE`` is the default and the fallback for an unrecognized value, so a
+    host can never assume repetition is safe for a node it does not understand.
+    """
+
+    PURE = "pure"
+    READ_ONLY = "read_only"
+    IDEMPOTENT = "idempotent"
+    UNSAFE = "unsafe"
+
+    @property
+    def retry_safe_when_indeterminate(self) -> bool:
+        """Whether a lost outcome may be retried without risking duplication."""
+        return self is not NodeEffect.UNSAFE
+
+
+def _permissions_from_wire(value: object) -> tuple[PluginPermission, ...]:
+    """Parse declared permissions, dropping any this host does not know.
+
+    Unknown permissions are *dropped rather than rejected*: a newer plugin may
+    declare something this host has no concept of, and refusing to load it
+    would break forward compatibility. Dropping is safe because an unknown
+    permission grants nothing — the host only ever uses this list to decide
+    what to *allow*, never what to forbid.
+    """
+    if value is None:
+        return ()
+    items = as_sequence(value, field="permissions", default=()) or ()
+    parsed: list[PluginPermission] = []
+    for item in items:
+        if isinstance(item, PluginPermission):
+            parsed.append(item)
+            continue
+        if not isinstance(item, str):
+            raise ValueError(f"permissions entries must be strings, got {type(item).__name__}")
+        try:
+            parsed.append(PluginPermission(item))
+        except ValueError:
+            continue
+    return tuple(dict.fromkeys(parsed))
+
+
+def _effect_from_wire(value: object) -> NodeEffect:
+    """Coerce a wire ``effect`` value, degrading unknown values to ``UNSAFE``."""
+    if value is None:
+        return NodeEffect.UNSAFE
+    if isinstance(value, NodeEffect):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"effect must be a string, got {type(value).__name__}")
+    try:
+        return NodeEffect(value)
+    except ValueError:
+        return NodeEffect.UNSAFE
+
+
 @dataclass(frozen=True, slots=True)
 class CredentialRequirement:
     """A credential a node needs, declared in its contract.
@@ -136,6 +235,8 @@ class NodeContract:
         defaults: Default configuration values.
         examples: Example input payloads for documentation and testing.
         required_credentials: Credentials the node needs at run time.
+        effect: What the node does to the outside world; governs whether the
+            host may retry it when the outcome is indeterminate.
         extra: Forward-compat fields published by newer plugin versions.
     """
 
@@ -153,6 +254,7 @@ class NodeContract:
     defaults: Mapping[str, object] = field(default_factory=dict)
     examples: tuple[Mapping[str, object], ...] = ()
     required_credentials: tuple[CredentialRequirement, ...] = ()
+    effect: NodeEffect = NodeEffect.UNSAFE
     extra: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -204,6 +306,7 @@ class NodeContract:
                 "required_credentials": [
                     credential.to_mapping() for credential in self.required_credentials
                 ],
+                "effect": self.effect.value,
             }
         )
         if self.capability is not None:
@@ -240,6 +343,7 @@ class NodeContract:
             "defaults",
             "examples",
             "required_credentials",
+            "effect",
         }
         extra = {key: value for key, value in raw.items() if key not in known}
         examples = tuple(
@@ -271,6 +375,7 @@ class NodeContract:
             defaults=as_mapping(raw.get("defaults"), field="defaults") or {},
             examples=examples,
             required_credentials=required_credentials,
+            effect=_effect_from_wire(raw.get("effect")),
             extra=extra,
         )
 
@@ -301,6 +406,7 @@ class NodeContract:
         if manifest.output_keys:
             extra["output_keys"] = list(manifest.output_keys)
         return cls(
+            effect=_effect_from_wire(getattr(manifest, "effect", None)),
             node_type=manifest.node_type,
             display_name=manifest.display_name,
             description=manifest.description,
@@ -343,6 +449,9 @@ class CapabilityManifest:
         min_protocol_version: Oldest plugin protocol version the plugin
             accepts.
         compatibility: Constraints on the environment (platform, memory, ...).
+        permissions: What this plugin declares it needs to reach. Reviewed by
+            an operator before installation; only ``credentials`` is enforced
+            by the runtime (see :class:`PluginPermission`).
         extra: Forward-compat fields published by newer plugin versions.
     """
 
@@ -360,6 +469,7 @@ class CapabilityManifest:
     supported_runtime: RuntimeKind = RuntimeKind.IN_PROCESS
     min_protocol_version: str = DEFAULT_MIN_PROTOCOL_VERSION
     compatibility: Mapping[str, object] = field(default_factory=dict)
+    permissions: tuple[PluginPermission, ...] = ()
     extra: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -384,6 +494,7 @@ class CapabilityManifest:
         object.__setattr__(self, "categories", tuple(self.categories))
         object.__setattr__(self, "nodes", tuple(self.nodes))
         object.__setattr__(self, "compatibility", freeze_mapping(self.compatibility))
+        object.__setattr__(self, "permissions", tuple(dict.fromkeys(self.permissions)))
         object.__setattr__(self, "extra", freeze_mapping(self.extra))
 
     def to_mapping(self) -> dict[str, object]:
@@ -409,6 +520,7 @@ class CapabilityManifest:
                 "supported_runtime": self.supported_runtime.value,
                 "min_protocol_version": self.min_protocol_version,
                 "compatibility": dict(self.compatibility),
+                "permissions": [permission.value for permission in self.permissions],
             }
         )
         return data
@@ -437,6 +549,7 @@ class CapabilityManifest:
             "supported_runtime",
             "min_protocol_version",
             "compatibility",
+            "permissions",
         }
         extra = {key: value for key, value in raw.items() if key not in known}
         nodes = tuple(
@@ -471,5 +584,6 @@ class CapabilityManifest:
             )
             or DEFAULT_MIN_PROTOCOL_VERSION,
             compatibility=as_mapping(raw.get("compatibility"), field="compatibility") or {},
+            permissions=_permissions_from_wire(raw.get("permissions")),
             extra=extra,
         )

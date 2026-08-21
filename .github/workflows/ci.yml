@@ -65,3 +65,128 @@ jobs:
 
       - name: Enforce coverage floor
         run: uv run --package flowforge coverage report --fail-under=95
+
+  plugin-packaging:
+    name: Plugin packaging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --all-packages
+
+      # Every workspace package must build a wheel. A plugin that cannot be
+      # packaged cannot be installed into a deployment, so a broken build is a
+      # release blocker rather than a developer inconvenience.
+      - name: Build every distributable package
+        run: |
+          set -e
+          for package in flowforge-sdk flowforge-contracts flowforge \
+            flowos-demo-nodes flowos-minigoogle-nodes flowos-notifly-nodes flowos-pulse-nodes
+          do
+            echo "::group::build $package"
+            uv build --package "$package" --out-dir "dist/$package"
+            echo "::endgroup::"
+          done
+
+      # Guards the failure mode this repository has actually hit: a plugin
+      # entry point declared in metadata that resolves to nothing, or a
+      # capability manifest that promises node types the package cannot serve.
+      - name: Verify every installed capability loads in isolation
+        run: |
+          uv run --package flowforge python - <<'PY'
+          from flowforge.infrastructure.plugins.isolation import (
+              capability_distributions,
+              load_capability_runtime,
+              load_manifests,
+          )
+
+          distributions = sorted(capability_distributions())
+          assert distributions, "no capability plugins installed"
+          for distribution in distributions:
+              for manifest in load_manifests(distribution):
+                  runtime = load_capability_runtime(distribution, manifest.id)
+                  declared = {node.node_type for node in runtime.manifest.nodes}
+                  missing = [n for n in declared if n not in runtime.registry]
+                  assert not missing, f"{manifest.id}: unserved node types {missing}"
+                  print(f"OK {distribution} -> {manifest.id} ({len(declared)} node type(s))")
+          PY
+
+      - name: Verify the process plugin runtime starts from an installed plugin
+        run: |
+          uv run --package flowforge python -m flowforge.infrastructure.plugins.process_plugin \
+            --distribution flowos-demo-nodes --capability flowos.demo < /dev/null
+          echo "process runtime exited cleanly on EOF"
+
+      # The same checks the host applies at registration, run against every
+      # shipped plugin. A manifest or packaging mistake fails here rather than
+      # in somebody else's deployment.
+      - name: Validate every shipped plugin
+        run: |
+          set -e
+          for capability in flowos.demo notifly mini.google pulse
+          do
+            uv run --package flowforge flowforge plugin validate "$capability"
+          done
+
+      # The plugin author's first five minutes, exercised end to end: if the
+      # scaffold ever stops producing a working package, CI says so.
+      - name: Scaffold a fresh plugin and run its tests
+        run: |
+          set -e
+          uv run --package flowforge flowforge plugin init "$RUNNER_TEMP/ciplugin" --namespace ci
+          cd "$RUNNER_TEMP/ciplugin"
+          uv run --project "$GITHUB_WORKSPACE" --package flowforge pytest -q
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Type check and build
+        run: npm run build
+
+  live-integrations:
+    name: Live integrations
+    runs-on: ubuntu-latest
+    # Live suites need real MiniGoogle / NotiFly / Pulse instances. They skip
+    # themselves when the service is unreachable, so this job is informational
+    # on a runner without them rather than a false failure.
+    continue-on-error: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --all-packages
+
+      - name: Run integration suites
+        run: uv run --package flowforge pytest examples -q

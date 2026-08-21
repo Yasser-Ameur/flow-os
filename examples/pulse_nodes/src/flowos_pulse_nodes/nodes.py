@@ -9,11 +9,39 @@ Nodes fail with a descriptive :class:`NodeResult.failure` when a configuration
 value is malformed or the broker answers with a gRPC error. The consume node
 never fails when its time budget elapses without new records: it returns
 whatever was collected, so downstream nodes can decide how to proceed.
+
+Delivery semantics
+------------------
+
+These nodes deliberately claim no more than Pulse and FlowOS jointly provide.
+
+*Publishing is at-least-once.* If ``Publish`` times out or the connection
+drops after the broker appended the batch, FlowOS retries the node and the
+messages are appended a second time. Pulse does not deduplicate on
+``event_id``, so set an ``event_id`` your consumers can use to discard
+duplicates when exactly-once matters.
+
+*Consuming is at-least-once, and only when offsets are committed.* The node
+reads a bounded window of records, then acknowledges the offset after the last
+one. Two crash windows exist and neither can be closed from inside the plugin:
+
+* **Between consume and ack** — the records were returned to the workflow but
+  the cursor did not advance, so a re-run re-delivers them. Duplicates.
+* **Between ack and the FlowOS checkpoint** — the cursor advanced but the
+  workflow never recorded the batch, so a re-run resumes *after* records the
+  workflow never processed. Loss.
+
+Set ``commit_offsets: false`` and drive the cursor from ``start_offset`` when
+a workflow must own its own progress and cannot tolerate the second window.
+Downstream nodes should treat records as idempotently processable either way;
+``first_offset``/``last_offset``/``committed_offset`` are returned so a
+workflow can reason about exactly what it saw and what was acknowledged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from collections.abc import AsyncIterator, Mapping
@@ -21,7 +49,7 @@ from collections.abc import AsyncIterator, Mapping
 import grpc
 from pulse.v1 import broker_pb2, broker_pb2_grpc, model_pb2, pubsub_pb2, pubsub_pb2_grpc
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 DEFAULT_ADDRESS = os.environ.get("PULSE_ADDR", "127.0.0.1:9090")
 REQUEST_TIMEOUT_SECONDS = 10.0
@@ -98,6 +126,28 @@ def _rpc_error(exc: grpc.aio.AioRpcError) -> str:
 
 def _channel(address: str) -> grpc.aio.Channel:
     return grpc.aio.insecure_channel(address)
+
+
+async def _close_channel(channel: grpc.aio.Channel) -> None:
+    """Close *channel* without letting cancellation leak the connection.
+
+    This runs from a ``finally`` block that may itself execute while the node
+    is being cancelled (a workflow cancel, or the executor's per-attempt
+    timeout). A bare ``await channel.close()`` would then be cancelled
+    immediately and abandon the socket and any in-flight streams, so the close
+    is shielded: on cancellation it is left to finish in the background and
+    the cancellation is re-raised unchanged.
+    """
+    closing = asyncio.ensure_future(channel.close())
+    try:
+        await asyncio.shield(closing)
+    except asyncio.CancelledError:
+        # Retrieve the eventual result so a background failure does not
+        # surface as an "exception was never retrieved" warning.
+        closing.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        raise
+    except Exception:  # pragma: no cover - close is best effort
+        return
 
 
 def _payload_bytes(payload: object) -> bytes:
@@ -240,6 +290,12 @@ async def _collect_records(
     max_records: int,
     max_wait: float,
 ) -> list[dict[str, object]]:
+    """Read up to *max_records* records, or until *max_wait* seconds elapse.
+
+    Consumption is always bounded by both a record count and a wall-clock
+    budget, so a ``follow`` subscription can never hold a node open forever.
+    Elapsing the budget is not an error: whatever was collected is returned.
+    """
     collected: list[dict[str, object]] = []
     try:
         async with asyncio.timeout(max_wait):
@@ -281,6 +337,8 @@ class BrokerInfoNode(BaseNode):
                 "description": "Pulse gRPC address (defaults to $PULSE_ADDR or 127.0.0.1:9090).",
             },
         },
+        # Reads broker identity; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -292,7 +350,7 @@ class BrokerInfoNode(BaseNode):
                     broker_pb2.BrokerInfoRequest(), timeout=REQUEST_TIMEOUT_SECONDS
                 )
             finally:
-                await channel.close()
+                await _close_channel(channel)
         except (ValueError, grpc.aio.AioRpcError) as exc:
             if isinstance(exc, grpc.aio.AioRpcError):
                 return NodeResult.failure(_rpc_error(exc))
@@ -338,6 +396,8 @@ class CreateTopicNode(BaseNode):
                 "description": "Pulse gRPC address (defaults to $PULSE_ADDR or 127.0.0.1:9090).",
             },
         },
+        # Creating an existing topic is a no-op.
+        effect=NodeEffect.IDEMPOTENT,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -356,7 +416,7 @@ class CreateTopicNode(BaseNode):
                     request, timeout=REQUEST_TIMEOUT_SECONDS
                 )
             finally:
-                await channel.close()
+                await _close_channel(channel)
         except (ValueError, grpc.aio.AioRpcError) as exc:
             if isinstance(exc, grpc.aio.AioRpcError):
                 return NodeResult.failure(_rpc_error(exc))
@@ -396,6 +456,10 @@ class PublishNode(BaseNode):
                 "description": "Pulse gRPC address (defaults to $PULSE_ADDR or 127.0.0.1:9090).",
             },
         },
+        # Pulse does not deduplicate on event_id, so a repeat
+        # appends the batch a second time. See the delivery-semantics section
+        # of this module's docstring.
+        effect=NodeEffect.UNSAFE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -409,15 +473,19 @@ class PublishNode(BaseNode):
             messages_config = _message_list(raw_messages)
             address = _address(context.config)
             partition = _optional_int(context.config, "partition") or 0
-            execution_id = str(context.execution_id)
             request = pubsub_pb2.PublishRequest(
                 topic=topic,
                 partition=partition,
                 messages=[
+                    # A message carries the distributed trace it was published
+                    # under and the correlation id of the publishing node, so a
+                    # consumer can tie a record back to the exact FlowOS run and
+                    # node. These are different identifiers and are never
+                    # substituted for one another.
                     _message_from_config(
                         message,
-                        default_trace_id=execution_id,
-                        default_correlation_id=execution_id,
+                        default_trace_id=context.trace_id,
+                        default_correlation_id=context.correlation_id,
                     )
                     for message in messages_config
                 ],
@@ -428,7 +496,7 @@ class PublishNode(BaseNode):
                     request, timeout=REQUEST_TIMEOUT_SECONDS
                 )
             finally:
-                await channel.close()
+                await _close_channel(channel)
         except (ValueError, grpc.aio.AioRpcError) as exc:
             if isinstance(exc, grpc.aio.AioRpcError):
                 return NodeResult.failure(_rpc_error(exc))
@@ -450,11 +518,18 @@ class ConsumeNode(BaseNode):
         node_type="pulse.consume",
         display_name="Pulse Consume",
         description="Consumes records from a Pulse topic, either replaying the log from "
-        "an offset or following live records up to a record/time budget.",
+        "an offset or following live records up to a record/time budget. "
+        "Delivery is at-least-once: treat records as idempotently processable.",
         category="pulse",
         icon="consume",
         version="1.0.0",
-        output_keys=("records", "count"),
+        output_keys=(
+            "records",
+            "count",
+            "first_offset",
+            "last_offset",
+            "committed_offset",
+        ),
         config_schema={
             "topic": {"type": "string", "description": "The topic to consume from."},
             "partition": {
@@ -476,7 +551,9 @@ class ConsumeNode(BaseNode):
             "commit_offsets": {
                 "type": "boolean",
                 "description": "Ack the offset after the last consumed record so the "
-                "consumer cursor advances (default true; requires 'consumer').",
+                "consumer cursor advances (default true; requires 'consumer'). Set "
+                "false to keep the cursor where it is and drive progress from "
+                "'start_offset' instead, so a crash cannot skip unprocessed records.",
             },
             "max_records": {
                 "type": "integer",
@@ -491,6 +568,9 @@ class ConsumeNode(BaseNode):
                 "description": "Pulse gRPC address (defaults to $PULSE_ADDR or 127.0.0.1:9090).",
             },
         },
+        # Consuming commits the consumer cursor; repeating a
+        # lost consume can skip or re-deliver records.
+        effect=NodeEffect.UNSAFE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -515,10 +595,21 @@ class ConsumeNode(BaseNode):
                 start_offset=start_offset,
                 follow=follow,
             )
+            committed_offset: int | None = None
             channel = _channel(address)
             try:
-                stream = pubsub_pb2_grpc.PubSubStub(channel).Subscribe(request, timeout=None)
-                records = await _collect_records(stream, max_records, max_wait)
+                stub = pubsub_pb2_grpc.PubSubStub(channel)
+                # ``timeout=None`` because the read budget is enforced by
+                # _collect_records; the stream is always cancelled explicitly
+                # afterwards so a ``follow`` subscription cannot outlive the
+                # node, whether it ended by record count, by time budget, or
+                # by the executor cancelling the attempt.
+                stream = stub.Subscribe(request, timeout=None)
+                try:
+                    records = await _collect_records(stream, max_records, max_wait)
+                finally:
+                    with contextlib.suppress(Exception):
+                        stream.cancel()
                 if consumer is not None and commit_offsets and records:
                     last_offset = records[-1]["offset"]
                     if not isinstance(last_offset, int):
@@ -529,13 +620,23 @@ class ConsumeNode(BaseNode):
                         partition=partition,
                         offset=last_offset + 1,
                     )
-                    await pubsub_pb2_grpc.PubSubStub(channel).Ack(
-                        ack, timeout=REQUEST_TIMEOUT_SECONDS
-                    )
+                    await stub.Ack(ack, timeout=REQUEST_TIMEOUT_SECONDS)
+                    committed_offset = last_offset + 1
             finally:
-                await channel.close()
+                await _close_channel(channel)
         except (ValueError, grpc.aio.AioRpcError) as exc:
             if isinstance(exc, grpc.aio.AioRpcError):
                 return NodeResult.failure(_rpc_error(exc))
             return NodeResult.failure(str(exc))
-        return NodeResult.success({"records": records, "count": len(records)})
+        return NodeResult.success(
+            {
+                "records": records,
+                "count": len(records),
+                # The exact window this run observed, and how far the cursor
+                # was actually advanced. A workflow that must reason about the
+                # ack/checkpoint crash window needs all three.
+                "first_offset": records[0]["offset"] if records else None,
+                "last_offset": records[-1]["offset"] if records else None,
+                "committed_offset": committed_offset,
+            }
+        )

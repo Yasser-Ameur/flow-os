@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.checkpoint import ExecutionCheckpoint
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
         UserId,
         WorkflowId,
     )
+    from flowforge.domain.policies import NodeEffect
     from flowforge.domain.workflow import Workflow
     from flowforge_contracts.capability import CapabilityManifest, CredentialRequirement
     from flowforge_contracts.protocol import (
@@ -98,6 +100,16 @@ class NodeRegistry(Protocol):
         """
         ...
 
+    def effect(self, node_type: str) -> NodeEffect:
+        """Return what ``node_type`` does to the outside world.
+
+        Governs whether the executor may retry the node when its outcome was
+        lost rather than reported. An unknown node type must return
+        :attr:`~flowforge.domain.policies.NodeEffect.UNSAFE`: the runtime may
+        never assume repetition is safe simply because it could not find out.
+        """
+        ...
+
 
 class JobQueue(Protocol):
     """A durable queue of workflow jobs.
@@ -150,8 +162,13 @@ class WorkflowProvider(Protocol):
 class WorkflowRepository(WorkflowProvider, Protocol):
     """Stores and resolves workflow definitions."""
 
-    async def save(self, workflow: Workflow) -> None:
-        """Upsert ``workflow``; later versions replace earlier ones."""
+    async def save(self, workflow: Workflow, *, expected_version: int | None = None) -> None:
+        """Store ``workflow``, optionally only over ``expected_version``.
+
+        Raises:
+            WorkflowVersionMismatchError: If the stored revision differs from
+                ``expected_version``.
+        """
         ...
 
     async def list(self) -> Sequence[Workflow]:
@@ -336,17 +353,46 @@ class RateLimiter(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class PluginPackage:
+    """An installed distribution together with the capability it publishes.
+
+    Plugin *identity* (which installed package this is) and plugin *content*
+    (what it claims to provide) are deliberately separate. A host launches a
+    package; a registry binds a manifest. Keeping both means a runtime can be
+    scoped to exactly one distribution, which is what makes plugin isolation
+    enforceable rather than advisory.
+
+    Attributes:
+        distribution: Name of the installed distribution that publishes the
+            capability, as it appears in packaging metadata.
+        manifest: The capability manifest the distribution published.
+    """
+
+    distribution: str
+    manifest: CapabilityManifest
+
+    def __post_init__(self) -> None:
+        if not self.distribution.strip():
+            raise ValueError("distribution must not be blank")
+
+    @property
+    def capability_id(self) -> str:
+        """Return the dotted id of the published capability."""
+        return self.manifest.id
+
+
 class PluginDiscovery(Protocol):
     """Finds available plugin packages by scanning configured directories.
 
     Implementations scan filesystem paths (or remote registries) for
     distributions that declare a ``flowforge.capabilities`` entry-point group
-    and return their manifests. The application layer uses this to populate
-    the plugin registry at startup.
+    and return them as :class:`PluginPackage` values. The application layer
+    uses this to populate the plugin registry at startup.
     """
 
-    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
-        """Scan *directories* for plugin entry points and return their manifests.
+    async def discover(self, directories: Sequence[str]) -> Sequence[PluginPackage]:
+        """Scan *directories* for plugin entry points and return their packages.
 
         Each returned manifest must be fully self-describing: the application
         layer validates it before registering the capability.
@@ -361,9 +407,13 @@ class PluginHost(Protocol):
     or Unix socket), sending the ``initialize`` handshake, routing
     requests, and shutting the plugin down. The application layer owns the
     state machine; the host is the transport adapter.
+
+    The host is given the whole :class:`PluginPackage`, not just its manifest,
+    so it knows exactly which installed distribution it is launching and can
+    scope the resulting runtime to that distribution alone.
     """
 
-    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
+    async def start(self, plugin_id: PluginId, package: PluginPackage) -> None:
         """Start the plugin process and begin the transport session.
 
         Raises:
@@ -371,12 +421,12 @@ class PluginHost(Protocol):
         """
         ...
 
-    async def initialize(
-        self, plugin_id: PluginId, manifest: CapabilityManifest
-    ) -> HandshakeResult:
+    async def initialize(self, plugin_id: PluginId, package: PluginPackage) -> HandshakeResult:
         """Send the ``initialize`` handshake and return the plugin's response.
 
-        The host must have been started via :meth:`start` first.
+        The host must have been started via :meth:`start` first. The returned
+        handshake is the plugin's own account of what it provides; the caller
+        is responsible for reconciling it against ``package.manifest``.
         """
         ...
 
@@ -444,6 +494,52 @@ class CredentialProvider(Protocol):
         Raises:
             KeyError: If no credential is available for *credential_name*.
         """
+        ...
+
+
+class PluginLifecycleObserver(Protocol):
+    """Records plugin lifecycle transitions for telemetry.
+
+    A narrow port so the lifecycle service can report readiness, restarts, and
+    crashes without importing a metrics implementation. Every method must be
+    non-throwing from the caller's point of view: telemetry never breaks
+    supervision.
+    """
+
+    def plugin_ready(self, *, capability: str, restarted: bool) -> None:
+        """A plugin instance reached READY, optionally after a restart."""
+        ...
+
+    def plugin_unavailable(self, *, capability: str) -> None:
+        """A plugin stopped being able to accept work."""
+        ...
+
+
+class NodeTracer(Protocol):
+    """Wraps a single node attempt in a distributed-trace span.
+
+    The application layer knows *that* a node attempt is a traced unit of
+    work; it never knows which tracing technology is attached. The context
+    manager yields the W3C trace id of the active span (32 lowercase hex
+    characters), or ``None`` when no tracer is configured — nodes then simply
+    receive ``trace_id=None``.
+
+    A trace id is a *trace* identifier and is deliberately unrelated to
+    ``workflow_id``, ``execution_id`` and ``correlation_id``; see
+    ``docs/observability.md``.
+    """
+
+    def attempt_span(
+        self,
+        *,
+        node_type: str,
+        node_id: str,
+        node_name: str,
+        workflow_id: str,
+        execution_id: str,
+        attempt: int,
+    ) -> AbstractContextManager[str | None]:
+        """Return a context manager yielding the active trace id, if any."""
         ...
 
 

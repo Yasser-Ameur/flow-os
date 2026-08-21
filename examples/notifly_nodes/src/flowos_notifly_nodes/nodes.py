@@ -18,7 +18,6 @@ import asyncio
 import os
 import time
 from collections.abc import Mapping
-from urllib.parse import urlparse
 
 import httpx
 
@@ -26,13 +25,22 @@ from flowforge_sdk import (
     BaseNode,
     CredentialRequirementSpec,
     NodeContext,
+    NodeEffect,
     NodeManifest,
     NodeResult,
+    resolve_endpoint,
 )
 
+#: Operator-configured NotiFly endpoint. Workflow configuration may point a
+#: node elsewhere, but only at this host, a host the operator declared in
+#: ``NOTIFLY_ALLOWED_HOSTS``, or a public address — see
+#: :func:`~flowforge_sdk.resolve_endpoint`.
 DEFAULT_BASE_URL = os.environ.get("NOTIFLY_URL", "http://127.0.0.1:8000")
+#: Extra hosts the operator allows a workflow to target, comma-separated.
+ALLOWED_HOSTS = tuple(
+    part.strip() for part in os.environ.get("NOTIFLY_ALLOWED_HOSTS", "").split(",") if part.strip()
+)
 REQUEST_TIMEOUT_SECONDS = 10.0
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
 _ALLOWED_CHANNELS = frozenset({"email", "slack", "discord", "teams", "webhook"})
 TERMINAL_STATUSES = frozenset({"sent", "partial", "failed", "cancelled"})
 _CREDENTIAL_REQUIREMENT = CredentialRequirementSpec(
@@ -59,23 +67,25 @@ def _error_detail(response: httpx.Response) -> str:
     return "unknown error"
 
 
-async def _call(
+def _client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+    """Build an HTTP client with the node's request timeout applied."""
+    return httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS))
+
+
+async def _request(
+    client: httpx.AsyncClient,
     *,
     base_url: str,
     path: str,
     headers: Mapping[str, str],
     method: str = "GET",
     payload: object | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,
 ) -> object:
-    """Perform a request against NotiFly and return the parsed response."""
+    """Perform one request on *client* and return the parsed response."""
     try:
-        async with httpx.AsyncClient(
-            transport=transport, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
-        ) as client:
-            response = await client.request(
-                method, f"{base_url}{path}", json=payload, headers=dict(headers)
-            )
+        response = await client.request(
+            method, f"{base_url}{path}", json=payload, headers=dict(headers)
+        )
     except httpx.HTTPError as exc:
         raise NotiFlyError(f"notifly request failed: {exc}") from None
     if response.status_code < 200 or response.status_code >= 300:
@@ -88,19 +98,42 @@ async def _call(
         raise NotiFlyError(f"notifly returned invalid JSON: {exc}") from None
 
 
+async def _call(
+    *,
+    base_url: str,
+    path: str,
+    headers: Mapping[str, str],
+    method: str = "GET",
+    payload: object | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> object:
+    """Perform a single request against NotiFly on a throwaway client.
+
+    Nodes that issue exactly one request per run use this; a node that issues
+    many (see :class:`PollNode`) opens one client for the whole run instead so
+    it does not reconnect on every request.
+    """
+    async with _client(transport) as client:
+        return await _request(
+            client,
+            base_url=base_url,
+            path=path,
+            headers=headers,
+            method=method,
+            payload=payload,
+        )
+
+
 def _base_url(config: Mapping[str, object]) -> str:
-    """Resolve and validate the NotiFly base URL from node configuration."""
-    raw = config.get("base_url")
-    if raw is None:
-        url = DEFAULT_BASE_URL
-    elif isinstance(raw, str) and raw.strip():
-        url = raw.strip()
-    else:
-        raise ValueError("config key 'base_url' must be a non-empty string")
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
-        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
-    return url.rstrip("/")
+    """Resolve and validate the NotiFly base URL from node configuration.
+
+    Workflow-authored configuration must not be able to aim an authenticated
+    integration node at an arbitrary internal address; only the operator's own
+    endpoint, operator-declared hosts, and public addresses are reachable.
+    """
+    return resolve_endpoint(
+        config.get("base_url"), default=DEFAULT_BASE_URL, allowed_hosts=ALLOWED_HOSTS
+    )
 
 
 def _string(config: Mapping[str, object], key: str) -> str:
@@ -157,21 +190,51 @@ def _api_key(config: Mapping[str, object], credentials: Mapping[str, object]) ->
     return _string(config, "api_key")
 
 
+def _traceparent(trace_id: str | None) -> str | None:
+    """Return a W3C ``traceparent`` header value for *trace_id*, if usable.
+
+    NotiFly records the incoming trace so a notification can be correlated
+    with the FlowOS run that produced it. The span id is synthesized from the
+    trace id because the node does not own a span of its own on the wire; the
+    ``01`` flag marks the trace as sampled.
+    """
+    if trace_id is None or len(trace_id) != 32:
+        return None
+    try:
+        int(trace_id, 16)
+    except ValueError:
+        return None
+    return f"00-{trace_id}-{trace_id[:16]}-01"
+
+
+def _correlation_id(context: NodeContext) -> str:
+    """Resolve the correlation id NotiFly should echo back for this node.
+
+    An explicit ``correlation_id`` in the node configuration wins, so a
+    workflow can adopt an external system's identifier. Otherwise the node's
+    own :attr:`~flowforge_sdk.NodeContext.correlation_id` is used: stable
+    across retries, distinct between nodes of the same run.
+    """
+    configured = _optional_string(context.config, "correlation_id")
+    return configured if configured is not None else context.correlation_id
+
+
 def _headers(
     api_key: str,
     *,
     idempotency_key: str | None = None,
     correlation_id: str | None = None,
-    config: Mapping[str, object] | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, str]:
-    """Build the NotiFly authentication headers for an API key."""
+    """Build the NotiFly authentication and correlation headers."""
     headers = {"X-Notifly-Key": api_key}
-    if correlation_id is None and config is not None:
-        correlation_id = _optional_string(config, "correlation_id")
     if correlation_id is not None:
         headers["X-Correlation-ID"] = correlation_id
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
+    traceparent = _traceparent(trace_id)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
     return headers
 
 
@@ -241,6 +304,10 @@ class SendNode(BaseNode):
                 "http://127.0.0.1:8000).",
             },
         },
+        # Every send carries an Idempotency-Key derived from
+        # the node's correlation id, and NotiFly replays the original send
+        # rather than delivering twice.
+        effect=NodeEffect.IDEMPOTENT,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -262,16 +329,21 @@ class SendNode(BaseNode):
             event = _string(context.config, "event")
             url = _base_url(context.config)
             api_key = _api_key(context.config, context.credentials)
+            # The idempotency key must identify *this send*, not the run: a
+            # workflow with two notifly.send nodes shares one execution id, so
+            # keying on it alone would make NotiFly treat the second send as a
+            # replay of the first and silently skip it. context.idempotency_key
+            # is "<execution_id>:<node_id>" — unique per node, and stable
+            # across retries of that node so a retry deduplicates correctly.
             idempotency_key = _optional_string(context.config, "idempotency_key")
             if idempotency_key is None:
-                idempotency_key = str(context.execution_id)
-            correlation_id = _optional_string(context.config, "correlation_id")
-            if correlation_id is None:
-                correlation_id = str(context.execution_id)
+                idempotency_key = context.idempotency_key
+            correlation_id = _correlation_id(context)
             headers = _headers(
                 api_key,
                 idempotency_key=idempotency_key,
                 correlation_id=correlation_id,
+                trace_id=context.trace_id,
             )
             payload: dict[str, object] = {"event": event, "recipients": dict(recipients)}
             template_id = _optional_string(context.config, "template_id")
@@ -348,19 +420,25 @@ class PollNode(BaseNode):
                 "http://127.0.0.1:8000).",
             },
         },
+        # Reads notification status; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
 
     async def _poll_once(
-        self, url: str, headers: Mapping[str, str], notification_id: str
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: Mapping[str, str],
+        notification_id: str,
     ) -> tuple[Mapping[str, object], list[object]]:
-        data = await _call(
+        data = await _request(
+            client,
             base_url=url,
             path=f"/v1/notifications/{notification_id}",
             headers=headers,
-            transport=self._transport,
         )
         if not isinstance(data, Mapping):
             raise NotiFlyError("notifly poll returned an unexpected payload")
@@ -371,16 +449,30 @@ class PollNode(BaseNode):
             notification_id = _string(context.config, "notification_id")
             url = _base_url(context.config)
             api_key = _api_key(context.config, context.credentials)
-            headers = _headers(api_key, config=context.config)
+            headers = _headers(
+                api_key,
+                correlation_id=_correlation_id(context),
+                trace_id=context.trace_id,
+            )
             poll_interval = _positive_number(context.config, "poll_interval_seconds", 2.0)
             max_wait = _positive_number(context.config, "max_wait_seconds", 60.0)
-            notification, deliveries = await self._poll_once(url, headers, notification_id)
-            terminal = notification.get("status") in TERMINAL_STATUSES
-            deadline = time.monotonic() + max_wait
-            while not terminal and time.monotonic() < deadline:
-                await asyncio.sleep(poll_interval)
-                notification, deliveries = await self._poll_once(url, headers, notification_id)
+            # One client for the whole poll loop: a client per iteration opens
+            # (and tears down) a connection per poll, which measured ~35x
+            # slower over a real socket for a 30-poll run. The client's
+            # lifetime is exactly this run, so nothing is shared between
+            # executions or event loops.
+            async with _client(self._transport) as client:
+                notification, deliveries = await self._poll_once(
+                    client, url, headers, notification_id
+                )
                 terminal = notification.get("status") in TERMINAL_STATUSES
+                deadline = time.monotonic() + max_wait
+                while not terminal and time.monotonic() < deadline:
+                    await asyncio.sleep(poll_interval)
+                    notification, deliveries = await self._poll_once(
+                        client, url, headers, notification_id
+                    )
+                    terminal = notification.get("status") in TERMINAL_STATUSES
         except (ValueError, NotiFlyError) as exc:
             return NodeResult.failure(str(exc))
         return NodeResult.success(
@@ -426,6 +518,9 @@ class CancelNode(BaseNode):
                 "http://127.0.0.1:8000).",
             },
         },
+        # Cancelling an already-cancelled notification is a
+        # no-op on the NotiFly side.
+        effect=NodeEffect.IDEMPOTENT,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -436,7 +531,11 @@ class CancelNode(BaseNode):
             notification_id = _string(context.config, "notification_id")
             url = _base_url(context.config)
             api_key = _api_key(context.config, context.credentials)
-            headers = _headers(api_key, config=context.config)
+            headers = _headers(
+                api_key,
+                correlation_id=_correlation_id(context),
+                trace_id=context.trace_id,
+            )
             data = await _call(
                 base_url=url,
                 path=f"/v1/notifications/{notification_id}/cancel",
@@ -496,6 +595,8 @@ class PreviewNode(BaseNode):
                 "http://127.0.0.1:8000).",
             },
         },
+        # Renders a template; changes nothing.
+        effect=NodeEffect.READ_ONLY,
     )
 
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -506,7 +607,11 @@ class PreviewNode(BaseNode):
             template_id = _string(context.config, "template_id")
             url = _base_url(context.config)
             api_key = _api_key(context.config, context.credentials)
-            headers = _headers(api_key, config=context.config)
+            headers = _headers(
+                api_key,
+                correlation_id=_correlation_id(context),
+                trace_id=context.trace_id,
+            )
             variables = _optional_mapping(context.config, "variables") or {}
             data = await _call(
                 base_url=url,

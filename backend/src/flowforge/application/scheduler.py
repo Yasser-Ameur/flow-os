@@ -42,6 +42,7 @@ from flowforge.domain.execution import (
     ExecutionStatus,
 )
 from flowforge.domain.ids import ExecutionId, WorkflowId
+from flowforge.domain.resources import ConcurrencyLimits
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -52,8 +53,10 @@ if TYPE_CHECKING:
         ExecutionRepository,
         JobQueue,
         NodeRegistry,
+        NodeTracer,
         WorkflowProvider,
     )
+    from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
     from flowforge.domain.workflow import Workflow
 
 
@@ -74,6 +77,14 @@ class Scheduler:
             starting over.
         credential_provider: Optional provider that resolves each node's
             declared credentials at run time; threaded into the executor.
+        tracer: Optional tracer wrapping each node attempt in a span;
+            threaded into the executor so scheduler-driven runs are traced
+            even though no HTTP request span encloses them.
+        concurrency: Bounds on simultaneous node attempts. The scheduler owns
+            the *global* semaphore rather than the executor, so all concurrent
+            executions on this worker draw from one budget — otherwise every
+            new run would add its own headroom and the bound would mean
+            nothing under load.
     """
 
     def __init__(
@@ -86,6 +97,8 @@ class Scheduler:
         executions: ExecutionRepository | None = None,
         checkpoints: CheckpointStore | None = None,
         credential_provider: CredentialProvider | None = None,
+        tracer: NodeTracer | None = None,
+        concurrency: ConcurrencyLimits | None = None,
     ) -> None:
         self._queue = queue
         self._provider = provider
@@ -94,6 +107,11 @@ class Scheduler:
         self._executions = executions
         self._checkpoints = checkpoints
         self._credential_provider = credential_provider
+        self._tracer = tracer
+        self._concurrency = concurrency or ConcurrencyLimits()
+        limit = self._concurrency.max_concurrent_nodes
+        self._admission = asyncio.Semaphore(limit) if limit is not None else None
+        self._active: dict[ExecutionId, WorkflowExecutor] = {}
 
     async def submit(
         self,
@@ -160,6 +178,19 @@ class Scheduler:
                 await self.run_one()
             await asyncio.sleep(poll_interval)
 
+    async def cancel(self, execution_id: ExecutionId) -> bool:
+        """Signal a currently running execution to stop.
+
+        Returns ``False`` when this scheduler does not currently own the
+        execution, allowing an API or distributed control plane to distinguish
+        an accepted cancellation from a stale or misrouted request.
+        """
+        executor = self._active.get(execution_id)
+        if executor is None:
+            return False
+        await executor.cancel()
+        return True
+
     async def _run_job(self, job: Job, execution_id: ExecutionId) -> None:
         await self._publish(KIND_JOB_STARTED, execution_id, job.workflow_id)
         try:
@@ -207,21 +238,30 @@ class Scheduler:
             registry=self._registry,
             bus=self._bus,
             credential_provider=self._credential_provider,
+            tracer=self._tracer,
+            concurrency=self._concurrency,
+            admission=self._admission,
+            workflow_snapshot=_workflow_snapshot(workflow),
         )
         checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         if self._checkpoints is not None:
-            payload = dict(job.payload)
+            payload = dict(resume_inputs) if resume_state is not None else dict(job.payload)
 
             async def save_progress(state: ExecutionState) -> None:
                 await self._save_checkpoint(state, workflow.version, payload)
 
             checkpoint_hook = save_progress
-        state = await executor.execute(
-            execution_id=execution_id,
-            inputs=dict(resume_inputs) if resume_state is not None else dict(job.payload),
-            resume_from=resume_state,
-            on_checkpoint=checkpoint_hook,
-        )
+        self._active[execution_id] = executor
+        try:
+            state = await executor.execute(
+                execution_id=execution_id,
+                inputs=dict(resume_inputs) if resume_state is not None else dict(job.payload),
+                resume_from=resume_state,
+                on_checkpoint=checkpoint_hook,
+                on_sequence_checkpoint=checkpoint_hook,
+            )
+        finally:
+            self._active.pop(execution_id, None)
         if self._executions is not None:
             await self._executions.save(state)
         await self._queue.ack(job.job_id)
@@ -338,3 +378,66 @@ class Scheduler:
                 error=error,
             )
         )
+
+
+def _workflow_snapshot(workflow: Workflow) -> dict[str, object]:
+    """Serialize the exact executed definition without its webhook secret."""
+    return {
+        "id": str(workflow.id),
+        "name": workflow.name,
+        "version": workflow.version,
+        "description": workflow.description,
+        "nodes": [
+            {
+                "id": str(node.id),
+                "node_type": node.node_type,
+                "name": node.name,
+                "config": dict(node.config),
+                "retry_policy": _retry_snapshot(node.retry_policy),
+                "timeout_policy": _timeout_snapshot(node.timeout_policy),
+                "effect": node.effect.value if node.effect is not None else None,
+                "join_policy": node.join_policy.value,
+                "join_threshold": node.join_threshold,
+            }
+            for node in workflow.nodes.values()
+        ],
+        "edges": [
+            {
+                "id": str(edge.id),
+                "source": str(edge.source),
+                "target": str(edge.target),
+                "condition": edge.condition,
+                "data_key": edge.data_key,
+                "input_key": edge.input_key,
+                "aggregation": (edge.aggregation.value if edge.aggregation is not None else None),
+                "loop": (
+                    {"max_iterations": edge.loop.max_iterations} if edge.loop is not None else None
+                ),
+            }
+            for edge in workflow.edges
+        ],
+        "default_retry_policy": _retry_snapshot(workflow.default_retry_policy),
+        "default_timeout_policy": _timeout_snapshot(workflow.default_timeout_policy),
+        "webhook_enabled": workflow.webhook_secret is not None,
+    }
+
+
+def _retry_snapshot(policy: RetryPolicy | None) -> dict[str, object] | None:
+    if policy is None:
+        return None
+    return {
+        "max_attempts": policy.max_attempts,
+        "base_delay_seconds": policy.base_delay_seconds,
+        "max_delay_seconds": policy.max_delay_seconds,
+        "backoff": policy.backoff.value,
+        "jitter": policy.jitter,
+    }
+
+
+def _timeout_snapshot(policy: TimeoutPolicy | None) -> dict[str, object] | None:
+    if policy is None:
+        return None
+    return {
+        "timeout_seconds": policy.timeout_seconds,
+        "hard_timeout_seconds": policy.hard_timeout_seconds,
+    }

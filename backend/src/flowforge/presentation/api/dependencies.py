@@ -18,6 +18,7 @@ from fastapi.security import OAuth2PasswordBearer
 
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
+from flowforge.application.lifecycle import PluginLifecycleService
 from flowforge.application.ports import (
     CredentialRepository,
     ExecutionRepository,
@@ -28,6 +29,7 @@ from flowforge.application.ports import (
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.audit import AuditAction, AuditOutcome
 from flowforge.domain.identity import Permission, User
+from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.observability.metrics import Metrics
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
@@ -51,6 +53,22 @@ def get_scheduler(request: Request) -> Scheduler:
 def get_node_registry(request: Request) -> NodeRegistry:
     """Return the configured node registry."""
     return cast("NodeRegistry", request.app.state.registry)
+
+
+def get_plugin_lifecycle(request: Request) -> PluginLifecycleService:
+    """Return the plugin lifecycle service owning discovery and health."""
+    return cast("PluginLifecycleService", request.app.state.plugins)
+
+
+def get_capability_registry(request: Request) -> CapabilityRegistry | None:
+    """Return the capability registry, or ``None`` if another registry is wired.
+
+    ``create_app`` accepts an injected node registry for tests and alternate
+    deployments; plugin *binding* state only exists when the capability
+    registry is the authority, so callers must handle its absence.
+    """
+    registry = request.app.state.registry
+    return registry if isinstance(registry, CapabilityRegistry) else None
 
 
 def get_auth_service(request: Request) -> AuthService:

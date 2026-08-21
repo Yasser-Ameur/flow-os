@@ -25,6 +25,21 @@ class NodeModel(BaseModel):
     node_type: str
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    join_policy: Literal["all", "any", "quorum"] = "all"
+    join_threshold: int | None = Field(default=None, ge=1)
+
+
+class LoopModel(BaseModel):
+    """A bounded feedback edge policy.
+
+    ``on_exhaustion`` declares what reaching ``max_iterations`` with the
+    condition still true means: ``continue`` keeps the historical behaviour of
+    carrying on with the last value, ``fail`` treats a loop that never
+    converged as an error rather than a result.
+    """
+
+    max_iterations: int = Field(ge=1, le=1000)
+    on_exhaustion: Literal["continue", "fail"] = "continue"
 
 
 class EdgeModel(BaseModel):
@@ -35,6 +50,9 @@ class EdgeModel(BaseModel):
     target: str
     condition: str | None = None
     data_key: str | None = None
+    input_key: str | None = None
+    aggregation: Literal["list"] | None = None
+    loop: LoopModel | None = None
 
 
 class WorkflowCreate(BaseModel):
@@ -45,6 +63,14 @@ class WorkflowCreate(BaseModel):
     nodes: list[NodeModel] = Field(min_length=1)
     edges: list[EdgeModel] = Field(default_factory=list)
     webhook_secret: str | None = Field(default=None, min_length=1)
+    max_duration_seconds: float | None = Field(default=None, gt=0)
+    """Wall-clock budget for one run attempt; node timeouts do not bound a graph."""
+
+
+class WorkflowUpdate(WorkflowCreate):
+    """Replacement payload guarded by the revision the author edited."""
+
+    expected_version: int = Field(ge=1)
 
 
 class WorkflowRead(BaseModel):
@@ -61,6 +87,7 @@ class WorkflowRead(BaseModel):
     nodes: list[NodeModel]
     edges: list[EdgeModel]
     webhook_enabled: bool = False
+    max_duration_seconds: float | None = None
 
 
 class ErrorRead(BaseModel):
@@ -77,6 +104,8 @@ class ExecutionRead(BaseModel):
 
     execution_id: UUID
     workflow_id: UUID
+    workflow_version: int | None = None
+    workflow_snapshot: dict[str, Any] = Field(default_factory=dict)
     status: str
     started_at: datetime
     finished_at: datetime | None = None
@@ -149,8 +178,22 @@ class AuditEventRead(BaseModel):
     created_at: datetime
 
 
+class CredentialRequirementRead(BaseModel):
+    """A credential a node needs, as advertised to the editor."""
+
+    name: str
+    credential_type: str
+    purpose: str = ""
+    optional: bool = False
+
+
 class NodeManifestRead(BaseModel):
-    """Serialized plugin manifest for a node type."""
+    """Serialized plugin manifest for a node type.
+
+    ``config_schema`` drives the editor's configuration form and
+    ``required_credentials`` drives its credential selector, so a node is
+    configurable without the UI knowing anything about the node type.
+    """
 
     node_type: str
     display_name: str
@@ -161,6 +204,7 @@ class NodeManifestRead(BaseModel):
     input_keys: list[str] = Field(default_factory=list)
     output_keys: list[str] = Field(default_factory=list)
     config_schema: dict[str, Any] = Field(default_factory=dict)
+    required_credentials: list[CredentialRequirementRead] = Field(default_factory=list)
 
 
 class LoginRequest(BaseModel):
@@ -206,3 +250,58 @@ class OAuth2TokenRead(BaseModel):
 
     access_token: str
     token_type: Literal["bearer"] = "bearer"
+
+
+class PluginNodeRead(BaseModel):
+    """A node type a plugin provides."""
+
+    node_type: str
+    display_name: str
+    description: str
+    category: str
+    version: str
+    required_credentials: list[str]
+    effect: str
+
+
+class ResourceLimitRead(BaseModel):
+    """One requested limit and whether the runtime actually applies it."""
+
+    limit: str
+    value: float | int | None
+    enforcement: str
+    detail: str
+
+
+class PluginRead(BaseModel):
+    """A discovered plugin, its lifecycle state, and what it provides.
+
+    ``status`` is the lifecycle phase; ``bound`` is whether its node types are
+    actually dispatchable; ``healthy`` requires both. A plugin can be READY but
+    unbound when its capability lost a node-type conflict at startup.
+    """
+
+    plugin_id: UUID
+    capability_id: str
+    display_name: str
+    distribution: str
+    version: str
+    description: str
+    runtime: str
+    status: str
+    healthy: bool
+    bound: bool
+    error: str | None
+    discovered_at: datetime
+    initialized_at: datetime | None
+    ready_at: datetime | None
+    stopped_at: datetime | None
+    finished_at: datetime | None
+    active_executions: int
+    restart_count: int
+    consecutive_failures: int
+    last_crash_at: datetime | None
+    restart_at: datetime | None
+    permissions: list[str]
+    limits: list[ResourceLimitRead]
+    nodes: list[PluginNodeRead]

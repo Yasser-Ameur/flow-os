@@ -8,11 +8,13 @@ This module is the entire public surface of the SDK and has zero dependencies.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -62,6 +64,43 @@ class NodeOutcome(StrEnum):
 
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+
+
+class NodeEffect(StrEnum):
+    """What a node does to the outside world, and how it may be retried.
+
+    FlowOS retries a node that *reports* failure according to its retry policy,
+    whatever its effect — the node asserted the outcome. This declaration
+    governs the harder case: the answer was **lost** (the plugin process died,
+    the transport closed, the request timed out). The work may or may not have
+    happened, and only the node author knows whether repeating it is safe.
+
+    Declare the truth. The default is the conservative one.
+    """
+
+    PURE = "pure"
+    """No I/O; output depends only on input. Always safe to repeat."""
+
+    READ_ONLY = "read_only"
+    """Reads external state, changes nothing. Always safe to repeat."""
+
+    IDEMPOTENT = "idempotent"
+    """Changes external state, but the service absorbs a repeat carrying the
+    same :attr:`NodeContext.idempotency_key` instead of applying it twice.
+
+    This is a promise about the **external service**, not about your code.
+    Declare it only when the service genuinely deduplicates — an HTTP API that
+    honours ``Idempotency-Key``, an upsert keyed on a stable id. If you are not
+    sure, you are not sure: leave it ``UNSAFE``.
+    """
+
+    UNSAFE = "unsafe"
+    """Changes external state with no deduplication; **not** safe to repeat.
+
+    The default. A node whose answer is lost is marked ``UNKNOWN`` and the run
+    stops, so a human can reconcile rather than the runtime silently sending a
+    second notification or taking a second payment.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +167,26 @@ class CredentialRequirementSpec:
         )
 
 
+def _as_effect(value: object) -> NodeEffect:
+    """Coerce a wire ``effect`` value, defaulting to the conservative option.
+
+    An unrecognized effect from a newer plugin degrades to ``UNSAFE`` rather
+    than being rejected: an older host must stay forward-compatible, and the
+    safe reading of "I do not understand what this node does" is "do not
+    assume repeating it is safe".
+    """
+    if value is None:
+        return NodeEffect.UNSAFE
+    if isinstance(value, NodeEffect):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"effect must be a string, got {type(value).__name__}")
+    try:
+        return NodeEffect(value)
+    except ValueError:
+        return NodeEffect.UNSAFE
+
+
 @dataclass(frozen=True, slots=True)
 class NodeManifest:
     """Static metadata describing a node type.
@@ -150,6 +209,11 @@ class NodeManifest:
             configuration fields.
         required_credentials: Credentials the node needs at run time; their
             resolved values are delivered through :attr:`NodeContext.credentials`.
+        effect: What this node does to the outside world, which decides whether
+            FlowOS may retry it when the outcome is lost rather than reported.
+            Defaults to :attr:`NodeEffect.UNSAFE` so an author who has not
+            considered retry safety cannot accidentally opt into duplicate
+            side effects.
     """
 
     node_type: str
@@ -162,6 +226,7 @@ class NodeManifest:
     output_keys: tuple[str, ...] = ()
     config_schema: Mapping[str, object] = field(default_factory=dict)
     required_credentials: tuple[CredentialRequirementSpec, ...] = ()
+    effect: NodeEffect = NodeEffect.UNSAFE
 
     def __post_init__(self) -> None:
         if not self.node_type.strip():
@@ -191,6 +256,7 @@ class NodeManifest:
             "required_credentials": [
                 requirement.to_mapping() for requirement in self.required_credentials
             ],
+            "effect": self.effect.value,
         }
 
     @classmethod
@@ -229,6 +295,7 @@ class NodeManifest:
                 _as_mapping(mapping.get("config_schema"), field="config_schema") or {}
             ),
             required_credentials=required_credentials,
+            effect=_as_effect(mapping.get("effect")),
         )
 
 
@@ -285,6 +352,11 @@ class NodeContext:
             scoped to the fields the node may read and are never persisted to
             checkpoints or audit records; an empty mapping means the node needs
             no credentials.
+        trace_id: W3C trace id (32 lowercase hex characters) of the enclosing
+            distributed trace, or ``None`` when tracing is not active. This is
+            a *trace* identifier — never a workflow or execution identifier —
+            and nodes should forward it to external services so a call can be
+            correlated end to end.
     """
 
     workflow_id: UUID
@@ -296,6 +368,7 @@ class NodeContext:
     inputs: Mapping[str, object] = field(default_factory=dict)
     workflow_inputs: Mapping[str, object] = field(default_factory=dict)
     credentials: Mapping[str, object] = field(default_factory=dict)
+    trace_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
@@ -304,6 +377,308 @@ class NodeContext:
         object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
         object.__setattr__(self, "workflow_inputs", MappingProxyType(dict(self.workflow_inputs)))
         object.__setattr__(self, "credentials", MappingProxyType(dict(self.credentials)))
+
+    @property
+    def correlation_id(self) -> str:
+        """Business correlation key for this logical node operation.
+
+        Derived as ``"<execution_id>:<node_id>"``, so it is **stable across
+        retries** of the same node in the same run and **distinct between
+        different nodes** of that run. Send it to external services as the
+        correlation identifier so their records line up with FlowOS runs.
+        """
+        return f"{self.execution_id}:{self.node_id}"
+
+    @property
+    def idempotency_key(self) -> str:
+        """Key an external service can use to deduplicate this operation.
+
+        Identical to :attr:`correlation_id`: one logical side effect per node
+        per run. Because it does not include :attr:`attempt`, a retried node
+        re-sends the same key and a well-behaved service replays the original
+        result instead of performing the side effect twice.
+        """
+        return self.correlation_id
+
+
+#: URL schemes an integration node may target.
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _is_public_address(address: IPv4Address | IPv6Address) -> bool:
+    """Return whether a parsed IP address is in a publicly routable range."""
+    return not (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_private
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    )
+
+
+def _looks_like_a_hostname(host: str) -> bool:
+    """Return whether *host* is a DNS name rather than an encoded address.
+
+    A real hostname's last label always contains a letter — there is no
+    all-numeric TLD. Requiring one closes the classic SSRF bypass where a
+    loopback address is written in a form :func:`ipaddress.ip_address` refuses
+    but the network stack still resolves: ``http://2130706433``,
+    ``http://0177.0.0.1``, ``http://0x7f.1``. Those parse as "not an IP" and
+    would otherwise sail through as if they were domain names.
+    """
+    last_label = host.rsplit(".", 1)[-1]
+    return any(character.isalpha() for character in last_label)
+
+
+def _is_public_host(host: str) -> bool:
+    """Return whether *host* is safe to reach without an explicit allowance."""
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return _is_public_address(ip_address(host))
+    except ValueError:
+        pass
+    # Not a canonical IP literal. Either it is a hostname — accepted, since DNS
+    # rebinding is out of scope for a static check — or it is an address in a
+    # legacy encoding, which is refused rather than trusted.
+    return _looks_like_a_hostname(host)
+
+
+def resolve_endpoint(
+    configured: object,
+    *,
+    default: str,
+    allowed_hosts: Collection[str] = (),
+    key: str = "base_url",
+) -> str:
+    """Validate and normalize the service endpoint an integration node calls.
+
+    Integration nodes take their target from node configuration, and node
+    configuration is written by workflow authors. Without a check that turns
+    any such node into a general-purpose fetcher: a workflow author could
+    point it at an internal address and read the response back as node output,
+    bypassing the SSRF guard the platform applies to ``core.http.request``.
+
+    The rule is "operator decides what is internal":
+
+    * ``configured`` may be omitted, in which case *default* is used — an
+      operator-controlled value (typically an environment variable), so the
+      usual ``http://127.0.0.1:...`` development default stays workable;
+    * a configured endpoint whose host matches *default*'s host, or appears in
+      *allowed_hosts*, is accepted whatever its address range — these are the
+      deployment's own declared services;
+    * any other configured endpoint must be a public address. Loopback,
+      link-local, private, multicast, reserved, and unspecified addresses are
+      refused.
+
+    Fails closed: an unparseable or non-HTTP endpoint is rejected rather than
+    passed through.
+
+    Args:
+        configured: The raw ``base_url`` value from node configuration;
+            ``None`` selects *default*.
+        default: Operator-configured endpoint used when none is configured,
+            and always trusted.
+        allowed_hosts: Additional hostnames the operator declares reachable.
+        key: Configuration key name, used in error messages.
+
+    Returns:
+        The endpoint with any trailing slash removed.
+
+    Raises:
+        ValueError: If the endpoint is malformed, uses an unsupported scheme,
+            has no host, or targets a non-public address that the operator has
+            not declared.
+    """
+    if configured is None:
+        url = default
+    elif isinstance(configured, str) and configured.strip():
+        url = configured.strip()
+    else:
+        raise ValueError(f"config key {key!r} must be a non-empty string")
+
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError(f"config key {key!r} must include a host")
+
+    default_host = (urlparse(default).hostname or "").rstrip(".").lower()
+    declared = {name.strip().rstrip(".").lower() for name in allowed_hosts if name.strip()}
+    if host != default_host and host not in declared and not _is_public_host(host):
+        raise ValueError(
+            f"config key {key!r} targets non-public host {host!r}; "
+            "the operator must declare it as an allowed host"
+        )
+    return url.rstrip("/")
+
+
+class PluginPermission(StrEnum):
+    """What a plugin needs to reach, declared for operator review.
+
+    Separate from what a plugin *provides*. An operator installing a
+    third-party package wants to know it talks to the network and receives
+    credentials before they install it, not after.
+
+    Only :attr:`CREDENTIALS` is enforced by the runtime — a node that declares
+    ``required_credentials`` in a capability that did not request the
+    permission is refused at registration. The rest are declarations: FlowOS
+    cannot stop Python code from opening a socket, and the plugin API says so
+    rather than implying a sandbox that does not exist.
+    """
+
+    NETWORK = "network"
+    FILESYSTEM = "filesystem"
+    CREDENTIALS = "credentials"
+    ENVIRONMENT = "environment"
+    SUBPROCESS = "subprocess"
+
+
+#: How a host should run a plugin, mirroring ``flowforge_contracts.RuntimeKind``.
+RUNTIME_IN_PROCESS = "in_process"
+RUNTIME_PROCESS = "process"
+RUNTIME_REMOTE = "remote"
+
+
+def _permission_values(
+    permissions: Sequence[PluginPermission | str],
+    *,
+    capability_id: str,
+    nodes: Sequence[NodeManifest],
+) -> list[str]:
+    """Normalize declared permissions and check the one that is enforced.
+
+    Raises:
+        ValueError: If a node declares credentials but the capability does not
+            request the ``credentials`` permission. Caught here, at authoring
+            time, rather than at registration in somebody else's deployment.
+    """
+    values: list[str] = []
+    for permission in permissions:
+        value = permission.value if isinstance(permission, PluginPermission) else str(permission)
+        try:
+            PluginPermission(value)
+        except ValueError:
+            raise ValueError(f"unknown plugin permission {value!r}") from None
+        if value not in values:
+            values.append(value)
+    needs_credentials = [node.node_type for node in nodes if node.required_credentials]
+    if needs_credentials and PluginPermission.CREDENTIALS.value not in values:
+        raise ValueError(
+            f"capability {capability_id!r} node(s) {sorted(needs_credentials)} require "
+            f"credentials, so the capability must declare the "
+            f"{PluginPermission.CREDENTIALS.value!r} permission"
+        )
+    return values
+
+
+def capability_manifest(
+    *,
+    capability_id: str,
+    display_name: str,
+    version: str,
+    nodes: Sequence[NodeManifest],
+    namespace: str | None = None,
+    description: str = "",
+    author: str = "",
+    icon: str = "",
+    tags: Sequence[str] = (),
+    categories: Sequence[str] = (),
+    supported_runtime: str = RUNTIME_IN_PROCESS,
+    min_protocol_version: str = "1.0",
+    permissions: Sequence[PluginPermission | str] = (),
+) -> dict[str, object]:
+    """Build the capability manifest a plugin publishes about itself.
+
+    A plugin declares one capability describing what it is and which node types
+    it provides. The host discovers it through the ``flowforge.capabilities``
+    entry-point group, validates it, and uses it as the contract a plugin
+    runtime is held to — a runtime may only serve the node types listed here.
+
+    Deriving ``nodes`` from the very :class:`NodeManifest` objects the node
+    classes already declare is deliberate: it removes the possibility of a
+    manifest promising a node type that no node implements, which is otherwise
+    the easiest way to break a plugin at run time rather than at startup.
+
+    Args:
+        capability_id: Dotted capability id, unique across the deployment (for
+            example ``"notifly"``). Must start with ``namespace``.
+        display_name: Human-readable name.
+        version: Semver-ish version of the capability.
+        nodes: Manifests of every node type this capability provides.
+        namespace: Top-level namespace the capability owns; defaults to
+            *capability_id*. Every node type must start with
+            ``"<namespace>."``.
+        description: Human-readable summary.
+        author: Publisher of the capability.
+        icon: Optional icon identifier.
+        tags: Free-form discovery tags.
+        categories: Editor palette groupings.
+        supported_runtime: ``"in_process"``, ``"process"``, or ``"remote"``.
+        min_protocol_version: Oldest plugin protocol version this plugin
+            accepts from a host.
+        permissions: What this plugin needs to reach. Declaring
+            :attr:`PluginPermission.CREDENTIALS` is **required** if any node
+            declares ``required_credentials``; the host refuses to register a
+            capability that asks for secrets without saying so.
+
+    Returns:
+        The manifest as a plain JSON-compatible mapping — the SDK stays
+        dependency-free, and the host parses it into its own contract type.
+
+    Raises:
+        ValueError: If ``capability_id``/``display_name``/``version`` are
+            blank, ``nodes`` is empty, ``capability_id`` does not start with
+            ``namespace``, or a node type falls outside ``namespace``.
+    """
+    if not capability_id.strip():
+        raise ValueError("capability id must not be blank")
+    if not display_name.strip():
+        raise ValueError("capability display_name must not be blank")
+    if not version.strip():
+        raise ValueError("capability version must not be blank")
+    resolved_namespace = (namespace or capability_id).strip()
+    if not resolved_namespace:
+        raise ValueError("capability namespace must not be blank")
+    if not capability_id.startswith(resolved_namespace):
+        raise ValueError(
+            f"capability id {capability_id!r} must start with namespace {resolved_namespace!r}"
+        )
+    manifests = tuple(nodes)
+    if not manifests:
+        raise ValueError(f"capability {capability_id!r} must declare at least one node")
+    seen: set[str] = set()
+    for manifest in manifests:
+        if not manifest.node_type.startswith(f"{resolved_namespace}."):
+            raise ValueError(
+                f"node type {manifest.node_type!r} must start with namespace {resolved_namespace!r}"
+            )
+        if manifest.node_type in seen:
+            raise ValueError(
+                f"duplicate node type {manifest.node_type!r} in capability {capability_id!r}"
+            )
+        seen.add(manifest.node_type)
+    return {
+        "schema_version": 1,
+        "id": capability_id,
+        "namespace": resolved_namespace,
+        "display_name": display_name,
+        "version": version,
+        "description": description,
+        "author": author,
+        "icon": icon,
+        "tags": list(tags),
+        "categories": list(categories),
+        "nodes": [manifest.to_mapping() for manifest in manifests],
+        "supported_runtime": supported_runtime,
+        "min_protocol_version": min_protocol_version,
+        "permissions": _permission_values(
+            permissions, capability_id=capability_id, nodes=manifests
+        ),
+    }
 
 
 class BaseNode(ABC):

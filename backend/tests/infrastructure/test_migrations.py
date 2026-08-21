@@ -23,7 +23,16 @@ from flowforge.infrastructure.db import Base
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
-EXPECTED_TABLES = frozenset({"audit_events", "credentials", "executions", "users", "workflows"})
+EXPECTED_TABLES = frozenset(
+    {
+        "audit_events",
+        "credentials",
+        "execution_event_history",
+        "executions",
+        "users",
+        "workflows",
+    }
+)
 
 
 def _alembic_config() -> Config:

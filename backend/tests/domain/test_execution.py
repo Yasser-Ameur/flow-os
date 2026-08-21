@@ -257,3 +257,34 @@ def test_execution_state_is_immutable_snapshot() -> None:
     after = before.transition(ExecutionStatus.RUNNING, at=_at())
     assert before.status is ExecutionStatus.PENDING
     assert after.status is ExecutionStatus.RUNNING
+
+
+def test_workflow_snapshot_is_recursively_immutable_and_detached() -> None:
+    config = {"nested": {"items": [1, 2]}}
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        workflow_version=3,
+        workflow_snapshot={"nodes": [{"config": config}]},
+        schedule_sequence=8,
+        status=ExecutionStatus.PENDING,
+        started_at=_at(),
+    )
+    config["nested"]["items"].append(3)
+
+    nodes = state.workflow_snapshot["nodes"]
+    assert isinstance(nodes, tuple)
+    assert nodes[0]["config"]["nested"]["items"] == (1, 2)
+    with pytest.raises(TypeError):
+        nodes[0]["config"]["new"] = True  # type: ignore[index]
+
+
+def test_execution_state_rejects_negative_schedule_sequence() -> None:
+    with pytest.raises(ValueError, match="schedule_sequence"):
+        ExecutionState(
+            execution_id=ExecutionId(uuid4()),
+            workflow_id=WorkflowId(uuid4()),
+            status=ExecutionStatus.PENDING,
+            started_at=_at(),
+            schedule_sequence=-1,
+        )

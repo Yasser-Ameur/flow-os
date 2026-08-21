@@ -22,10 +22,16 @@ if TYPE_CHECKING:
 _DEFAULT_GROUP = "flowforge.nodes"
 
 
+class _FakeDistribution:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
 class _FakeEntryPoint:
     def __init__(self, name: str, node_cls: type[BaseNode], group: str = _DEFAULT_GROUP) -> None:
         self.name = name
         self.group = group
+        self.dist = _FakeDistribution("core-dist")
         self._node_cls = node_cls
 
     def load(self) -> type[BaseNode]:

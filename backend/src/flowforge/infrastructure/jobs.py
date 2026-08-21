@@ -20,6 +20,13 @@ if TYPE_CHECKING:
     from flowforge.application.ports import Job
 
 
+DEFAULT_MAX_PENDING_JOBS = 1024
+
+
+class JobQueueFullError(Exception):
+    """Raised when an in-memory queue reaches its pending-job capacity."""
+
+
 class MemoryJobQueue:
     """A single-process FIFO job queue.
 
@@ -29,7 +36,10 @@ class MemoryJobQueue:
     delivery attempt.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_pending: int = DEFAULT_MAX_PENDING_JOBS) -> None:
+        if max_pending < 1:
+            raise ValueError(f"max_pending must be >= 1, got {max_pending}")
+        self._max_pending = max_pending
         self._pending: deque[Job] = deque()
         self._claims: dict[str, tuple[Job, datetime]] = {}
 
@@ -44,6 +54,10 @@ class MemoryJobQueue:
             pending.job_id == job.job_id for pending in self._pending
         ):
             raise ValueError(f"job {job.job_id} is already enqueued")
+        if len(self._pending) + len(self._claims) >= self._max_pending:
+            raise JobQueueFullError(
+                f"in-memory job queue is full ({self._max_pending} outstanding jobs)"
+            )
         self._pending.append(job)
 
     async def claim(self, *, visibility_seconds: int = 60) -> Job | None:
@@ -91,4 +105,4 @@ class MemoryJobQueue:
             self._pending.append(job)
 
 
-__all__ = ["MemoryJobQueue"]
+__all__ = ["JobQueueFullError", "MemoryJobQueue"]

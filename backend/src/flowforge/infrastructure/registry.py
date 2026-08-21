@@ -1,10 +1,22 @@
 """Entry-point based :class:`NodeRegistry` implementation.
 
-Plugins register a ``flowforge.nodes`` entry point whose value is a dotted path
-to a :class:`flowforge_sdk.BaseNode` subclass. The registry loads every entry
-point once, keys runners by the manifest's ``node_type``, and caches a single
-instance per type. Discovery is lazy: nothing is imported until the registry is
-first queried.
+Distributions register a ``flowforge.nodes`` entry point whose value is a
+dotted path to a :class:`flowforge_sdk.BaseNode` subclass. The registry loads
+every entry point once, keys runners by the manifest's ``node_type``, and
+caches a single instance per type. Discovery is lazy: nothing is imported until
+the registry is first queried.
+
+This is the *simple* node path — the one built-in core nodes use and the one a
+small third-party package can use without publishing a capability manifest. It
+is a discovery source only: the authoritative execution registry is
+:class:`~flowforge.infrastructure.plugins.registry.CapabilityRegistry`, which
+these runners are bound into at composition time.
+
+A distribution that publishes a ``flowforge.capabilities`` manifest is managed
+by the plugin lifecycle instead — discovered, validated, started, isolated, and
+bound as a capability. Such distributions are excluded here (see
+``exclude_distributions``) so the two mechanisms compose rather than race to
+claim the same node types.
 """
 
 from __future__ import annotations
@@ -12,8 +24,13 @@ from __future__ import annotations
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING
 
+from flowforge.domain.policies import NodeEffect, node_effect_from_wire
+
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
     from flowforge.application.ports import NodeRunner
+    from flowforge_contracts.capability import CredentialRequirement
     from flowforge_sdk import NodeManifest
 
 _ENTRY_POINT_GROUP = "flowforge.nodes"
@@ -25,10 +42,20 @@ class EntryPointNodeRegistry:
     Args:
         group: Entry point group used for node discovery. Overridable so a
             deployment can use a custom plugin set.
+        exclude_distributions: Names of installed distributions to skip,
+            typically those managed as capability plugins. Skipping is decided
+            from packaging metadata alone, so an excluded distribution is never
+            imported.
     """
 
-    def __init__(self, *, group: str = _ENTRY_POINT_GROUP) -> None:
+    def __init__(
+        self,
+        *,
+        group: str = _ENTRY_POINT_GROUP,
+        exclude_distributions: Collection[str] = (),
+    ) -> None:
         self._group = group
+        self._excluded = frozenset(exclude_distributions)
         self._runners: dict[str, NodeRunner] = {}
         self._loaded = False
 
@@ -59,19 +86,54 @@ class EntryPointNodeRegistry:
             )
         ]
 
-    def requirements(self, node_type: str) -> tuple[()]:
-        """Return an empty credential requirement list.
+    def requirements(self, node_type: str) -> Sequence[CredentialRequirement]:
+        """Return the credential requirements declared for ``node_type``.
 
-        SDK ``NodeManifest`` values carry no ``required_credentials``, so
-        entry-point nodes never declare credentials; the authoritative
-        capability registry supplies requirements for hosted plugins.
+        Adapted from the node's own :class:`~flowforge_sdk.NodeManifest`, which
+        carries ``required_credentials``. Returning an empty sequence for a
+        node that actually declares credentials would silently disable
+        credential injection and push nodes onto their plaintext fallbacks, so
+        the requirements are read here rather than assumed absent.
+
+        An unknown node type returns an empty sequence so discovery stays
+        lenient.
         """
-        return ()
+        from flowforge_contracts.capability import CredentialRequirement
+
+        self._ensure_loaded()
+        runner = self._runners.get(node_type)
+        if runner is None:
+            return ()
+        return tuple(
+            CredentialRequirement(
+                name=spec.name,
+                credential_type=spec.credential_type,
+                purpose=spec.purpose,
+                scopes=spec.scopes,
+                optional=spec.optional,
+            )
+            for spec in runner.manifest.required_credentials
+        )
+
+    def effect(self, node_type: str) -> NodeEffect:
+        """Return the effect declared on the node's own manifest.
+
+        An unknown node type reports ``UNSAFE``: not knowing what a node does
+        must never be read as "safe to run twice".
+        """
+        self._ensure_loaded()
+        runner = self._runners.get(node_type)
+        if runner is None:
+            return NodeEffect.UNSAFE
+        return node_effect_from_wire(getattr(runner.manifest, "effect", None))
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
         for entry_point in entry_points().select(group=self._group):
+            dist = entry_point.dist
+            if dist is not None and dist.name in self._excluded:
+                continue
             node_cls = entry_point.load()
             manifest = getattr(node_cls, "manifest", None)
             if manifest is None:

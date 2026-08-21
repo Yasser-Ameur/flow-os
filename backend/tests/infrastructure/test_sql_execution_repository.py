@@ -55,6 +55,9 @@ def _state(
     started_at: datetime | None = None,
     finished_at: datetime | None = None,
     error: ExecutionError | None = None,
+    workflow_version: int | None = None,
+    workflow_snapshot: dict[str, object] | None = None,
+    schedule_sequence: int = 0,
 ) -> ExecutionState:
     return ExecutionState(
         execution_id=execution_id or ExecutionId(uuid4()),
@@ -63,6 +66,9 @@ def _state(
         started_at=started_at or datetime.now(UTC),
         finished_at=finished_at,
         error=error,
+        workflow_version=workflow_version,
+        workflow_snapshot=workflow_snapshot or {},
+        schedule_sequence=schedule_sequence,
     )
 
 
@@ -70,11 +76,48 @@ async def test_execution_save_and_get_roundtrip(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     repo = SqlExecutionRepository(session_factory)
-    state = _state()
+    state = _state(
+        workflow_version=7,
+        workflow_snapshot={"name": "original", "nodes": [{"id": "a"}]},
+        schedule_sequence=23,
+    )
 
     await repo.save(state)
 
     assert await repo.get(state.execution_id) == state
+
+
+async def test_execution_identity_cannot_be_overwritten(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(
+        workflow_version=1,
+        workflow_snapshot={"name": "original"},
+        schedule_sequence=5,
+    )
+    await repo.save(state)
+
+    with pytest.raises(ValueError, match="workflow version is immutable"):
+        await repo.save(
+            _state(
+                execution_id=state.execution_id,
+                workflow_id=state.workflow_id,
+                workflow_version=2,
+                workflow_snapshot={"name": "edited"},
+                schedule_sequence=6,
+            )
+        )
+    with pytest.raises(ValueError, match="schedule_sequence cannot move backwards"):
+        await repo.save(
+            _state(
+                execution_id=state.execution_id,
+                workflow_id=state.workflow_id,
+                workflow_version=1,
+                workflow_snapshot={"name": "original"},
+                schedule_sequence=4,
+            )
+        )
 
 
 async def test_execution_get_missing_raises_key_error(
@@ -171,5 +214,24 @@ async def test_execution_repository_satisfies_scheduler(
     (state,) = await executions.list()
     assert state.workflow_id == workflow.id
     assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.workflow_version == workflow.version
+    assert state.workflow_snapshot["name"] == "wf"
+    assert state.schedule_sequence > 0
     assert state.finished_at is not None
     assert state.error is None
+
+
+async def test_execution_event_records_survive_repository_restart_and_remain_bounded(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    execution_id = ExecutionId(uuid4())
+    records = [{"event_id": str(uuid4()), "kind": f"event.{index}"} for index in range(3)]
+    first = SqlExecutionRepository(session_factory)
+    for record in records:
+        await first.append_event_record(execution_id, record, limit=2)
+
+    restarted = SqlExecutionRepository(session_factory)
+    history = await restarted.load_event_records(execution_id)
+
+    assert history.records == tuple(records[1:])
+    assert history.dropped == 1

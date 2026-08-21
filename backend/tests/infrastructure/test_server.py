@@ -148,6 +148,71 @@ async def test_serve_returns_on_eof() -> None:
     assert task.done()
 
 
+async def test_cancel_is_dispatched_while_execute_is_in_flight() -> None:
+    class ControlHandler:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.execute_task: asyncio.Task[object] | None = None
+
+        async def handle(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
+            if method == "execute":
+                self.execute_task = asyncio.current_task()
+                self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    raise RpcRequestError(ErrorCode.CANCELLED, "cancelled") from None
+            if method == "cancel":
+                assert self.execute_task is not None
+                self.execute_task.cancel()
+                return {"status": "cancelled"}
+            raise KeyError(method)
+
+    handler = ControlHandler()
+    host, peer = connect_pair()
+    server = RpcServer(peer, handler, name="concurrent")
+    task = asyncio.create_task(server.serve())
+
+    await host.send({"method": "execute", "id": "execute-1", "params": {}})
+    await asyncio.wait_for(handler.started.wait(), timeout=1)
+    await host.send({"method": "cancel", "id": "cancel-1", "params": {}})
+    responses = [await host.recv(), await host.recv()]
+
+    by_id = {response["id"]: response for response in responses}
+    assert by_id["cancel-1"]["result"] == {"status": "cancelled"}
+    assert by_id["execute-1"]["error"]["code"] == ErrorCode.CANCELLED.value
+    await _shutdown(task, host, peer)
+
+
+async def test_eof_cancels_and_joins_in_flight_request_tasks() -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class BlockingHandler:
+        async def handle(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+            return {}
+
+    host, peer = connect_pair()
+    server = RpcServer(peer, BlockingHandler(), name="leak-check")
+    task = asyncio.create_task(server.serve())
+    await host.send({"method": "execute", "id": "blocked", "params": {}})
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    await host.aclose()
+    await asyncio.wait_for(task, timeout=1)
+
+    assert stopped.is_set()
+    assert not any(
+        "leak-check-execute-blocked" in pending.get_name() for pending in asyncio.all_tasks()
+    )
+    await peer.aclose()
+
+
 async def _shutdown(
     task: asyncio.Task[None],
     host: MessageTransport,

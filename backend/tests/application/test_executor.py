@@ -32,7 +32,7 @@ from flowforge.domain.execution import (
     NodeStatus,
 )
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
-from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
+from flowforge.domain.policies import NodeEffect, RetryPolicy, TimeoutPolicy
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge_contracts.capability import CredentialRequirement
 from flowforge_sdk import NodeContext, NodeResult
@@ -54,19 +54,26 @@ class Runner:
 
 
 class FakeRegistry:
-    """Registry mapping node types to scripted behaviours."""
+    """Registry mapping node types to scripted behaviours.
+
+    Scripted test functions touch nothing external, so nodes default to
+    :attr:`NodeEffect.PURE` here — repeating them is always safe. Tests that
+    care about indeterminate-outcome handling pass ``effects`` explicitly.
+    """
 
     def __init__(
         self,
         runners: Mapping[str, object],
         *,
         requirements: Mapping[str, Sequence[CredentialRequirement]] | None = None,
+        effects: Mapping[str, NodeEffect] | None = None,
     ) -> None:
         self._runners = {
             node_type: behavior if hasattr(behavior, "run") else Runner(behavior)
             for node_type, behavior in runners.items()
         }
         self._requirements = requirements or {}
+        self._effects = effects or {}
 
     def get(self, node_type: str) -> object:
         return self._runners[node_type]
@@ -79,6 +86,9 @@ class FakeRegistry:
 
     def requirements(self, node_type: str) -> Sequence[CredentialRequirement]:
         return self._requirements.get(node_type, ())
+
+    def effect(self, node_type: str) -> NodeEffect:
+        return self._effects.get(node_type, NodeEffect.PURE)
 
 
 class _CredentialProvider:
@@ -238,6 +248,58 @@ async def test_conditional_edge_taken() -> None:
     )
     state = await WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b})).execute()
     assert state.nodes[NodeId("b")].status is NodeStatus.SUCCEEDED
+
+
+async def test_all_join_ignores_inactive_conditional_route() -> None:
+    """A false route is bypassed; it is not an absent ALL-join participant."""
+    seen: list[dict[str, object]] = []
+
+    async def active(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"take": True, "value": "active"})
+
+    async def inactive(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"take": False, "value": "inactive"})
+
+    async def joined(context: NodeContext) -> NodeResult:
+        seen.append(dict(context.inputs))
+        return NodeResult.success()
+
+    plan = _plan(
+        [_node("active"), _node("inactive"), _node("joined")],
+        [
+            _edge("active", "joined", condition="{{ output.take == true }}"),
+            _edge("inactive", "joined", condition="{{ output.take == true }}"),
+        ],
+    )
+
+    state = await WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"active": active, "inactive": inactive, "joined": joined}),
+    ).execute()
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("joined")].status is NodeStatus.SUCCEEDED
+    assert seen == [{"active": {"take": True, "value": "active"}}]
+
+
+async def test_all_join_skips_when_every_conditional_route_is_inactive() -> None:
+    async def source(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"take": False})
+
+    plan = _plan(
+        [_node("a", "source"), _node("b", "source"), _node("joined")],
+        [
+            _edge("a", "joined", condition="{{ output.take == true }}"),
+            _edge("b", "joined", condition="{{ output.take == true }}"),
+        ],
+    )
+    state = await WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"source": source}),
+    ).execute()
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("joined")].status is NodeStatus.SKIPPED
 
 
 async def test_condition_expression_error_fails_execution() -> None:
@@ -633,6 +695,44 @@ async def test_resume_continues_without_rerunning_completed() -> None:
     kinds = [event.kind for event in events]
     assert KIND_EXECUTION_RESUMED in kinds
     assert KIND_EXECUTION_STARTED not in kinds
+
+
+async def test_resume_continues_schedule_sequence_after_durable_high_watermark() -> None:
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan([_node("a")], [])
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        workflow_version=plan.version,
+        status=ExecutionStatus.RUNNING,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("a"): NodeExecution(NodeId("a"))},
+        schedule_sequence=50,
+    )
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    sequence_checkpoints: list[int] = []
+    await _record(bus, events)
+
+    async def save_sequence(state: ExecutionState) -> None:
+        sequence_checkpoints.append(state.schedule_sequence)
+
+    state = await WorkflowExecutor(
+        plan=plan,
+        registry=FakeRegistry({"a": a}),
+        bus=bus,
+    ).execute(
+        execution_id=snapshot.execution_id,
+        resume_from=snapshot,
+        on_sequence_checkpoint=save_sequence,
+    )
+
+    sequences = [event.schedule_sequence for event in events]
+    assert sequences == list(range(51, 51 + len(events)))
+    assert sequence_checkpoints == sequences
+    assert state.schedule_sequence == sequences[-1]
 
 
 async def test_resume_terminal_returns_immediately() -> None:

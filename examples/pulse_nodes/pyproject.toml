@@ -13,6 +13,11 @@ dependencies = [
   "protobuf>=5.26,<8",
 ]
 
+# The capability manifest: what this plugin is, and which node types it owns.
+[project.entry-points."flowforge.capabilities"]
+"pulse" = "flowos_pulse_nodes:CAPABILITY"
+
+# The node implementations the capability's node types resolve to.
 [project.entry-points."flowforge.nodes"]
 publish = "flowos_pulse_nodes.nodes:PublishNode"
 consume = "flowos_pulse_nodes.nodes:ConsumeNode"

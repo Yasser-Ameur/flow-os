@@ -4,14 +4,24 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from flowforge.application.ports import ExecutionRepository, WorkflowRepository
-from flowforge.domain.errors import WorkflowValidationError
-from flowforge.domain.execution import ExecutionState
+from flowforge.application.ports import ExecutionRepository, NodeRegistry, WorkflowRepository
+from flowforge.application.workflow_validation import WorkflowSemanticValidator
+from flowforge.domain.errors import WorkflowValidationError, WorkflowVersionMismatchError
+from flowforge.domain.execution import ExecutionState, workflow_snapshot_data
 from flowforge.domain.identity import Permission, User
 from flowforge.domain.ids import EdgeId, NodeId, WorkflowId
-from flowforge.domain.workflow import Edge, Node, Workflow
+from flowforge.domain.workflow import (
+    Edge,
+    InputAggregation,
+    JoinPolicy,
+    LoopExhaustion,
+    LoopPolicy,
+    Node,
+    Workflow,
+)
 from flowforge.presentation.api.dependencies import (
     get_execution_repository,
+    get_node_registry,
     get_workflow_repository,
     require_permission,
 )
@@ -23,6 +33,7 @@ from flowforge.presentation.api.schemas import (
     WorkflowCreate,
     WorkflowRead,
     WorkflowSummary,
+    WorkflowUpdate,
 )
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
@@ -49,6 +60,7 @@ async def create_workflow(
     body: WorkflowCreate,
     _: User = Depends(require_permission(Permission.WORKFLOW_WRITE)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
+    registry: NodeRegistry = Depends(get_node_registry),
 ) -> WorkflowRead:
     """Create a new workflow from its node/edge definition."""
     try:
@@ -59,9 +71,11 @@ async def create_workflow(
             nodes=[_to_node(node) for node in body.nodes],
             edges=[_to_edge(edge) for edge in body.edges],
             webhook_secret=body.webhook_secret,
+            max_duration_seconds=body.max_duration_seconds,
         )
     except WorkflowValidationError as exc:
         raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
+    _validate_semantics(workflow, registry)
     await repo.save(workflow)
     return _read(workflow)
 
@@ -83,9 +97,10 @@ async def get_workflow(
 @router.put("/{workflow_id}", response_model=WorkflowRead)
 async def update_workflow(
     workflow_id: WorkflowId,
-    body: WorkflowCreate,
+    body: WorkflowUpdate,
     _: User = Depends(require_permission(Permission.WORKFLOW_WRITE)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
+    registry: NodeRegistry = Depends(get_node_registry),
 ) -> WorkflowRead:
     """Replace the definition of the workflow with the given id.
 
@@ -96,6 +111,8 @@ async def update_workflow(
         existing = await repo.get(workflow_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="workflow not found") from None
+    if existing.version != body.expected_version:
+        raise _version_mismatch(body.expected_version, existing.version)
     try:
         workflow = Workflow.create(
             workflow_id=workflow_id,
@@ -104,11 +121,18 @@ async def update_workflow(
             nodes=[_to_node(node) for node in body.nodes],
             edges=[_to_edge(edge) for edge in body.edges],
             webhook_secret=body.webhook_secret,
-            version=existing.version + 1,
+            max_duration_seconds=body.max_duration_seconds,
+            version=body.expected_version + 1,
         )
     except WorkflowValidationError as exc:
         raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
-    await repo.save(workflow)
+    _validate_semantics(workflow, registry)
+    try:
+        await repo.save(workflow, expected_version=body.expected_version)
+    except WorkflowVersionMismatchError as exc:
+        raise _version_mismatch(exc.expected_version, exc.actual_version) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail="workflow not found") from None
     return _read(workflow)
 
 
@@ -147,6 +171,8 @@ def _to_node(node: NodeModel) -> Node:
         node_type=node.node_type,
         name=node.name,
         config=node.config,
+        join_policy=JoinPolicy(node.join_policy),
+        join_threshold=node.join_threshold,
     )
 
 
@@ -157,6 +183,16 @@ def _to_edge(edge: EdgeModel) -> Edge:
         target=NodeId(edge.target),
         condition=edge.condition,
         data_key=edge.data_key,
+        input_key=edge.input_key,
+        aggregation=(InputAggregation(edge.aggregation) if edge.aggregation is not None else None),
+        loop=(
+            LoopPolicy(
+                max_iterations=edge.loop.max_iterations,
+                on_exhaustion=LoopExhaustion(edge.loop.on_exhaustion),
+            )
+            if edge.loop is not None
+            else None
+        ),
     )
 
 
@@ -172,6 +208,8 @@ def _read(workflow: Workflow) -> WorkflowRead:
                 node_type=node.node_type,
                 name=node.name,
                 config=dict(node.config),
+                join_policy=node.join_policy.value,
+                join_threshold=node.join_threshold,
             )
             for node in workflow.nodes.values()
         ],
@@ -182,10 +220,21 @@ def _read(workflow: Workflow) -> WorkflowRead:
                 target=edge.target,
                 condition=edge.condition,
                 data_key=edge.data_key,
+                input_key=edge.input_key,
+                aggregation=edge.aggregation.value if edge.aggregation is not None else None,
+                loop=(
+                    {
+                        "max_iterations": edge.loop.max_iterations,
+                        "on_exhaustion": edge.loop.on_exhaustion.value,
+                    }
+                    if edge.loop is not None
+                    else None
+                ),
             )
             for edge in workflow.edges
         ],
         webhook_enabled=workflow.webhook_secret is not None,
+        max_duration_seconds=workflow.max_duration_seconds,
     )
 
 
@@ -202,6 +251,28 @@ def _validation_detail(exc: WorkflowValidationError) -> list[dict[str, object]]:
     ]
 
 
+def _validate_semantics(workflow: Workflow, registry: NodeRegistry) -> None:
+    issues = WorkflowSemanticValidator(registry).validate(workflow)
+    if issues:
+        exc = WorkflowValidationError(issues)
+        raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
+
+
+def _version_mismatch(expected_version: int, actual_version: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "version_mismatch",
+            "message": (
+                f"workflow version changed: expected {expected_version}, "
+                f"current version is {actual_version}"
+            ),
+            "expected_version": expected_version,
+            "actual_version": actual_version,
+        },
+    )
+
+
 def _execution_read(state: ExecutionState) -> ExecutionRead:
     error = None
     if state.error is not None:
@@ -214,6 +285,8 @@ def _execution_read(state: ExecutionState) -> ExecutionRead:
     return ExecutionRead(
         execution_id=state.execution_id,
         workflow_id=state.workflow_id,
+        workflow_version=state.workflow_version,
+        workflow_snapshot=workflow_snapshot_data(state.workflow_snapshot),
         status=state.status.value,
         started_at=state.started_at,
         finished_at=state.finished_at,

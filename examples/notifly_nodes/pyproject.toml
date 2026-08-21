@@ -12,6 +12,11 @@ dependencies = [
   "httpx>=0.28,<1",
 ]
 
+# The capability manifest: what this plugin is, and which node types it owns.
+[project.entry-points."flowforge.capabilities"]
+"notifly" = "flowos_notifly_nodes:CAPABILITY"
+
+# The node implementations the capability's node types resolve to.
 [project.entry-points."flowforge.nodes"]
 send = "flowos_notifly_nodes.nodes:SendNode"
 poll = "flowos_notifly_nodes.nodes:PollNode"

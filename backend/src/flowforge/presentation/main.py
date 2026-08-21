@@ -13,8 +13,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from arq.connections import ArqRedis
 from fastapi import FastAPI
@@ -27,11 +29,19 @@ from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
     KIND_EXECUTION_SUCCEEDED,
+    KIND_PLUGIN_LOG,
+    KIND_PLUGIN_PROGRESS,
+    KIND_PLUGIN_STATUS,
     EventBus,
+    EventHistoryStore,
+    ExecutionEvent,
+    safe_debug_value,
 )
 from flowforge.application.lifecycle import PluginLifecycleService
 from flowforge.application.scheduler import Scheduler
 from flowforge.config import Settings
+from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
+from flowforge.domain.resources import ConcurrencyLimits, PluginResourcePolicy
 from flowforge.infrastructure.db import create_engine, create_session_factory
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.persistence import (
@@ -44,9 +54,11 @@ from flowforge.infrastructure.persistence import (
 )
 from flowforge.infrastructure.plugins.discovery import EntryPointPluginDiscovery
 from flowforge.infrastructure.plugins.inprocess import InProcessPluginHost
+from flowforge.infrastructure.plugins.isolation import capability_distributions
 from flowforge.infrastructure.plugins.node_binding import bind_entry_point_nodes
 from flowforge.infrastructure.plugins.process_host import ProcessPluginHost
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
+from flowforge.infrastructure.plugins.routing import RuntimeRoutingPluginHost
 from flowforge.infrastructure.queue_arq import ArqJobQueue
 from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
@@ -68,6 +80,7 @@ from flowforge.observability import (
     configure_logging,
     setup_tracing,
 )
+from flowforge.observability.tracing import OtelNodeTracer
 from flowforge.presentation.api.audit import router as audit_router
 from flowforge.presentation.api.auth import router as auth_router
 from flowforge.presentation.api.credentials import router as credentials_router
@@ -75,10 +88,12 @@ from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
 from flowforge.presentation.api.observability import router as observability_router
+from flowforge.presentation.api.plugins import router as plugins_router
 from flowforge.presentation.api.runs import router as runs_router
 from flowforge.presentation.api.streams import router as streams_router
 from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
+from flowforge_contracts.capability import RuntimeKind
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -97,10 +112,62 @@ if TYPE_CHECKING:
         WorkflowRepository,
     )
     from flowforge.domain.ids import PluginId
+    from flowforge.domain.policies import RestartPolicy
 
 WORKER_POLL_INTERVAL_SECONDS = 0.05
 
 logger = logging.getLogger(__name__)
+
+
+def _plugin_notification_event(type_: str, params: Mapping[str, object]) -> ExecutionEvent | None:
+    """Translate a scoped plugin diagnostic into an execution event.
+
+    Process notifications are untrusted input. Only notifications carrying
+    valid workflow and execution UUIDs are published, preventing one plugin's
+    diagnostics from leaking into every connected execution stream. The
+    payload is bounded and redacted before it enters replay history.
+    """
+    nested = params.get("event")
+    payload = nested if isinstance(nested, Mapping) else params
+    raw_type = type_.strip().lower()
+    if raw_type == "event":
+        raw_type = str(payload.get("type", "status")).strip().lower()
+    if raw_type == "progress":
+        kind = KIND_PLUGIN_PROGRESS
+    elif raw_type in {"log", "warning", "error"}:
+        kind = KIND_PLUGIN_LOG
+    elif raw_type in {"status", "completion", "completed"}:
+        kind = KIND_PLUGIN_STATUS
+    else:
+        return None
+
+    raw_execution_id = payload.get("execution_id", params.get("execution_id"))
+    raw_workflow_id = payload.get("workflow_id", params.get("workflow_id"))
+    try:
+        execution_id = ExecutionId(UUID(str(raw_execution_id)))
+        workflow_id = WorkflowId(UUID(str(raw_workflow_id)))
+    except (TypeError, ValueError, AttributeError):
+        logger.warning("ignoring unscoped plugin %s notification", raw_type)
+        return None
+
+    raw_node_id = payload.get("node_id", params.get("node_id"))
+    node_id = NodeId(raw_node_id) if isinstance(raw_node_id, str) and raw_node_id else None
+    raw_attempt = payload.get("attempt", params.get("attempt"))
+    attempt = (
+        raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) else None
+    )
+    raw_reason = payload.get("message") or payload.get("status")
+    bounded_reason = safe_debug_value(raw_reason) if raw_reason is not None else None
+    reason = str(bounded_reason) if bounded_reason is not None else None
+    return ExecutionEvent(
+        kind=kind,
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        node_id=node_id,
+        attempt=attempt,
+        reason=reason,
+        output=safe_debug_value(payload),
+    )
 
 
 class _ProductionResources:
@@ -154,6 +221,9 @@ def create_app(
     plugin_directories: Sequence[str] | None = None,
     plugin_discovery: PluginDiscovery | None = None,
     plugin_host: PluginHost | None = None,
+    restart_policy: RestartPolicy | None = None,
+    concurrency: ConcurrencyLimits | None = None,
+    plugin_resources: PluginResourcePolicy | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -184,12 +254,27 @@ def create_app(
             Tests and memory-constrained deployments can supply a tuned
             instance.
         plugin_directories: Directories scanned for plugin distributions at
-            startup; defaults to :attr:`Settings.plugin_directories`.
+            startup; defaults to :attr:`Settings.plugin_directories`. Empty
+            means "no directory restriction" — every installed distribution
+            publishing a capability is discovered.
         plugin_discovery: Plugin discovery adapter; defaults to
             :class:`~flowforge.infrastructure.plugins.discovery.EntryPointPluginDiscovery`.
-        plugin_host: Plugin host owning each started plugin; defaults to an
-            in-process host backed by *registry*. An out-of-process host is
-            not wired yet.
+        plugin_host: Plugin host owning each started plugin; defaults to a
+            :class:`~flowforge.infrastructure.plugins.routing.RuntimeRoutingPluginHost`
+            that routes each plugin to the runtime its manifest declares.
+            Pass an explicit host to override that routing entirely; crash
+            handling is wired automatically whenever a process host is
+            reachable.
+        concurrency: Bounds on simultaneous node attempts across this worker;
+            defaults to a global cap so a wide fan-out cannot exhaust memory
+            or overwhelm a plugin.
+        plugin_resources: Per-plugin resource limits (concurrency, execution
+            deadline, message sizes). Limits the runtime cannot enforce are
+            reported as delegated rather than silently claimed.
+        restart_policy: How a crashed plugin is recovered; defaults to bounded
+            exponential backoff with a restart budget. Pass
+            ``RestartPolicy(enabled=False)`` to make a crash terminal, which
+            suits deployments where an external supervisor owns recovery.
 
     Returns:
         A fully assembled FastAPI application with all routers registered.
@@ -197,38 +282,66 @@ def create_app(
     Raises:
         ValueError: Production settings are missing ``FLOWOS_DATABASE_URL``
             or ``FLOWOS_REDIS_URL``.
+        NodeBindingError: A built-in node type cannot be registered (for
+            example two installed distributions claim the same node type).
     """
     settings = settings if settings is not None else Settings.from_env()
     configure_logging(settings)
     tracer = setup_tracing(settings)
     metrics = Metrics()
-    capability_registry = CapabilityRegistry()
-    entry_point_registry = EntryPointNodeRegistry()
+    capability_registry = CapabilityRegistry(
+        observer=metrics.observe_plugin_execution,
+        resources=plugin_resources or PluginResourcePolicy(),
+    )
+    # Distributions that publish a capability manifest are owned by the plugin
+    # lifecycle: discovered, validated, isolated, then bound. Excluding them
+    # from the simple entry-point path is what keeps a single execution
+    # authority — otherwise both mechanisms would claim the same node types
+    # and whichever ran first would silently win.
+    capability_owned = capability_distributions()
+    entry_point_registry = EntryPointNodeRegistry(exclude_distributions=capability_owned)
     if registry is not None:
         authoritative_registry = registry
     else:
         bind_entry_point_nodes(capability_registry, entry_point_registry)
         authoritative_registry = capability_registry
-    plugin_host = plugin_host or InProcessPluginHost(entry_point_registry)
+    # Honour each manifest's declared runtime rather than forcing every plugin
+    # into whichever host happens to be wired. A capability that asks for
+    # process isolation gets it; one that asks for in-process hosting avoids
+    # paying for a subprocess.
+    process_host = ProcessPluginHost()
+    plugin_host = plugin_host or RuntimeRoutingPluginHost(
+        {
+            RuntimeKind.IN_PROCESS: InProcessPluginHost(),
+            RuntimeKind.PROCESS: process_host,
+        }
+    )
     plugin_discovery = plugin_discovery or EntryPointPluginDiscovery()
-    plugin_lifecycle = PluginLifecycleService(discovery=plugin_discovery, host=plugin_host)
-    if isinstance(plugin_host, ProcessPluginHost):
+    plugin_lifecycle = PluginLifecycleService(
+        discovery=plugin_discovery,
+        host=plugin_host,
+        restart_policy=restart_policy,
+        bindings=capability_registry,
+        observer=metrics,
+    )
+    crash_source = plugin_host if isinstance(plugin_host, ProcessPluginHost) else None
+    if isinstance(plugin_host, RuntimeRoutingPluginHost):
+        routed = plugin_host.host_for(RuntimeKind.PROCESS)
+        crash_source = routed if isinstance(routed, ProcessPluginHost) else None
+    if crash_source is not None:
 
         async def _on_plugin_crash(plugin_id: PluginId) -> None:
+            # Unbind first: from this moment no execution can be dispatched to
+            # the dead process. Only then does the supervisor decide whether to
+            # restart it or give up.
             capability_registry.unbind(plugin_id)
-            await plugin_lifecycle.mark_failed(plugin_id, "plugin process terminated unexpectedly")
+            metrics.observe_plugin_crash(capability=_capability_of(plugin_lifecycle, plugin_id))
+            await plugin_lifecycle.handle_crash(plugin_id, "plugin process terminated unexpectedly")
 
-        plugin_host.attach_crash_handler(_on_plugin_crash)
+        crash_source.attach_crash_handler(_on_plugin_crash)
     resolved_plugin_directories = (
         plugin_directories if plugin_directories is not None else settings.plugin_directories
     )
-    event_bus = EventBus()
-    for kind in (
-        KIND_EXECUTION_SUCCEEDED,
-        KIND_EXECUTION_FAILED,
-        KIND_EXECUTION_CANCELLED,
-    ):
-        event_bus.subscribe(metrics.execution_finished, kind=kind)
     resources: _ProductionResources | None = None
     user_repository: UserRepository
     audit_log: AuditLogRepository
@@ -252,6 +365,24 @@ def create_app(
         audit_log = InMemoryAuditLogRepository()
         credential_repository = InMemoryCredentialRepository()
         job_queue = queue if queue is not None else MemoryJobQueue()
+    event_store = (
+        execution_repository if isinstance(execution_repository, EventHistoryStore) else None
+    )
+    event_bus = EventBus(history_store=event_store)
+    for kind in (
+        KIND_EXECUTION_SUCCEEDED,
+        KIND_EXECUTION_FAILED,
+        KIND_EXECUTION_CANCELLED,
+    ):
+        event_bus.subscribe(metrics.execution_finished, kind=kind)
+    if crash_source is not None:
+
+        async def _on_plugin_notification(type_: str, params: Mapping[str, object]) -> None:
+            event = _plugin_notification_event(type_, params)
+            if event is not None:
+                await event_bus.publish(event)
+
+        crash_source.attach_notification_handler(_on_plugin_notification)
     app_scheduler = scheduler or Scheduler(
         queue=job_queue,
         provider=workflow_repository,
@@ -260,6 +391,8 @@ def create_app(
         checkpoints=checkpoint_store,
         bus=event_bus,
         credential_provider=StoredCredentialProvider(credential_repository),
+        tracer=OtelNodeTracer(tracer),
+        concurrency=concurrency or ConcurrencyLimits(),
     )
     auth_service = AuthService(
         users=user_repository,
@@ -305,6 +438,7 @@ def create_app(
     app.state.queue = job_queue
     app.state.bus = event_bus
     app.state.plugins = plugin_lifecycle
+    app.state.plugin_host = plugin_host
     app.state.users = user_repository
     app.state.auth = auth_service
     app.state.audit = audit_service
@@ -324,9 +458,18 @@ def create_app(
     app.include_router(executions_router)
     app.include_router(runs_router)
     app.include_router(nodes_router)
+    app.include_router(plugins_router)
     app.include_router(webhooks_router)
     app.include_router(streams_router)
     return app
+
+
+def _capability_of(lifecycle: PluginLifecycleService, plugin_id: PluginId) -> str:
+    """Return the capability id of a plugin, for metric labelling."""
+    for state in lifecycle.plugins:
+        if state.plugin_id == plugin_id:
+            return str(state.capability_id)
+    return "unknown"
 
 
 app = create_app(start_worker=True)

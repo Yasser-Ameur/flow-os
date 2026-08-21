@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from flowforge_contracts.capability import PluginPermission
+
 if TYPE_CHECKING:
     from flowforge.domain.capability import CapabilityIdentity
     from flowforge_contracts.capability import CapabilityManifest
@@ -89,6 +91,20 @@ def validate_manifest(manifest: CapabilityManifest) -> tuple[ContractViolation, 
                     f"{prefix}.node_type",
                     f"node_type {node.node_type!r} must start with namespace "
                     f"{manifest.namespace!r}",
+                )
+            )
+        # The one permission the runtime genuinely enforces. The SDK also
+        # checks this at authoring time, but a third-party plugin can publish
+        # any manifest it likes, so the host verifies rather than trusts:
+        # secrets are never handed to a package that did not declare it needs
+        # them.
+        if node.required_credentials and PluginPermission.CREDENTIALS not in manifest.permissions:
+            violations.append(
+                ContractViolation(
+                    f"{prefix}.required_credentials",
+                    f"node {node.node_type!r} requires credentials but capability "
+                    f"{manifest.id!r} does not declare the "
+                    f"{PluginPermission.CREDENTIALS.value!r} permission",
                 )
             )
 

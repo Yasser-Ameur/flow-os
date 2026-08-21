@@ -1,22 +1,40 @@
 """Out-of-process plugin host.
 
 Plugins whose manifest declares ``supported_runtime: process`` run as separate
-operating-system processes. :class:`ProcessPluginHost` spawns each plugin with
-the configured command, connects to it over stdio with the newline-delimited
-JSON transport, and speaks the plugin protocol through an
+operating-system processes. :class:`ProcessPluginHost` spawns each plugin,
+connects to it over stdio with the newline-delimited JSON transport, and
+speaks the plugin protocol through an
 :class:`~flowforge.infrastructure.protocol.client.RpcClient`.
 
 The session is small and injectable: tests provide a
 :class:`PluginSession` backed by an in-memory transport instead of a real
 subprocess.
 
+Isolation contract
+------------------
+
+A spawned process is told exactly what it is::
+
+    python -m flowforge.infrastructure.plugins.process_plugin \\
+        --distribution <installed-distribution> --capability <capability-id>
+
+so the runtime serves that one capability of that one distribution and nothing
+else (see
+:mod:`~flowforge.infrastructure.plugins.process_plugin`). The host then
+*verifies* rather than trusts: :meth:`ProcessPluginHost.initialize` reconciles
+the manifest the process reports against the manifest discovery found, and
+rejects the handshake when the two disagree on identity, version, runtime kind
+or node set. A plugin therefore cannot quietly serve a different or larger set
+of nodes than the one the host validated and bound.
+
 Robustness contract
 -------------------
 
 The host guarantees three things about process hygiene:
 
-* **No orphaned processes.** A handshake that times out or fails tears the
-  session down; a plugin that dies on its own is reaped by the watch task.
+* **No orphaned processes.** A handshake that times out, fails, or fails
+  reconciliation tears the session down; a plugin that dies on its own is
+  reaped by the watch task.
 * **Bounded shutdown.** The ``shutdown`` RPC is capped at
   ``shutdown_timeout`` seconds and the process reap at the same bound, so
   :meth:`ProcessPluginHost.shutdown` always returns.
@@ -25,10 +43,11 @@ The host guarantees three things about process hygiene:
   ``PluginId`` to the ``on_crash`` callback so the application layer can mark
   the plugin failed and unbind its capabilities.
 
-Security note: the plugin is a full peer of the host process with access to
-whatever the host's user can access. Treat plugin packages as untrusted input;
-deploy them in an isolated environment (container, dedicated user) and only
-install packages you trust.
+Security note: a plugin process runs with the same operating-system privileges
+as the host user — the process boundary bounds *node dispatch*, not the
+operating system. Treat plugin packages as untrusted code and confine them at
+the deployment layer (container, dedicated user, seccomp) when you do not
+control the package. See ``docs/plugins.md``.
 """
 
 from __future__ import annotations
@@ -37,20 +56,23 @@ import asyncio
 import contextlib
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
+from flowforge.application.ports import PluginPackage
 from flowforge.domain.ids import PluginId
 from flowforge.infrastructure.protocol.client import NotificationHandler, RpcClient, RpcError
 from flowforge.infrastructure.protocol.transport import MessageTransport
-from flowforge_contracts.capability import CapabilityManifest
 from flowforge_contracts.protocol import (
+    PROTOCOL_VERSION,
+    RUNTIME_FEATURES,
     ExecuteResult,
     HandshakeResult,
     ProtocolCapabilities,
 )
 
 if TYPE_CHECKING:
+    from flowforge_contracts.capability import CapabilityManifest
     from flowforge_contracts.protocol import ExecuteRequest
 
 logger = logging.getLogger(__name__)
@@ -59,6 +81,44 @@ logger = logging.getLogger(__name__)
 DEFAULT_HANDSHAKE_TIMEOUT = 10.0
 #: Default seconds to allow for the ``shutdown`` RPC and process reap.
 DEFAULT_SHUTDOWN_TIMEOUT = 5.0
+#: Maximum stderr bytes logged for one plugin process. Remaining bytes are
+#: drained silently so an abusive process cannot block or flood host logs.
+PLUGIN_STDERR_LOG_LIMIT_BYTES = 64 * 1024
+#: Module launched for a plugin process.
+PLUGIN_RUNTIME_MODULE = "flowforge.infrastructure.plugins.process_plugin"
+
+
+def reconcile_manifest(declared: CapabilityManifest, reported: CapabilityManifest) -> str | None:
+    """Return why *reported* is unacceptable for *declared*, or ``None`` if it is fine.
+
+    A plugin's handshake is its own account of itself and is never taken on
+    trust. It must match the manifest the host discovered and validated on
+    identity, version and runtime kind, and it must not widen the node set:
+    binding is done from the declared manifest, so a process serving *extra*
+    node types would be serving nodes nothing validated.
+
+    A *narrower* node set is also rejected — the host has already bound the
+    declared nodes, so a missing one would fail only when a workflow used it.
+    """
+    if reported.id != declared.id:
+        return f"plugin reported capability {reported.id!r}, expected {declared.id!r}"
+    if reported.version != declared.version:
+        return (
+            f"plugin reported capability {reported.id!r} version {reported.version!r}, "
+            f"expected {declared.version!r}"
+        )
+    if reported.supported_runtime is not declared.supported_runtime:
+        return (
+            f"plugin reported runtime {reported.supported_runtime.value!r}, "
+            f"expected {declared.supported_runtime.value!r}"
+        )
+    declared_nodes = {node.node_type for node in declared.nodes}
+    reported_nodes = {node.node_type for node in reported.nodes}
+    if extra := sorted(reported_nodes - declared_nodes):
+        return f"plugin serves undeclared node type(s) {extra}"
+    if missing := sorted(declared_nodes - reported_nodes):
+        return f"plugin does not serve declared node type(s) {missing}"
+    return None
 
 
 class PluginSession:
@@ -134,7 +194,7 @@ class PluginSession:
 
 
 #: Signature of the optional session factory injected by tests.
-SessionFactory = Callable[[PluginId, CapabilityManifest], Awaitable[PluginSession]]
+SessionFactory = Callable[[PluginId, PluginPackage], Awaitable[PluginSession]]
 
 #: Signature of the crash notification callback: ``(plugin_id)``.
 CrashHandler = Callable[[PluginId], Awaitable[None]]
@@ -144,9 +204,11 @@ class ProcessPluginHost:
     """Manages one plugin process per :class:`PluginId`.
 
     Args:
-        command: Subprocess argv used to launch a plugin. Defaults to running
-            the ``flowforge.infrastructure.plugins.process_plugin`` module
-            with the current interpreter.
+        command: Subprocess argv *prefix* used to launch a plugin. Defaults to
+            running the ``flowforge.infrastructure.plugins.process_plugin``
+            module with the current interpreter. The plugin's identity
+            (``--distribution``/``--capability``) is always appended by the
+            host, so a custom command cannot launch an unscoped runtime.
         request_timeout: Seconds to wait for an RPC response before failing.
         handshake_timeout: Seconds to allow the ``initialize`` handshake; a
             timeout tears the session down and reports ``FAILED``.
@@ -173,18 +235,14 @@ class ProcessPluginHost:
         on_crash: CrashHandler | None = None,
     ) -> None:
         self._command = (
-            tuple(command)
-            if command is not None
-            else (
-                sys.executable,
-                "-m",
-                "flowforge.infrastructure.plugins.process_plugin",
-            )
+            tuple(command) if command is not None else (sys.executable, "-m", PLUGIN_RUNTIME_MODULE)
         )
         self._timeout = request_timeout
         self._handshake_timeout = handshake_timeout
         self._shutdown_timeout = shutdown_timeout
-        self._handler = notification_handler
+        self._handlers: list[NotificationHandler] = []
+        if notification_handler is not None:
+            self._handlers.append(notification_handler)
         self._factory = session_factory
         self._sessions: dict[PluginId, PluginSession] = {}
         self._watch_tasks: dict[PluginId, asyncio.Task[None]] = {}
@@ -195,7 +253,11 @@ class ProcessPluginHost:
         """Register a coroutine called when a plugin process dies unexpectedly."""
         self._on_crash = handler
 
-    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
+    def attach_notification_handler(self, handler: NotificationHandler) -> None:
+        """Add a handler for notifications from current and future sessions."""
+        self._handlers.append(handler)
+
+    async def start(self, plugin_id: PluginId, package: PluginPackage) -> None:
         """Spawn the plugin process and begin its transport session.
 
         Raises:
@@ -204,29 +266,36 @@ class ProcessPluginHost:
         """
         if plugin_id in self._sessions:
             raise OSError(f"plugin {plugin_id} is already started")
-        logger.info("plugin %s: starting process", plugin_id)
-        session = await self._spawn(plugin_id, manifest)
+        logger.info(
+            "plugin %s: starting process for capability %s from %s",
+            plugin_id,
+            package.capability_id,
+            package.distribution,
+        )
+        session = await self._spawn(plugin_id, package)
         self._sessions[plugin_id] = session
         if session.process is not None:
             self._watch_tasks[plugin_id] = asyncio.create_task(
                 self._watch(plugin_id, session), name=f"watch-{plugin_id}"
             )
 
-    async def initialize(
-        self, plugin_id: PluginId, manifest: CapabilityManifest
-    ) -> HandshakeResult:
-        """Send the ``initialize`` handshake and return the plugin's response.
+    async def initialize(self, plugin_id: PluginId, package: PluginPackage) -> HandshakeResult:
+        """Send the ``initialize`` handshake and reconcile the plugin's answer.
 
-        The handshake is bounded by :attr:`handshake_timeout`. If it times out
-        or fails, the session is torn down so no orphaned process is left
-        behind and the returned :class:`HandshakeResult` carries the error.
+        The handshake is bounded by :attr:`handshake_timeout`. If it times out,
+        fails, or reports a capability that does not match
+        ``package.manifest`` (see :func:`reconcile_manifest`), the session is
+        torn down so no orphaned process is left behind and the returned
+        :class:`HandshakeResult` carries the error.
         """
         session = self._require(plugin_id)
         try:
             result = await asyncio.wait_for(
                 session.client.initialize(
-                    protocol_version="1.0",
-                    capabilities=ProtocolCapabilities(),
+                    protocol_version=PROTOCOL_VERSION,
+                    capabilities=ProtocolCapabilities(
+                        protocol_version=PROTOCOL_VERSION, features=RUNTIME_FEATURES
+                    ),
                 ),
                 timeout=self._handshake_timeout,
             )
@@ -245,10 +314,19 @@ class ProcessPluginHost:
                 error=f"initialize failed: {exc}",
             )
         if not result.ok:
-            logger.warning("plugin %s: initialize failed: %s", plugin_id, result.error)
+            error = result.error or "plugin returned an incomplete handshake"
+            logger.warning("plugin %s: initialize failed: %s", plugin_id, error)
             await self._teardown(plugin_id, session)
-            return result
-        logger.info("plugin %s: ready", plugin_id)
+            return HandshakeResult(
+                capabilities=result.capabilities, manifest=result.manifest, error=error
+            )
+        assert result.manifest is not None
+        mismatch = reconcile_manifest(package.manifest, result.manifest)
+        if mismatch is not None:
+            logger.error("plugin %s: handshake rejected: %s", plugin_id, mismatch)
+            await self._teardown(plugin_id, session)
+            return HandshakeResult(capabilities=None, manifest=None, error=mismatch)
+        logger.info("plugin %s: ready (capability %s)", plugin_id, package.capability_id)
         return result
 
     async def execute(self, plugin_id: PluginId, request: ExecuteRequest) -> ExecuteResult:
@@ -285,14 +363,24 @@ class ProcessPluginHost:
             raise KeyError(f"plugin {plugin_id} has not been started")
         return session
 
-    async def _spawn(self, plugin_id: PluginId, manifest: CapabilityManifest) -> PluginSession:
+    async def _spawn(self, plugin_id: PluginId, package: PluginPackage) -> PluginSession:
         if self._factory is not None:
-            return await self._factory(plugin_id, manifest)
-        return await self._spawn_process(plugin_id)
+            return await self._factory(plugin_id, package)
+        return await self._spawn_process(plugin_id, package)
 
-    async def _spawn_process(self, plugin_id: PluginId) -> PluginSession:
-        process = await asyncio.create_subprocess_exec(
+    def _argv(self, package: PluginPackage) -> tuple[str, ...]:
+        """Return the argv launching *package*'s capability and nothing else."""
+        return (
             *self._command,
+            "--distribution",
+            package.distribution,
+            "--capability",
+            package.capability_id,
+        )
+
+    async def _spawn_process(self, plugin_id: PluginId, package: PluginPackage) -> PluginSession:
+        process = await asyncio.create_subprocess_exec(
+            *self._argv(package),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -312,7 +400,7 @@ class ProcessPluginHost:
         client = RpcClient(
             transport,
             request_timeout=self._timeout,
-            notification_handler=self._handler,
+            notification_handler=self._dispatch_notification,
         )
         await client.start()
         return PluginSession(
@@ -360,15 +448,27 @@ class ProcessPluginHost:
         await self._invoke_crash(plugin_id)
 
     async def _drain_stderr(self, plugin_id: PluginId, stderr: asyncio.StreamReader) -> None:
-        """Read and log a plugin's stderr so the process never blocks on it."""
+        """Drain stderr forever while logging only a bounded prefix."""
+        logged = 0
+        cap_reported = False
         try:
             while True:
                 chunk = await stderr.read(4096)
                 if not chunk:
                     return
-                text = chunk.decode("utf-8", errors="replace").rstrip()
+                remaining = max(0, PLUGIN_STDERR_LOG_LIMIT_BYTES - logged)
+                visible = chunk[:remaining]
+                logged += len(visible)
+                text = visible.decode("utf-8", errors="replace").rstrip()
                 if text:
                     logger.warning("plugin %s stderr: %s", plugin_id, text)
+                if len(chunk) > remaining and not cap_reported:
+                    logger.warning(
+                        "plugin %s stderr log capped at %d bytes; draining remaining output",
+                        plugin_id,
+                        PLUGIN_STDERR_LOG_LIMIT_BYTES,
+                    )
+                    cap_reported = True
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -397,3 +497,8 @@ class ProcessPluginHost:
             await self._on_crash(plugin_id)
         except Exception as exc:
             logger.exception("crash handler failed for plugin %s: %s", plugin_id, exc)
+
+    async def _dispatch_notification(self, type_: str, params: Mapping[str, object]) -> None:
+        """Dispatch a plugin notification to a stable snapshot of handlers."""
+        for handler in tuple(self._handlers):
+            await handler(type_, params)

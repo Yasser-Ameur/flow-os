@@ -33,7 +33,7 @@ Corrupt envelopes fail loudly (``CheckpointCorruptError`` /
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
@@ -47,10 +47,11 @@ from flowforge.domain.execution import (
     NodeExecution,
     NodeStatus,
 )
-from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
+from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 
 #: Version of the checkpoint envelope wire format.
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
+_READABLE_CHECKPOINT_SCHEMA_VERSIONS = frozenset({1, CHECKPOINT_SCHEMA_VERSION})
 
 #: Wire types the envelope may contain at the leaves, used by ``_json_safe``.
 _JSON_SCALARS = (str, int, float, bool)
@@ -87,6 +88,21 @@ class ExecutionCheckpoint:
     workflow_version: int
     state: ExecutionState
     inputs: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.workflow_version < 1:
+            raise ValueError(f"workflow_version must be >= 1, got {self.workflow_version}")
+        if self.state.workflow_version is None:
+            object.__setattr__(
+                self,
+                "state",
+                replace(self.state, workflow_version=self.workflow_version),
+            )
+        elif self.state.workflow_version != self.workflow_version:
+            raise ValueError(
+                "checkpoint workflow_version does not match execution state: "
+                f"{self.workflow_version} != {self.state.workflow_version}"
+            )
 
 
 def _json_safe(value: object) -> object:
@@ -251,7 +267,16 @@ def serialize_checkpoint(checkpoint: ExecutionCheckpoint) -> dict[str, object]:
             "started_at": _iso(state.started_at),
             "finished_at": _iso(state.finished_at),
             "error": _serialize_error(state.error),
+            "workflow_version": state.workflow_version,
+            "workflow_snapshot": _json_safe(state.workflow_snapshot),
+            "schedule_sequence": state.schedule_sequence,
             "nodes": nodes,
+            "loop_iterations": {
+                str(edge_id): iteration
+                for edge_id, iteration in sorted(
+                    state.loop_iterations.items(), key=lambda item: str(item[0])
+                )
+            },
         },
     }
 
@@ -266,7 +291,7 @@ def deserialize_checkpoint(data: Mapping[str, object]) -> ExecutionCheckpoint:
             supported by this reader.
     """
     schema_version = cast("int", _require(data, "schema_version", int))
-    if schema_version != CHECKPOINT_SCHEMA_VERSION:
+    if schema_version not in _READABLE_CHECKPOINT_SCHEMA_VERSIONS:
         raise CheckpointSchemaError(
             f"checkpoint schema version {schema_version} is not readable by this build "
             f"(supported: {CHECKPOINT_SCHEMA_VERSION})"
@@ -291,6 +316,27 @@ def deserialize_checkpoint(data: Mapping[str, object]) -> ExecutionCheckpoint:
     for raw_node in raw_nodes:
         node = _deserialize_node(raw_node)
         nodes[node.node_id] = node
+    raw_iterations = raw_state.get("loop_iterations", {})
+    if not isinstance(raw_iterations, Mapping):
+        raise CheckpointCorruptError("checkpoint field 'loop_iterations' must be a mapping")
+    loop_iterations: dict[EdgeId, int] = {}
+    for edge_id, iteration in raw_iterations.items():
+        if isinstance(iteration, bool) or not isinstance(iteration, int) or iteration < 1:
+            raise CheckpointCorruptError(f"loop iteration for {edge_id!r} must be an integer >= 1")
+        loop_iterations[EdgeId(str(edge_id))] = iteration
+    raw_snapshot = raw_state.get("workflow_snapshot", {})
+    if not isinstance(raw_snapshot, Mapping):
+        raise CheckpointCorruptError("checkpoint field 'workflow_snapshot' must be a mapping")
+    raw_state_version = raw_state.get("workflow_version", workflow_version)
+    if (
+        isinstance(raw_state_version, bool)
+        or not isinstance(raw_state_version, int)
+        or raw_state_version < 1
+    ):
+        raise CheckpointCorruptError("checkpoint field 'workflow_version' must be an integer >= 1")
+    raw_sequence = raw_state.get("schedule_sequence", 0)
+    if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, int) or raw_sequence < 0:
+        raise CheckpointCorruptError("checkpoint field 'schedule_sequence' must be an integer >= 0")
 
     state = ExecutionState(
         execution_id=ExecutionId(
@@ -307,6 +353,10 @@ def deserialize_checkpoint(data: Mapping[str, object]) -> ExecutionCheckpoint:
         finished_at=_from_iso(raw_state.get("finished_at"), field_name="state.finished_at"),
         nodes=nodes,
         error=_deserialize_error(raw_state.get("error")),
+        loop_iterations=loop_iterations,
+        workflow_version=raw_state_version,
+        workflow_snapshot={str(key): value for key, value in raw_snapshot.items()},
+        schedule_sequence=raw_sequence,
     )
     return ExecutionCheckpoint(
         schema_version=schema_version,

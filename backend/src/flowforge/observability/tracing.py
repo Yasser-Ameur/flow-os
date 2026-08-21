@@ -3,11 +3,21 @@
 ``setup_tracing`` configures a global :class:`TracerProvider` with an OTLP/HTTP
 exporter when ``otel_endpoint`` is set and otherwise leaves tracing as a
 no-op, so application code never needs to know whether a collector is attached.
-:class:`TracingMiddleware` wraps every HTTP request in a server span.
+:class:`TracingMiddleware` wraps every HTTP request in a server span and
+:class:`OtelNodeTracer` wraps every node attempt in a child span.
+
+Identifier discipline
+---------------------
+
+``trace_id`` here is the W3C trace id of the active span and nothing else. It
+is *not* a workflow id, execution id, or correlation id — those identify
+FlowOS domain objects and live in their own fields. See
+``docs/observability.md`` for the full convention.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from opentelemetry import trace
@@ -17,9 +27,61 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from flowforge.config import Settings
+
+#: Trace id value meaning "no active trace" in the OpenTelemetry API.
+_INVALID_TRACE_ID = 0
+
+
+def format_trace_id(span: trace.Span) -> str | None:
+    """Return *span*'s W3C trace id as 32 lowercase hex characters, or ``None``.
+
+    Returns ``None`` for a non-recording or invalid span, so callers propagate
+    an honest "no trace" rather than a string of zeroes.
+    """
+    context = span.get_span_context()
+    if context.trace_id == _INVALID_TRACE_ID:
+        return None
+    return format(context.trace_id, "032x")
+
+
+class OtelNodeTracer:
+    """:class:`~flowforge.application.ports.NodeTracer` backed by OpenTelemetry.
+
+    Each node attempt becomes a span named ``node <node_type>`` carrying the
+    workflow, execution, node and attempt identifiers as attributes, so an
+    operator can answer "which execution caused this failure" and "how long did
+    this node take" from the trace alone. No configuration values, inputs, or
+    credentials are ever attached.
+    """
+
+    def __init__(self, tracer: trace.Tracer) -> None:
+        self._tracer = tracer
+
+    @contextmanager
+    def attempt_span(
+        self,
+        *,
+        node_type: str,
+        node_id: str,
+        node_name: str,
+        workflow_id: str,
+        execution_id: str,
+        attempt: int,
+    ) -> Iterator[str | None]:
+        """Open a span for one node attempt, yielding its trace id."""
+        with self._tracer.start_as_current_span(f"node {node_type}") as span:
+            span.set_attribute("flowos.node.type", node_type)
+            span.set_attribute("flowos.node.id", node_id)
+            span.set_attribute("flowos.node.name", node_name)
+            span.set_attribute("flowos.workflow.id", workflow_id)
+            span.set_attribute("flowos.execution.id", execution_id)
+            span.set_attribute("flowos.attempt", attempt)
+            yield format_trace_id(span)
 
 
 def setup_tracing(settings: Settings) -> trace.Tracer:

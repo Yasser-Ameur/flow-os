@@ -6,7 +6,7 @@ authoring, and as the reference implementation for plugin authors.
 
 from __future__ import annotations
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 
 class NoopNode(BaseNode):
@@ -19,6 +19,7 @@ class NoopNode(BaseNode):
         category="core",
         icon="noop",
         version="1.0.0",
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:

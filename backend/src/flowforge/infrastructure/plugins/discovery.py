@@ -3,32 +3,47 @@
 Plugins declare a ``flowforge.capabilities`` entry point whose value is a
 :class:`~flowforge_contracts.capability.CapabilityManifest` instance, a JSON-like
 mapping, or a zero-arg callable returning either. :class:`EntryPointPluginDiscovery`
-finds the distributions installed under the requested directories and returns
-their manifests, so the application layer can register them without knowing how
-they were packaged.
+finds the installed distributions that publish one and returns each as a
+:class:`~flowforge.application.ports.PluginPackage`, so the application layer can
+register them without knowing how they were packaged — and so a host can later
+launch exactly that distribution.
 
 ``flowforge.capabilities`` is an entry-point *group name*, not a Python package
 or module: no ``flowforge.capabilities`` package exists and nothing should import
 it. Plugins register the group via packaging metadata, never by importing it.
+
+Directory scoping
+-----------------
+
+``directories`` restricts discovery to distributions installed *under* those
+paths — the model for a deployment that keeps third-party plugins in a
+dedicated, separately managed tree. An empty sequence means "no directory
+restriction": every installed distribution that publishes a capability is
+discovered, which is what an operator expects after installing a plugin into
+the service environment. The installed environment is the trust boundary in
+that mode; see ``docs/plugins.md`` for the security expectations.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flowforge_contracts.capability import CapabilityManifest
+from flowforge.application.ports import PluginPackage
+from flowforge.infrastructure.plugins.isolation import (
+    CAPABILITY_GROUP,
+    PluginIsolationError,
+    coerce_manifest,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
-#: Entry point group plugins register under.
-CAPABILITY_GROUP = "flowforge.capabilities"
+__all__ = ["CAPABILITY_GROUP", "EntryPointPluginDiscovery"]
 
 
 def _resolve_directories(directories: Sequence[str]) -> tuple[Path, ...]:
@@ -46,17 +61,36 @@ class EntryPointPluginDiscovery:
     def __init__(self, *, group: str = CAPABILITY_GROUP) -> None:
         self._group = group
 
-    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
-        """Return the manifest of every plugin installed under *directories*."""
+    async def discover(self, directories: Sequence[str]) -> Sequence[PluginPackage]:
+        """Return every plugin package discoverable under *directories*.
+
+        An empty *directories* means no directory restriction; see the module
+        docstring. A distribution whose entry point cannot be loaded or does
+        not resolve to a manifest is skipped and logged, so one broken plugin
+        never hides the healthy ones.
+        """
         scan = _resolve_directories(directories)
-        manifests: list[CapabilityManifest] = []
+        packages: list[PluginPackage] = []
         for entry_point in entry_points().select(group=self._group):
-            if not self._installed_under(entry_point, scan):
+            distribution = self._distribution_name(entry_point)
+            if distribution is None:
+                logger.warning(
+                    "skipping plugin entry point %r: no owning distribution", entry_point.name
+                )
                 continue
-            manifest = self._resolve(entry_point)
-            if manifest is not None:
-                manifests.append(manifest)
-        return manifests
+            if scan and not self._installed_under(entry_point, scan):
+                continue
+            package = self._resolve(entry_point, distribution)
+            if package is not None:
+                packages.append(package)
+        return packages
+
+    @staticmethod
+    def _distribution_name(entry_point: EntryPoint) -> str | None:
+        dist = entry_point.dist
+        if dist is None or not dist.name:
+            return None
+        return dist.name
 
     def _installed_under(self, entry_point: EntryPoint, scan: Sequence[Path]) -> bool:
         dist = entry_point.dist
@@ -68,35 +102,16 @@ class EntryPointPluginDiscovery:
                 return True
         return False
 
-    def _resolve(self, entry_point: EntryPoint) -> CapabilityManifest | None:
+    def _resolve(self, entry_point: EntryPoint, distribution: str) -> PluginPackage | None:
+        source = f"plugin {distribution!r} entry point {entry_point.name!r}"
         try:
             value = entry_point.load()
         except Exception as exc:
             logger.warning("failed to load plugin %r: %s", entry_point.name, exc)
             return None
-        return self._coerce(value, entry_point.name)
-
-    def _coerce(self, value: object, name: str) -> CapabilityManifest | None:
-        if isinstance(value, CapabilityManifest):
-            return value
-        if isinstance(value, Mapping):
-            try:
-                return CapabilityManifest.from_mapping(value)
-            except ValueError as exc:
-                logger.warning("plugin %r published an invalid manifest: %s", name, exc)
-                return None
-        if callable(value):
-            try:
-                return self._coerce(value(), name)
-            except Exception as exc:
-                logger.warning("plugin %r manifest factory failed: %s", name, exc)
-                return None
-        to_mapping = getattr(value, "to_mapping", None)
-        if callable(to_mapping):
-            try:
-                return self._coerce(to_mapping(), name)
-            except Exception as exc:
-                logger.warning("plugin %r manifest serialization failed: %s", name, exc)
-                return None
-        logger.warning("plugin %r did not resolve to a capability manifest", name)
-        return None
+        try:
+            manifest = coerce_manifest(value, source=source)
+        except PluginIsolationError as exc:
+            logger.warning("%s", exc)
+            return None
+        return PluginPackage(distribution=distribution, manifest=manifest)

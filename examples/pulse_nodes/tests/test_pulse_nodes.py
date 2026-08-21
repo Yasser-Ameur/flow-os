@@ -156,7 +156,9 @@ async def pulse_server() -> AsyncIterator[tuple[str, _FakeBroker, _FakePubSub]]:
     await server.stop(0)
 
 
-def _context(config: dict[str, object], *, execution_id=None) -> NodeContext:
+def _context(
+    config: dict[str, object], *, execution_id=None, trace_id: str | None = None
+) -> NodeContext:
     return NodeContext(
         workflow_id=uuid4(),
         execution_id=execution_id or uuid4(),
@@ -164,6 +166,7 @@ def _context(config: dict[str, object], *, execution_id=None) -> NodeContext:
         node_name="node",
         attempt=1,
         config=config,
+        trace_id=trace_id,
     )
 
 
@@ -302,11 +305,14 @@ async def test_publish_missing_messages() -> None:
     _assert_failure(result, "'messages'")
 
 
-async def test_publish_defaults_trace_and_correlation_to_execution_id(
+async def test_publish_defaults_trace_and_correlation_from_the_node_context(
     pulse_server: tuple[str, _FakeBroker, _FakePubSub],
 ) -> None:
+    """A published record carries the trace it was published under and the
+    publishing node's correlation id — two distinct identifiers."""
     address, _, pubsub = pulse_server
     execution_id = uuid4()
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
     result = await PublishNode().run(
         _context(
             {
@@ -318,13 +324,32 @@ async def test_publish_defaults_trace_and_correlation_to_execution_id(
                 ],
             },
             execution_id=execution_id,
+            trace_id=trace_id,
         )
     )
     assert result.succeeded
     assert result.outputs["offsets"] == [0, 1]
     for _, _, message in pubsub.log:
-        assert message.trace_id == str(execution_id)
-        assert message.correlation_id == str(execution_id)
+        assert message.trace_id == trace_id
+        assert message.correlation_id == f"{execution_id}:n1"
+
+
+async def test_publish_omits_trace_id_when_no_trace_is_active(
+    pulse_server: tuple[str, _FakeBroker, _FakePubSub],
+) -> None:
+    """An untraced run must not fabricate a trace id from an execution id."""
+    address, _, pubsub = pulse_server
+    execution_id = uuid4()
+    result = await PublishNode().run(
+        _context(
+            {"address": address, "topic": "orders", "messages": [{"payload": "one"}]},
+            execution_id=execution_id,
+        )
+    )
+    assert result.succeeded
+    for _, _, message in pubsub.log:
+        assert message.trace_id == ""
+        assert message.correlation_id == f"{execution_id}:n1"
 
 
 async def test_publish_preserves_explicit_trace_and_correlation(
@@ -350,8 +375,8 @@ async def test_publish_preserves_explicit_trace_and_correlation(
     second = pubsub.log[1][2]
     assert first.trace_id == "t-1"
     assert first.correlation_id == "c-1"
-    assert second.trace_id == str(execution_id)
-    assert second.correlation_id == str(execution_id)
+    assert second.trace_id == ""
+    assert second.correlation_id == f"{execution_id}:n1"
 
 
 async def test_publish_invalid_headers() -> None:

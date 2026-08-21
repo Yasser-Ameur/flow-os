@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 
 from flowforge.infrastructure.nodes._common import merge_inputs
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 
 class DelayNode(BaseNode):
@@ -32,6 +32,7 @@ class DelayNode(BaseNode):
                 "description": "How many seconds to wait before continuing.",
             }
         },
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:

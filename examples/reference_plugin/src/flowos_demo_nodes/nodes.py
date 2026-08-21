@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 
 class SumNode(BaseNode):
@@ -34,6 +34,8 @@ class SumNode(BaseNode):
                 "description": "Payload key holding the list of numbers.",
             }
         },
+        # Arithmetic over the run payload.
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -67,6 +69,8 @@ class UppercaseNode(BaseNode):
                 "description": "Input field to uppercase; defaults to 'text'.",
             }
         },
+        # String transformation of its inputs.
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
@@ -82,8 +86,10 @@ class UppercaseNode(BaseNode):
 def _find_text(inputs: Mapping[str, object], key: str) -> str | None:
     """Return the first string value found for *key* across upstream outputs."""
     for value in inputs.values():
-        if isinstance(value, Mapping) and isinstance(value.get(key), str):
-            return value[key]
-        if isinstance(value, str) and key == "text":
+        if isinstance(value, Mapping):
+            nested = value.get(key)
+            if isinstance(nested, str):
+                return nested
+        elif isinstance(value, str) and key == "text":
             return value
     return None

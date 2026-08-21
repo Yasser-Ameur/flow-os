@@ -12,6 +12,11 @@ dependencies = [
   "httpx>=0.28,<1",
 ]
 
+# The capability manifest: what this plugin is, and which node types it owns.
+[project.entry-points."flowforge.capabilities"]
+"mini.google" = "flowos_minigoogle_nodes:CAPABILITY"
+
+# The node implementations the capability's node types resolve to.
 [project.entry-points."flowforge.nodes"]
 search = "flowos_minigoogle_nodes.nodes:SearchNode"
 suggest = "flowos_minigoogle_nodes.nodes:SuggestNode"

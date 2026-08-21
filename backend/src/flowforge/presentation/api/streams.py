@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import queue as thread_queue
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -26,6 +27,7 @@ from flowforge.application.events import (
     KIND_EXECUTION_SUCCEEDED,
     EventBus,
     ExecutionEvent,
+    safe_debug_value,
 )
 from flowforge.domain.execution import ExecutionStatus
 from flowforge.domain.identity import Permission
@@ -37,6 +39,8 @@ if TYPE_CHECKING:
 
 router = APIRouter(prefix="/ws", tags=["streams"])
 
+STREAM_QUEUE_SIZE = 256
+
 TERMINAL_EVENT_KINDS = frozenset(
     {KIND_EXECUTION_CANCELLED, KIND_EXECUTION_FAILED, KIND_EXECUTION_SUCCEEDED}
 )
@@ -44,6 +48,41 @@ TERMINAL_EVENT_KINDS = frozenset(
 TERMINAL_EXECUTION_STATUSES = frozenset(
     {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
 )
+
+
+class _BoundedEventQueue:
+    """Thread-safe latest-event queue with an explicit drop-oldest policy."""
+
+    def __init__(self, maxsize: int = STREAM_QUEUE_SIZE) -> None:
+        self._queue: thread_queue.Queue[ExecutionEvent] = thread_queue.Queue(maxsize=maxsize)
+        self._dropped = 0
+        self._lock = Lock()
+
+    def put(self, event: ExecutionEvent) -> None:
+        """Enqueue ``event``, dropping the oldest item when the queue is full.
+
+        Keeping the newest item means a terminal event is not stranded behind
+        an unbounded backlog from a slow websocket client.
+        """
+        with self._lock:
+            if self._queue.full():
+                try:
+                    self._queue.get_nowait()
+                except thread_queue.Empty:
+                    pass
+                else:
+                    self._dropped += 1
+            self._queue.put_nowait(event)
+
+    def get_nowait(self) -> ExecutionEvent:
+        return self._queue.get_nowait()
+
+    def take_dropped(self) -> int:
+        """Return and reset the number of events dropped since the last call."""
+        with self._lock:
+            dropped = self._dropped
+            self._dropped = 0
+            return dropped
 
 
 @router.websocket("/executions/{execution_id}")
@@ -68,35 +107,78 @@ async def stream_execution(websocket: WebSocket, execution_id: str) -> None:
         await websocket.send_json({"type": "error", "message": "invalid execution id"})
         await websocket.close(code=1008)
         return
-    try:
-        state = await executions.get(parsed)
-    except KeyError:
-        await websocket.send_json({"type": "error", "message": "execution not found"})
-        await websocket.close(code=1008)
-        return
-
-    incoming: thread_queue.Queue[ExecutionEvent] = thread_queue.Queue()
+    incoming = _BoundedEventQueue()
 
     async def forward(event: ExecutionEvent) -> None:
-        if event.execution_id == parsed:
-            incoming.put(event)
+        incoming.put(event)
 
-    bus.subscribe(forward)
+    # Registration and history capture are atomic. Taking the repository
+    # snapshot afterwards closes the old get-then-subscribe race where an
+    # event could be absent from both the state snapshot and the live queue.
+    replay = await bus.subscribe_with_replay(parsed, forward)
     try:
-        await websocket.send_json({"type": "snapshot", "state": _state_json(state)})
-        if state.status in TERMINAL_EXECUTION_STATUSES:
+        try:
+            state = await executions.get(parsed)
+        except KeyError:
+            await websocket.send_json({"type": "error", "message": "execution not found"})
+            await websocket.close(code=1008)
+            return
+        await websocket.send_json(
+            {
+                "type": "snapshot",
+                "state": _state_json(state),
+                "history": {"retained": replay.retained, "dropped": replay.dropped},
+            }
+        )
+        if replay.dropped:
+            await websocket.send_json(
+                {"type": "gap", "dropped": replay.dropped, "retained": replay.retained}
+            )
+        terminal_seen = state.status in TERMINAL_EXECUTION_STATUSES
+        replayed_ids = {event.event_id for event in replay.events}
+        for event in replay.events:
+            await websocket.send_json({"type": "event", "event": _event_json(event)})
+            if event.kind in TERMINAL_EVENT_KINDS:
+                terminal_seen = True
+        pending_live_drops = 0
+        if terminal_seen:
+            # Events published after the atomic replay boundary but while the
+            # repository snapshot was loading live in ``incoming``. Flush the
+            # bounded queue once so a terminal snapshot cannot reopen the race
+            # by closing before those events are delivered.
+            while True:
+                try:
+                    event = incoming.get_nowait()
+                except thread_queue.Empty:
+                    break
+                pending_live_drops += incoming.take_dropped()
+                if event.event_id in replayed_ids:
+                    continue
+                if pending_live_drops:
+                    await websocket.send_json({"type": "gap", "dropped": pending_live_drops})
+                    pending_live_drops = 0
+                await websocket.send_json({"type": "event", "event": _event_json(event)})
             await websocket.close(code=1000)
             return
         while True:
-            if not incoming.empty():
+            try:
                 event = incoming.get_nowait()
-                await websocket.send_json({"type": "event", "event": _event_json(event)})
-                if event.kind in TERMINAL_EVENT_KINDS:
-                    await websocket.close(code=1000)
-                    return
-            await asyncio.sleep(0.02)
+            except thread_queue.Empty:
+                await asyncio.sleep(0.02)
+                continue
+            pending_live_drops += incoming.take_dropped()
+            if event.event_id in replayed_ids:
+                replayed_ids.remove(event.event_id)
+                continue
+            if pending_live_drops:
+                await websocket.send_json({"type": "gap", "dropped": pending_live_drops})
+                pending_live_drops = 0
+            await websocket.send_json({"type": "event", "event": _event_json(event)})
+            if event.kind in TERMINAL_EVENT_KINDS:
+                await websocket.close(code=1000)
+                return
     finally:
-        bus.unsubscribe(forward)
+        bus.unsubscribe_execution(parsed, forward)
 
 
 def _bearer_token(authorization: str | None) -> str | None:
@@ -144,8 +226,8 @@ def _state_json(state: ExecutionState) -> dict[str, object]:
     if state.error is not None:
         error = {
             "kind": state.error.kind.value,
-            "message": state.error.message,
-            "node_id": state.error.node_id,
+            "message": safe_debug_value(state.error.message),
+            "node_id": str(state.error.node_id) if state.error.node_id is not None else None,
             "attempt": state.error.attempt,
         }
     return {
@@ -163,17 +245,24 @@ def _event_json(event: ExecutionEvent) -> dict[str, object]:
     if event.error is not None:
         error = {
             "kind": event.error.kind.value,
-            "message": event.error.message,
-            "node_id": event.error.node_id,
+            "message": safe_debug_value(event.error.message),
+            "node_id": str(event.error.node_id) if event.error.node_id is not None else None,
             "attempt": event.error.attempt,
         }
     return {
+        "event_id": str(event.event_id),
         "kind": event.kind,
         "execution_id": str(event.execution_id),
         "workflow_id": str(event.workflow_id),
         "timestamp": event.timestamp.isoformat(),
-        "node_id": event.node_id,
+        "node_id": str(event.node_id) if event.node_id is not None else None,
         "attempt": event.attempt,
         "error": error,
-        "output": event.output,
+        "output": safe_debug_value(event.output),
+        "edge_id": str(event.edge_id) if event.edge_id is not None else None,
+        "route_taken": event.route_taken,
+        "reason": safe_debug_value(event.reason),
+        "iteration": event.iteration,
+        "max_iterations": event.max_iterations,
+        "schedule_sequence": event.schedule_sequence,
     }

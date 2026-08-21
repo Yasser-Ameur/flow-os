@@ -18,7 +18,7 @@ from collections.abc import Mapping
 
 from flowforge.application.expressions import ExpressionError
 from flowforge.infrastructure.nodes._common import merge_inputs
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
 _VARIABLE = re.compile(r"\$(?P<dollar>\$)|\$(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)")
 
@@ -43,6 +43,7 @@ class TemplateNode(BaseNode):
                 ),
             }
         },
+        effect=NodeEffect.PURE,
     )
 
     async def run(self, context: NodeContext) -> NodeResult:

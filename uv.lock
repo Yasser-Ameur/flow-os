@@ -12,6 +12,7 @@ members = [
     "flowforge",
     "flowforge-contracts",
     "flowforge-sdk",
+    "flowos-demo-nodes",
     "flowos-minigoogle-nodes",
     "flowos-notifly-nodes",
     "flowos-pulse-nodes",
@@ -529,6 +530,17 @@ source = { editable = "contracts" }
 name = "flowforge-sdk"
 version = "0.1.0"
 source = { editable = "sdk" }
+
+[[package]]
+name = "flowos-demo-nodes"
+version = "0.1.0"
+source = { editable = "examples/reference_plugin" }
+dependencies = [
+    { name = "flowforge-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "flowforge-sdk", editable = "sdk" }]
 
 [[package]]
 name = "flowos-minigoogle-nodes"

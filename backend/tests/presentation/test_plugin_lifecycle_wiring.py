@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 
+from flowforge.application.ports import PluginPackage
 from flowforge.domain.execution import ExecutionStatus
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.plugin import PluginStatus
@@ -41,14 +42,20 @@ def _manifest(capability_id: str, node_type: str) -> CapabilityManifest:
     )
 
 
+def _package(manifest: CapabilityManifest, distribution: str | None = None) -> PluginPackage:
+    return PluginPackage(
+        distribution=distribution or manifest.id.replace(".", "-"), manifest=manifest
+    )
+
+
 class _FakeDiscovery:
-    def __init__(self, manifests: Sequence[CapabilityManifest] = ()) -> None:
-        self._manifests = manifests
+    def __init__(self, packages: Sequence[PluginPackage] = ()) -> None:
+        self._packages = packages
         self.directories: list[Sequence[str]] = []
 
-    async def discover(self, directories: Sequence[str]) -> Sequence[CapabilityManifest]:
+    async def discover(self, directories: Sequence[str]) -> Sequence[PluginPackage]:
         self.directories.append(directories)
-        return self._manifests
+        return self._packages
 
 
 class _FakeHost:
@@ -67,19 +74,17 @@ class _FakeHost:
         self.shutdown_calls: list[str] = []
         self._capability_by_plugin: dict[PluginId, str] = {}
 
-    async def start(self, plugin_id: PluginId, manifest: CapabilityManifest) -> None:
-        if manifest.id in self.fail_on_start:
-            raise OSError(f"cannot start {manifest.id}")
-        self._capability_by_plugin[plugin_id] = manifest.id
-        self.started.append(manifest.id)
+    async def start(self, plugin_id: PluginId, package: PluginPackage) -> None:
+        if package.capability_id in self.fail_on_start:
+            raise OSError(f"cannot start {package.capability_id}")
+        self._capability_by_plugin[plugin_id] = package.capability_id
+        self.started.append(package.capability_id)
 
-    async def initialize(
-        self, plugin_id: PluginId, manifest: CapabilityManifest
-    ) -> HandshakeResult:
-        self.initialized.append(manifest.id)
-        if manifest.id in self.fail_handshake:
-            return HandshakeResult(error=f"unsupported {manifest.id}")
-        return HandshakeResult(capabilities=ProtocolCapabilities(), manifest=manifest)
+    async def initialize(self, plugin_id: PluginId, package: PluginPackage) -> HandshakeResult:
+        self.initialized.append(package.capability_id)
+        if package.capability_id in self.fail_handshake:
+            return HandshakeResult(error=f"unsupported {package.capability_id}")
+        return HandshakeResult(capabilities=ProtocolCapabilities(), manifest=package.manifest)
 
     async def shutdown(self, plugin_id: PluginId) -> None:
         self.shutdown_calls.append(self._capability_by_plugin.get(plugin_id, "unknown"))
@@ -96,7 +101,7 @@ def _core_noop_workflow() -> Workflow:
 
 @pytest.mark.asyncio
 async def test_startup_discovers_starts_and_binds_plugins() -> None:
-    discovery = _FakeDiscovery([_manifest("acme.dummy", "acme.dummy.thing")])
+    discovery = _FakeDiscovery([_package(_manifest("acme.dummy", "acme.dummy.thing"))])
     host = _FakeHost()
     app = create_app(plugin_discovery=discovery, plugin_host=host)
 
@@ -130,8 +135,8 @@ async def test_plugin_directories_parameter_is_passed_to_discovery() -> None:
 async def test_failed_plugin_does_not_block_healthy_ones() -> None:
     discovery = _FakeDiscovery(
         [
-            _manifest("acme.broken", "acme.broken.search"),
-            _manifest("acme.dummy", "acme.dummy.thing"),
+            _package(_manifest("acme.broken", "acme.broken.search")),
+            _package(_manifest("acme.dummy", "acme.dummy.thing")),
         ]
     )
     host = _FakeHost(fail_on_start={"acme.broken"})
@@ -149,7 +154,7 @@ async def test_failed_plugin_does_not_block_healthy_ones() -> None:
 
 @pytest.mark.asyncio
 async def test_handshake_failure_leaves_plugin_unbound() -> None:
-    discovery = _FakeDiscovery([_manifest("acme.dummy", "acme.dummy.thing")])
+    discovery = _FakeDiscovery([_package(_manifest("acme.dummy", "acme.dummy.thing"))])
     host = _FakeHost(fail_handshake={"acme.dummy"})
     app = create_app(plugin_discovery=discovery, plugin_host=host)
 
@@ -161,23 +166,28 @@ async def test_handshake_failure_leaves_plugin_unbound() -> None:
 
 
 @pytest.mark.asyncio
-async def test_duplicate_capability_binding_marks_second_plugin_failed() -> None:
+async def test_duplicate_node_type_marks_second_plugin_failed_and_stops_it() -> None:
     discovery = _FakeDiscovery(
         [
-            _manifest("acme.dup", "acme.dup.a"),
-            _manifest("acme.dup", "acme.dup.b"),
+            # Distinct capabilities whose namespaces nest, so both manifests
+            # validate yet both claim the same node type.
+            _package(_manifest("acme", "acme.shared.a"), "acme-one"),
+            _package(_manifest("acme.shared", "acme.shared.a"), "acme-two"),
         ]
     )
     host = _FakeHost()
     app = create_app(plugin_discovery=discovery, plugin_host=host)
 
     async with app.router.lifespan_context(app):
-        statuses = {state.status for state in app.state.plugins.plugins}
-        assert statuses == {PluginStatus.READY, PluginStatus.FAILED}
-        assert "acme.dup.a" in app.state.registry
-        assert "acme.dup.b" not in app.state.registry
+        statuses = {state.capability_id: state.status for state in app.state.plugins.plugins}
+        assert statuses == {
+            "acme": PluginStatus.READY,
+            "acme.shared": PluginStatus.FAILED,
+        }
+        assert "acme.shared.a" in app.state.registry
 
-    assert host.shutdown_calls == ["acme.dup"]
+    # The rejected plugin is shut down again rather than left running unbound.
+    assert sorted(host.shutdown_calls) == ["acme", "acme.shared"]
 
 
 @pytest.mark.asyncio
@@ -192,7 +202,7 @@ async def test_no_plugins_discovered_is_a_noop() -> None:
 
 @pytest.mark.asyncio
 async def test_capability_registry_is_the_executor_authority() -> None:
-    discovery = _FakeDiscovery([_manifest("acme.dummy", "acme.dummy.thing")])
+    discovery = _FakeDiscovery([_package(_manifest("acme.dummy", "acme.dummy.thing"))])
     host = _FakeHost()
     app = create_app(plugin_discovery=discovery, plugin_host=host)
 

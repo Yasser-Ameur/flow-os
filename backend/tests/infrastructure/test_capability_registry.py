@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -37,6 +38,22 @@ class _EchoHost:
     async def execute(self, plugin_id: PluginId, request: ExecuteRequest) -> ExecuteResult:
         self.calls.append((plugin_id, request))
         return self.result
+
+
+class _CancellableHost(_EchoHost):
+    def __init__(self) -> None:
+        super().__init__("cancellable")
+        self.started = asyncio.Event()
+        self.cancelled: list[tuple[PluginId, str]] = []
+
+    async def execute(self, plugin_id: PluginId, request: ExecuteRequest) -> ExecuteResult:
+        self.calls.append((plugin_id, request))
+        self.started.set()
+        await asyncio.Event().wait()
+        return self.result
+
+    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
+        self.cancelled.append((plugin_id, execution_id))
 
 
 class _Runner:
@@ -264,7 +281,14 @@ async def test_host_backed_runner_dispatches_through_host() -> None:
     assert request.inputs == {"x": 2}
     assert request.config == {"a": 1}
     assert request.execution_id == str(context.execution_id)
-    assert request.trace_id == str(context.workflow_id)
+    # A workflow id is not a trace id: they travel in their own fields.
+    assert request.workflow_id == str(context.workflow_id)
+    assert request.trace_id == context.trace_id
+    assert request.node_id == context.node_id
+    assert request.node_name == context.node_name
+    assert request.attempt == context.attempt
+    assert request.workflow_inputs == context.workflow_inputs
+    assert request.correlation_id == f"{context.execution_id}:{context.node_id}"
 
 
 async def test_host_backed_runner_maps_failure() -> None:
@@ -283,6 +307,22 @@ async def test_host_backed_runner_maps_failure() -> None:
 
     assert not result.succeeded
     assert result.error == "boom"
+
+
+async def test_cancelling_host_backed_runner_forwards_remote_cancel() -> None:
+    registry = CapabilityRegistry()
+    plugin_id = _plugin_id()
+    host = _CancellableHost()
+    registry.bind(plugin_id, _manifest("acme", ("acme.a",)), host)
+    context = _context()
+    task = asyncio.create_task(registry.get("acme.a").run(context))
+    await asyncio.wait_for(host.started.wait(), timeout=1)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert host.cancelled == [(plugin_id, str(context.execution_id))]
 
 
 async def test_execute_dispatches_request_to_host() -> None:

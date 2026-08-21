@@ -49,11 +49,24 @@ class ExecutionRow(Base):
 
     execution_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     workflow_id: Mapped[UUID] = mapped_column(Uuid, nullable=False, index=True)
+    workflow_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    workflow_snapshot: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    schedule_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     checkpoint: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+
+
+class ExecutionEventHistoryRow(Base):
+    """A bounded, safely serialized event replay for one execution."""
+
+    __tablename__ = "execution_event_history"
+
+    execution_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    events: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False)
+    dropped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class UserRow(Base):

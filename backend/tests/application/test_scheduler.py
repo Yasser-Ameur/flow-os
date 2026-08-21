@@ -21,7 +21,7 @@ from flowforge.application.scheduler import Scheduler
 from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
 from flowforge.domain.execution import ErrorKind, ExecutionState, ExecutionStatus, NodeStatus
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
-from flowforge.domain.workflow import Edge, Node, Workflow
+from flowforge.domain.workflow import Edge, LoopPolicy, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
 from flowforge.infrastructure.repositories import (
     InMemoryCheckpointStore,
@@ -550,6 +550,90 @@ async def test_resume_continues_after_worker_crash() -> None:
     assert len(seen_b) == 1
 
 
+async def test_repeated_resume_never_reuses_schedule_sequence() -> None:
+    calls: list[str] = []
+    sequences: list[int] = []
+    checkpoints = InMemoryCheckpointStore()
+    workflow = _workflow(
+        [_node("a"), _node("b"), _node("c")],
+        [_edge("a", "b"), _edge("b", "c")],
+    )
+    registry = StubRegistry(
+        {node_id: _recording_noop(node_id, calls) for node_id in ("a", "b", "c")}
+    )
+    execution_id = ExecutionId(uuid4())
+
+    async def run_until_crash(
+        crash_node: str,
+        *,
+        resume: bool,
+    ) -> None:
+        bus = EventBus()
+
+        async def record(event: ExecutionEvent) -> None:
+            if event.schedule_sequence is not None:
+                sequences.append(event.schedule_sequence)
+
+        async def crash(event: ExecutionEvent) -> None:
+            if event.kind == KIND_NODE_STARTED and event.node_id == NodeId(crash_node):
+                raise RuntimeError(f"worker crashed at {crash_node}")
+
+        bus.subscribe(record)
+        bus.subscribe(crash)
+        scheduler = _make_scheduler(
+            queue=MemoryJobQueue(),
+            workflows={workflow.id: workflow},
+            registry=registry,
+            bus=bus,
+            checkpoints=checkpoints,
+        )
+        await scheduler.submit(
+            workflow_id=workflow.id,
+            execution_id=None if resume else execution_id,
+            resume_from=execution_id if resume else None,
+        )
+        with pytest.raises(RuntimeError, match=crash_node):
+            await scheduler.run_one()
+
+    await run_until_crash("b", resume=False)
+    first_high_watermark = (await checkpoints.get(execution_id)).state.schedule_sequence
+    assert first_high_watermark == sequences[-1]
+
+    await run_until_crash("c", resume=True)
+    second_high_watermark = (await checkpoints.get(execution_id)).state.schedule_sequence
+    assert second_high_watermark == sequences[-1]
+    assert second_high_watermark > first_high_watermark
+
+    final_bus = EventBus()
+
+    async def record_final(event: ExecutionEvent) -> None:
+        if event.schedule_sequence is not None:
+            sequences.append(event.schedule_sequence)
+
+    final_bus.subscribe(record_final)
+    final = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=registry,
+        bus=final_bus,
+        checkpoints=checkpoints,
+    )
+    await final.submit(workflow_id=workflow.id, resume_from=execution_id)
+    assert await final.run_one() is True
+
+    assert calls == ["a", "b", "c"]
+    assert sequences == sorted(sequences)
+    assert len(sequences) == len(set(sequences))
+
+
+def _recording_noop(node_id: str, calls: list[str]):
+    async def run(context: NodeContext) -> NodeResult:
+        calls.append(node_id)
+        return NodeResult.success()
+
+    return run
+
+
 async def test_resume_restores_original_inputs() -> None:
     seen: list[dict[str, object]] = []
     checkpoints = InMemoryCheckpointStore()
@@ -592,6 +676,137 @@ async def test_resume_restores_original_inputs() -> None:
     assert await second_scheduler.run_one() is True
 
     assert seen == [{"x": 1}, {"x": 1}]
+    assert (await checkpoints.get(execution_id)).inputs == {"x": 1}
+
+
+async def test_bounded_loop_resume_after_crash_keeps_iteration_and_inputs() -> None:
+    seen: list[tuple[str, dict[str, object]]] = []
+    checkpoints = InMemoryCheckpointStore()
+
+    async def node_a(context: NodeContext) -> NodeResult:
+        seen.append(("a", dict(context.workflow_inputs)))
+        return NodeResult.success()
+
+    async def node_b(context: NodeContext) -> NodeResult:
+        seen.append(("b", dict(context.workflow_inputs)))
+        return NodeResult.success({"again": True})
+
+    loop_edge = Edge(
+        id=EdgeId("b-a-loop"),
+        source=NodeId("b"),
+        target=NodeId("a"),
+        loop=LoopPolicy(max_iterations=3),
+    )
+    workflow = _workflow(
+        [_node("a"), _node("b")],
+        [_edge("a", "b"), loop_edge],
+    )
+    execution_id = ExecutionId(uuid4())
+
+    async def crash_on_third_iteration(event: ExecutionEvent) -> None:
+        if (
+            event.kind == KIND_NODE_STARTED
+            and event.node_id == NodeId("b")
+            and event.iteration == 3
+        ):
+            raise RuntimeError("crash during loop iteration three")
+
+    first_bus = EventBus()
+    first_bus.subscribe(crash_on_third_iteration)
+    first = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": node_a, "b": node_b}),
+        bus=first_bus,
+        checkpoints=checkpoints,
+    )
+    await first.submit(
+        workflow_id=workflow.id,
+        execution_id=execution_id,
+        payload={"original": True},
+    )
+
+    with pytest.raises(RuntimeError, match="iteration three"):
+        await first.run_one()
+
+    crashed = await checkpoints.get(execution_id)
+    assert crashed.state.loop_iterations[EdgeId("b-a-loop")] == 2
+    # The crash lands between batches of iteration three. Checkpoints are
+    # iteration frontiers, so its already-started first batch is delivered at
+    # least once and may run again on resume.
+    assert [name for name, _ in seen] == ["a", "b", "a", "b", "a"]
+
+    second = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": node_a, "b": node_b}),
+        checkpoints=checkpoints,
+    )
+    await second.submit(
+        workflow_id=workflow.id,
+        resume_from=execution_id,
+        payload={"original": False},
+    )
+    assert await second.run_one() is True
+
+    resumed = await checkpoints.get(execution_id)
+    assert resumed.state.loop_iterations[EdgeId("b-a-loop")] == 3
+    assert [name for name, _ in seen] == ["a", "b", "a", "b", "a", "a", "b"]
+    assert sum(name == "b" for name, _ in seen) == 3
+    assert all(inputs == {"original": True} for _, inputs in seen)
+    assert resumed.inputs == {"original": True}
+
+
+async def test_scheduler_cancels_an_active_execution_and_cleans_registry() -> None:
+    started = asyncio.Event()
+    executions = InMemoryExecutionRepository()
+
+    async def blocking(context: NodeContext) -> NodeResult:
+        started.set()
+        await asyncio.Event().wait()
+        return NodeResult.success()
+
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": blocking}),
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+    worker = asyncio.create_task(scheduler.run_one())
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    assert await scheduler.cancel(execution_id) is True
+    assert await asyncio.wait_for(worker, timeout=2) is True
+    assert (await executions.get(execution_id)).status is ExecutionStatus.CANCELLED
+    assert await scheduler.cancel(execution_id) is False
+
+
+async def test_execution_snapshot_excludes_webhook_secret() -> None:
+    executions = InMemoryExecutionRepository()
+    secret = "do-not-persist-this-webhook-secret"
+    workflow = Workflow.create(
+        workflow_id=WorkflowId(uuid4()),
+        name="safe snapshot",
+        nodes=[_node("a")],
+        edges=[],
+        webhook_secret=secret,
+    )
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+    assert await scheduler.run_one() is True
+
+    state = await executions.get(execution_id)
+    assert state.workflow_snapshot["webhook_enabled"] is True
+    assert secret not in repr(state.workflow_snapshot)
 
 
 async def test_resume_rejects_workflow_version_mismatch() -> None:

@@ -9,7 +9,12 @@ them (same port, different implementation).
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING
+
+from flowforge.application.events import StoredEventRecords
+from flowforge.domain.errors import WorkflowVersionMismatchError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -36,8 +41,18 @@ class InMemoryWorkflowRepository:
     def __init__(self) -> None:
         self._workflows: dict[WorkflowId, Workflow] = {}
 
-    async def save(self, workflow: Workflow) -> None:
-        """Upsert ``workflow``; later versions replace earlier ones."""
+    async def save(self, workflow: Workflow, *, expected_version: int | None = None) -> None:
+        """Upsert ``workflow``, optionally using an atomic version guard."""
+        if expected_version is not None:
+            try:
+                current = self._workflows[workflow.id]
+            except KeyError:
+                raise KeyError(f"workflow {workflow.id} not found") from None
+            if current.version != expected_version:
+                raise WorkflowVersionMismatchError(
+                    expected_version=expected_version,
+                    actual_version=current.version,
+                )
         self._workflows[workflow.id] = workflow
 
     async def get(self, workflow_id: WorkflowId) -> Workflow:
@@ -63,9 +78,35 @@ class InMemoryExecutionRepository:
 
     def __init__(self) -> None:
         self._states: dict[ExecutionId, ExecutionState] = {}
+        self._event_records: dict[ExecutionId, list[dict[str, object]]] = {}
+        self._event_dropped: dict[ExecutionId, int] = {}
 
     async def save(self, state: ExecutionState) -> None:
         """Upsert ``state`` as the latest snapshot for its execution."""
+        existing = self._states.get(state.execution_id)
+        if existing is not None:
+            if existing.workflow_id != state.workflow_id:
+                raise ValueError(f"execution {state.execution_id} workflow identity is immutable")
+            if (
+                existing.workflow_version is not None
+                and state.workflow_version is not None
+                and existing.workflow_version != state.workflow_version
+            ):
+                raise ValueError(f"execution {state.execution_id} workflow version is immutable")
+            if (
+                existing.workflow_snapshot
+                and state.workflow_snapshot
+                and existing.workflow_snapshot != state.workflow_snapshot
+            ):
+                raise ValueError(f"execution {state.execution_id} workflow snapshot is immutable")
+            if state.schedule_sequence < existing.schedule_sequence:
+                raise ValueError(
+                    f"execution {state.execution_id} schedule_sequence cannot move backwards"
+                )
+            if state.workflow_version is None and existing.workflow_version is not None:
+                state = replace(state, workflow_version=existing.workflow_version)
+            if not state.workflow_snapshot and existing.workflow_snapshot:
+                state = replace(state, workflow_snapshot=existing.workflow_snapshot)
         self._states[state.execution_id] = state
 
     async def get(self, execution_id: ExecutionId) -> ExecutionState:
@@ -84,6 +125,31 @@ class InMemoryExecutionRepository:
             )
         return tuple(
             sorted(self._states.values(), key=lambda state: state.started_at, reverse=True)
+        )
+
+    async def append_event_record(
+        self,
+        execution_id: ExecutionId,
+        record: Mapping[str, object],
+        *,
+        limit: int,
+    ) -> None:
+        """Append a safe event record and retain only the newest ``limit``."""
+        if limit <= 0:
+            raise ValueError("event history limit must be positive")
+        records = self._event_records.setdefault(execution_id, [])
+        records.append(deepcopy(dict(record)))
+        overflow = max(0, len(records) - limit)
+        if overflow:
+            del records[:overflow]
+            self._event_dropped[execution_id] = self._event_dropped.get(execution_id, 0) + overflow
+
+    async def load_event_records(self, execution_id: ExecutionId) -> StoredEventRecords:
+        """Return an isolated copy of bounded event records and drop metadata."""
+        records = self._event_records.get(execution_id, ())
+        return StoredEventRecords(
+            records=tuple(deepcopy(record) for record in records),
+            dropped=self._event_dropped.get(execution_id, 0),
         )
 
 
