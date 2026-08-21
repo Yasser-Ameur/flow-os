@@ -46,6 +46,7 @@ flowforge-contracts = { workspace = true }
 dev = [
   "fakeredis>=2.37.0",
   "httpx>=0.28,<1",
+  "hypothesis>=6.165.10",
   "mypy>=1.14,<2",
   "pytest>=8.3,<9",
   "pytest-asyncio>=0.25,<1",
