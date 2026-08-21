@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 
 from flowforge.domain.checkpoint import deserialize_checkpoint, serialize_checkpoint
@@ -99,26 +99,7 @@ class SqlCheckpointStore:
                     "its checkpoint was being written"
                 )
             snapshot = workflow_snapshot_data(checkpoint.state.workflow_snapshot)
-            if row.workflow_id != checkpoint.state.workflow_id:
-                raise ValueError(
-                    f"execution {checkpoint.state.execution_id} workflow identity is immutable"
-                )
-            if (
-                row.workflow_version is not None
-                and row.workflow_version != checkpoint.state.workflow_version
-            ):
-                raise ValueError(
-                    f"execution {checkpoint.state.execution_id} workflow version is immutable"
-                )
-            if row.workflow_snapshot is not None and snapshot and row.workflow_snapshot != snapshot:
-                raise ValueError(
-                    f"execution {checkpoint.state.execution_id} workflow snapshot is immutable"
-                )
-            if checkpoint.state.schedule_sequence < row.schedule_sequence:
-                raise ValueError(
-                    f"execution {checkpoint.state.execution_id} "
-                    "schedule_sequence cannot move backwards"
-                )
+            _refuse_incompatible(row, checkpoint, snapshot)
             values: dict[str, object] = {
                 "schedule_sequence": checkpoint.state.schedule_sequence,
                 "checkpoint": serialize_checkpoint(checkpoint),
@@ -127,13 +108,16 @@ class SqlCheckpointStore:
                 values["workflow_version"] = checkpoint.state.workflow_version
             if row.workflow_snapshot is None and snapshot:
                 values["workflow_snapshot"] = snapshot
-            # The comparison above is against a row read a moment ago, and
+            # The comparisons above are against a row read a moment ago, and
             # the queue is allowed to put two workers on one execution: a
             # job outliving its visibility window is delivered again, and
-            # both writers checkpoint the same execution_id. Re-stating the
+            # both writers checkpoint the same execution_id. Re-stating a
             # bound as the UPDATE's own predicate is what makes the guard
             # hold, because the database evaluates it against the row as it
-            # is at write time rather than as this worker last saw it.
+            # is at write time rather than as this worker last saw it. Every
+            # bound that can be written as one is written as one: two workers
+            # that both read a versionless row would otherwise both decide to
+            # fill the version in, and both succeed.
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(
@@ -141,12 +125,34 @@ class SqlCheckpointStore:
                     .where(
                         ExecutionRow.execution_id == checkpoint.state.execution_id,
                         ExecutionRow.schedule_sequence <= checkpoint.state.schedule_sequence,
+                        ExecutionRow.workflow_id == checkpoint.state.workflow_id,
+                        # Unset, or already this version: the second half is
+                        # what keeps an ordinary duplicate delivery -- same
+                        # execution, same version -- from being refused.
+                        or_(
+                            ExecutionRow.workflow_version.is_(None),
+                            ExecutionRow.workflow_version == checkpoint.state.workflow_version,
+                        ),
                     )
                     .values(**values)
                     .execution_options(synchronize_session=False)
                 ),
             )
             if result.rowcount == 0:
+                # The predicate refused this write, so the row is not what it
+                # was when it was read. Re-read it and let the same rules say
+                # which bound was the one that failed, rather than reporting
+                # whichever refusal happens to be quoted here.
+                await session.rollback()
+                fresh = await session.get(
+                    ExecutionRow, checkpoint.state.execution_id, populate_existing=True
+                )
+                if fresh is None:
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} disappeared while "
+                        "its checkpoint was being written"
+                    )
+                _refuse_incompatible(fresh, checkpoint, snapshot)
                 raise ValueError(
                     f"execution {checkpoint.state.execution_id} "
                     "schedule_sequence cannot move backwards"
@@ -166,3 +172,37 @@ class SqlCheckpointStore:
         if row is None or row.checkpoint is None:
             raise KeyError(f"execution {execution_id} has no checkpoint")
         return deserialize_checkpoint(cast("Mapping[str, object]", row.checkpoint))
+
+
+def _refuse_incompatible(
+    row: ExecutionRow,
+    checkpoint: ExecutionCheckpoint,
+    snapshot: dict[str, object] | None,
+) -> None:
+    """Raise if ``row`` cannot accept ``checkpoint``, naming the bound that says so.
+
+    Called twice against the same rules: once on the row as it was read, which
+    is the ordinary path and refuses without touching the database, and once on
+    a re-read after the write's own predicate refused it, where it is what
+    turns "no rows matched" back into the specific reason.
+
+    ``workflow_snapshot`` is checked only here. It is a ``json`` column, and
+    PostgreSQL gives that type no equality operator, so unlike the other three
+    this bound cannot be re-stated as part of the write. It rides on the
+    version guard: two deliveries carrying different snapshots of one execution
+    carry different ``workflow_version`` values, and that is refused at write
+    time. A snapshot that changed underneath a version that did not is an
+    upstream integrity problem this store cannot see.
+    """
+    execution_id = checkpoint.state.execution_id
+    if row.workflow_id != checkpoint.state.workflow_id:
+        raise ValueError(f"execution {execution_id} workflow identity is immutable")
+    if (
+        row.workflow_version is not None
+        and row.workflow_version != checkpoint.state.workflow_version
+    ):
+        raise ValueError(f"execution {execution_id} workflow version is immutable")
+    if row.workflow_snapshot is not None and snapshot and row.workflow_snapshot != snapshot:
+        raise ValueError(f"execution {execution_id} workflow snapshot is immutable")
+    if checkpoint.state.schedule_sequence < row.schedule_sequence:
+        raise ValueError(f"execution {execution_id} schedule_sequence cannot move backwards")
