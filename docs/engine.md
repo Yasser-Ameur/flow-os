@@ -199,3 +199,10 @@ The `Scheduler` claims jobs from a `JobQueue` and runs them. Per job:
 
 Unexpected exceptions `nack` the job (at-least-once redelivery) and `run_forever`
 keeps polling so a transient error does not kill the worker.
+
+Both `ack` and `nack` are fenced by the lease the claim minted, and report
+whether they were applied. A refusal means this worker's visibility window
+elapsed mid-run and another worker took the job over, so the same execution
+ran twice; the scheduler publishes `job.lease_lost` rather than discarding
+that answer. The duplicate is the documented delivery contract — what would
+not be acceptable is it happening invisibly.

@@ -241,7 +241,44 @@ Omitting it leaves the run unbounded, which is the historical behaviour.
 
 ---
 
-## 9. What this does not solve
+## 9. Delivery, duplicate runs, and ordering
+
+Job delivery is **at-least-once**. A job claimed but never acknowledged, or
+whose visibility window elapses, becomes claimable again. A run that outlives
+its window is therefore executed twice, concurrently, under the *same*
+`execution_id`. That is the contract, not a fault: the queue bounds duplication
+and node idempotency (§3, §5) is what makes it safe.
+
+Three properties keep the duplicate from becoming corruption.
+
+**A claim is fenced.** Every claim mints a lease, carried on the returned job.
+`ack` and `nack` are honoured only while that lease is current, and report
+whether they were applied. Without the fence a stalled worker's late `ack`
+deletes the job the new owner is still running — and if that owner then dies,
+the job is gone, which would make the at-least-once promise above false. A
+stalled `nack` is refused for the mirror-image reason: it would strip a live
+lease and unhide a job mid-run.
+
+**Losing a lease is reported.** A refused `ack`/`nack` publishes
+`job.lease_lost`. The duplicate execution already happened; the event is what
+stops it happening invisibly. In practice it means `visibility_seconds` is
+shorter than the work it covers.
+
+**Ordering ids never regress.** `schedule_sequence` is the durable high-water
+mark of emitted events; a resumed run numbers after it. It is written before
+each event reaches a subscriber, and persisted with the bound re-stated as the
+write's own predicate, so two workers checkpointing one execution cannot move
+it backwards. If they could, a resumed run would re-emit ids already in the
+stream and a consumer de-duplicating on them would drop real events.
+
+What this does **not** give you: two concurrent runs of one execution both
+write execution snapshots, and the later write wins. The side effects are
+deduplicated by idempotency key and the ordering mark is monotonic, but the
+recorded outcome of a duplicated run is whichever worker finished last.
+
+---
+
+## 10. What this does not solve
 
 * **A node that lies about its effect.** `idempotent` is a declaration; FlowOS
   cannot verify the external service deduplicates.

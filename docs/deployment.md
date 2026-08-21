@@ -128,7 +128,17 @@ Wire these into your orchestrator's probes, load balancer, and monitoring.
 
 - **At-least-once execution.** A job claimed but never acknowledged (or whose
   visibility window expires) becomes claimable again. Design nodes to be safe
-  under redelivery.
+  under redelivery. The queue *bounds* duplication; it does not prevent it, so
+  safety against repetition comes from node idempotency (see
+  `docs/failure-semantics.md`).
+- **A claim is fenced by a lease.** Every claim mints a token, and `ack`/`nack`
+  are honoured only while it is current. A worker that stalls past its
+  visibility window loses the job to whoever claims it next and has its late
+  acknowledgment refused, so it cannot delete a job another worker is running.
+- **Watch `job.lease_lost`.** It means a worker finished a job whose window had
+  already elapsed — the execution ran twice. A steady trickle usually means
+  `visibility_seconds` is shorter than the work it covers; raise it, or shorten
+  the work.
 - **Webhooks are public** and rate-limited per client IP (10 req/60 s). Use a
   strong `webhook_secret`; the workflow answers `404` for unknown/non-webhook
   ids and `401` on a wrong secret.
