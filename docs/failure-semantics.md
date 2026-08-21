@@ -28,8 +28,14 @@ contract:
 * **At-least-once is inherited from Redis, not supplied by FlowOS.** The floor
   holds exactly as far as the store beneath it has been configured to hold it
   (§9).
-* **Read-your-writes assumes one primary and no read replicas.** Adding a
-  replica behind that read path silently downgrades this slot to eventual.
+* **Read-your-writes is visibility, not ownership.** It assumes one primary
+  and no read replicas — adding a replica behind that read path silently
+  downgrades this slot to eventual — and it never promised that the value you
+  read back is the one that lasts. `status`, `started_at`, `finished_at` and
+  `error` are written with no predicate but the row's identity, so a duplicate
+  delivery still holding a `RUNNING` snapshot puts a finished execution back
+  into `RUNNING` and erases its completion time (§9,
+  `backend/tests/jepsen/test_execution_visibility.py`).
 * **The ordering slot covers `execution.*` only.** `job.*` events describe the
   claim rather than the execution's stream, and the scheduler publishes them
   without a `schedule_sequence` at all, so there is nothing to order them by
