@@ -30,6 +30,10 @@ contract:
   (§9).
 * **Read-your-writes assumes one primary and no read replicas.** Adding a
   replica behind that read path silently downgrades this slot to eventual.
+* **The ordering slot covers `execution.*` only.** `job.*` events describe the
+  claim rather than the execution's stream, and the scheduler publishes them
+  without a `schedule_sequence` at all, so there is nothing to order them by
+  but arrival (§9).
 
 ---
 
