@@ -1,0 +1,270 @@
+"""Is the queue's delivery guarantee true across a restart?
+
+The claim under test is the queue adapter's own, in the first paragraph of
+``flowforge.infrastructure.queue_arq``:
+
+    ``ack`` and ``nack`` map to ARQ's finish/retry paths (removal and
+    immediate requeue respectively), so delivery stays at-least-once across
+    processes **and restarts**.
+
+At-least-once has a floor: a job that was accepted must be delivered *at
+least* once, so losing one entirely breaks the guarantee in the direction
+nothing downstream can repair. Duplicate delivery is the contract
+(``docs/failure-semantics.md`` section 9) and node idempotency covers it. A
+lost job has no cover.
+
+Nothing in FlowOS makes that floor true on its own. The queue is Redis, so the
+guarantee is inherited from Redis, and Redis only offers it when it has been
+configured to: a stock Debian server keeps RDB snapshots at
+``save 3600 1 300 100 60 10000`` and no append-only file, which means an
+accepted write can sit in memory alone for the better part of an hour. These
+two tests are that sentence, made checkable.
+
+Both run a real workload against a real server, ``SIGKILL`` it mid-flight,
+wait for it to come back, and then drain the queue and compare what came out
+against what the clients were *told* had been accepted. Neither asserts on a
+single call, because the interesting question is not what one enqueue returned
+-- it is whether the whole recorded history is consistent with the promise.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+from arq.connections import RedisSettings, create_pool
+from redis.asyncio import Redis
+
+from flowforge.application.ports import Job
+from flowforge.domain.ids import WorkflowId
+from flowforge.infrastructure.queue_arq import ArqJobQueue
+from jepsen.conftest import requires_redis, wait_for_redis
+from jepsen.history import History
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from jepsen.nemesis import Nemesis
+
+pytestmark = [pytest.mark.integration, requires_redis()]
+
+#: Enough clients that the kill lands between some client's request and its
+#: reply, which is the case that produces an indeterminate operation.
+CLIENTS = 8
+
+#: Jobs per client. The whole workload finishes inside a minute, which is below
+#: every snapshot point in the stock configuration -- that is the point.
+PER_CLIENT = 10
+
+#: Kill once this many enqueues have been acknowledged, so the fault lands in
+#: the middle of the workload rather than after a duration somebody guessed.
+KILL_AFTER = 20
+
+#: The process id reserved for the fault injector in the recorded history.
+NEMESIS = -1
+
+
+def _job(job_id: str) -> Job:
+    return Job(
+        job_id=job_id,
+        workflow_id=WorkflowId(uuid4()),
+        trigger="manual",
+        payload={"n": job_id},
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+@pytest.fixture
+async def queue(redis_url: str) -> AsyncIterator[ArqJobQueue]:
+    """A queue on the real server, with the target database emptied around it."""
+    redis = await create_pool(RedisSettings.from_dsn(redis_url))
+    await redis.flushdb()
+    try:
+        yield ArqJobQueue(redis)
+    finally:
+        await redis.flushdb()
+        await redis.aclose(close_connection_pool=True)
+
+
+@pytest.fixture
+async def durable_redis(redis_url: str) -> AsyncIterator[None]:
+    """Configure the server to fsync every write, and put it back afterwards.
+
+    ``CONFIG SET`` alone would not survive the restart this suite performs --
+    the server would come back reading the file, which still says no -- so the
+    change is written through with ``CONFIG REWRITE``, exactly as an operator
+    making the guarantee true would have to.
+    """
+    client: Redis = Redis.from_url(redis_url)
+    before = {
+        "appendonly": (await client.config_get("appendonly"))["appendonly"],
+        "appendfsync": (await client.config_get("appendfsync"))["appendfsync"],
+    }
+    try:
+        await client.config_set("appendfsync", "always")
+        await client.config_set("appendonly", "yes")
+        await _await_aof_ready(client)
+        await client.config_rewrite()
+        yield
+    finally:
+        await client.aclose()
+        restore: Redis = Redis.from_url(redis_url)
+        try:
+            for name, value in before.items():
+                await restore.config_set(name, value)
+            await restore.config_rewrite()
+        finally:
+            await restore.aclose()
+
+
+async def _await_aof_ready(client: Redis, within: float = 30.0) -> None:
+    """Block until the append-only file exists and is no longer being rewritten.
+
+    Turning AOF on schedules a rewrite; until it finishes there is a window in
+    which the server reports the feature enabled and does not yet have a file
+    that could rebuild the dataset.
+    """
+    deadline = asyncio.get_running_loop().time() + within
+    while asyncio.get_running_loop().time() < deadline:
+        info = await client.info("persistence")
+        if info["aof_enabled"] == 1 and info["aof_rewrite_in_progress"] == 0:
+            return
+        await asyncio.sleep(0.05)
+    raise TimeoutError("redis did not finish enabling its append-only file")
+
+
+async def _enqueue_share(
+    queue: ArqJobQueue, history: History, client: int, under_way: asyncio.Event
+) -> None:
+    """One client's share of the workload, recorded operation by operation.
+
+    A raised exception leaves the operation ``info``: the client asked the
+    server to accept a job and never learned whether it did. Reading that as a
+    failure is how a harness talks itself into a guarantee -- the job may well
+    be in the queue.
+    """
+    for index in range(PER_CLIENT):
+        job_id = f"job-{client}-{index}"
+        with history.attempt(client, "enqueue", job_id) as op:
+            try:
+                await queue.enqueue(_job(job_id))
+            except Exception:  # the client did not learn the outcome
+                await asyncio.sleep(0.05)
+            else:
+                op.ok(job_id)
+        if len(history.completed("enqueue", "ok")) >= KILL_AFTER:
+            under_way.set()
+
+
+async def _crash_once_accepted(
+    nemesis: Nemesis, history: History, redis_url: str, under_way: asyncio.Event
+) -> None:
+    """Kill the server once the workload is genuinely under way.
+
+    Waiting on a count rather than on a duration keeps the fault inside the
+    workload on a slow machine as well as a fast one.
+    """
+    await under_way.wait()
+    history.log(NEMESIS, "kill", nemesis.unit)
+    await asyncio.to_thread(nemesis.crash)
+    await wait_for_redis(redis_url)
+    history.log(NEMESIS, "recovered", nemesis.unit)
+
+
+async def _drain(queue: ArqJobQueue) -> set[str]:
+    """Claim everything the queue still has, and report which jobs those were."""
+    delivered: set[str] = set()
+    while (job := await queue.claim(visibility_seconds=600)) is not None:
+        delivered.add(job.job_id)
+    return delivered
+
+
+async def _run_workload(
+    queue: ArqJobQueue, nemesis: Nemesis, redis_url: str
+) -> tuple[History, set[str], set[str]]:
+    """Enqueue under a crash, then report the history, the accepted, the delivered."""
+    history = History()
+    under_way = asyncio.Event()
+
+    async def clients() -> None:
+        """Run every client, and release the fault however the workload ends.
+
+        A workload that never reaches the threshold -- because the server was
+        already refusing every write, say -- must not leave the injector
+        waiting on a count that will not arrive.
+        """
+        try:
+            await asyncio.gather(
+                *(_enqueue_share(queue, history, client, under_way) for client in range(CLIENTS))
+            )
+        finally:
+            under_way.set()
+
+    await asyncio.gather(clients(), _crash_once_accepted(nemesis, history, redis_url, under_way))
+
+    accepted = {op.value for op in history.completed("enqueue", "ok")}
+    return history, accepted, await _drain(queue)
+
+
+async def test_no_acknowledged_enqueue_is_lost_when_redis_fsyncs(
+    queue: ArqJobQueue,
+    redis_nemesis: Nemesis,
+    redis_url: str,
+    durable_redis: None,
+) -> None:
+    """The floor of at-least-once holds across a crash on a durable store.
+
+    Every job the queue told a client it had accepted comes back out after the
+    server is killed and restarted. Jobs whose enqueue was indeterminate are
+    not required either way: the client was never told they were accepted, and
+    at-least-once says nothing about a call that had no answer.
+    """
+    history, accepted, delivered = await _run_workload(queue, redis_nemesis, redis_url)
+
+    assert accepted, "the workload acknowledged nothing, so it proved nothing"
+    lost = sorted(accepted - delivered)
+    assert not lost, (
+        f"{len(lost)} of {len(accepted)} acknowledged enqueues did not survive the "
+        f"restart: {lost[:10]}\n{history.render()}"
+    )
+
+
+async def test_at_least_once_is_only_as_durable_as_the_store_beneath_it(
+    queue: ArqJobQueue,
+    redis_nemesis: Nemesis,
+    redis_url: str,
+) -> None:
+    """On a Redis not configured to persist, acknowledged jobs are lost outright.
+
+    This is the test that makes the precondition in
+    ``flowforge.infrastructure.queue_arq`` load-bearing rather than decorative.
+    Delete the sentence naming the configuration and this failure is what the
+    documentation would be hiding: the queue answers ``enqueue`` successfully,
+    the server dies before any snapshot point, and the job is not merely
+    delayed or duplicated -- it is gone, which is the one outcome
+    at-least-once promises cannot happen.
+
+    It skips rather than fails against a durable server, because there the
+    claim genuinely holds and the test above is the one that says so.
+    """
+    client: Redis = Redis.from_url(redis_url)
+    try:
+        persistence = await client.info("persistence")
+        save_points = (await client.config_get("save"))["save"]
+    finally:
+        await client.aclose()
+    if persistence["aof_enabled"] == 1:
+        pytest.skip("this Redis has an append-only file; the durable case covers it")
+
+    history, accepted, delivered = await _run_workload(queue, redis_nemesis, redis_url)
+
+    assert accepted, "the workload acknowledged nothing, so it proved nothing"
+    lost = sorted(accepted - delivered)
+    assert lost, (
+        "expected acknowledged enqueues to be lost by a Redis holding them in "
+        f"memory alone (save points: {save_points!r}), but all {len(accepted)} "
+        f"survived\n{history.render()}"
+    )
