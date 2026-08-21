@@ -154,6 +154,30 @@ rules (codes/severities in `domain/errors.py`) and extend the compile step in
 - Async tests are collected automatically (pytest-asyncio in auto mode). Do not
   construct async primitives (e.g. `asyncio.StreamReader`) in sync tests — run
   them in an event loop instead.
+- Do not sleep to create a race. Drive the interleave: gate a node on an
+  `asyncio.Event`, move a claim's visibility deadline into the past, or hold a
+  database session open on its first write. Every concurrency suite here does
+  one of those, which is why they fail for a reason rather than sometimes.
+
+### What the default run does *not* cover
+
+The suite runs entirely on substitutes: `fakeredis` for the Redis adapter and
+SQLite for the SQL ones. Both are faithful enough for semantics and neither is
+the thing that runs in production, so a handful of guarantees are executable
+but unexecuted by default. They are marked `integration` and skip unless
+pointed at a real service:
+
+```bash
+docker run --rm -p 6379:6379 redis:7-alpine
+FLOWOS_TEST_REDIS_URL=redis://localhost:6379/15 uv run --package flowforge     pytest -m integration -q
+```
+
+What that closes, and nothing else does: the in-progress key's TTL being the
+clock that ends a visibility window, and `WATCH` aborting an acknowledgment
+that a competing claim overtook. What remains open either way: PostgreSQL —
+the SQL adapters' concurrent writes are exercised against file-backed SQLite in
+WAL mode with separate connections, which is a real race but not Postgres's
+MVCC.
 
 ## Contribution workflow
 
