@@ -118,12 +118,29 @@ class JobQueue(Protocol):
 
     * ``enqueue`` adds a job for delivery.
     * ``claim`` returns the next undelivered job, or ``None`` when the queue is
-      empty. A claimed job is hidden from subsequent claims.
+      empty. A claimed job is hidden from subsequent claims for the duration of
+      its visibility window, and carries a :attr:`Job.lease` proving ownership.
     * ``ack`` marks a claimed job as processed and removes it permanently.
     * ``nack`` requeues a claimed job for another delivery attempt.
 
     At-least-once semantics: a job claimed but never acknowledged (or whose
-    visibility window expires) must eventually become claimable again.
+    visibility window expires) must eventually become claimable again. A job
+    that outlives its visibility window is therefore delivered more than once
+    **by design** — the queue bounds duplication, it does not prevent it, and
+    safety against repetition comes from node idempotency rather than from the
+    queue.
+
+    Ownership is fenced. ``ack`` and ``nack`` take the claimed :class:`Job` and
+    are honoured only while its ``lease`` is still the current one. A worker
+    that stalls past its visibility window loses the job to whoever claims it
+    next, and its late ``ack`` or ``nack`` is refused rather than applied to
+    the new owner's claim. Without that fence a stalled worker's ack deletes a
+    job another worker is executing, which loses the job entirely and breaks
+    the at-least-once guarantee above; and a stalled worker's nack strips a
+    live lease, unhiding a job while it still runs.
+
+    Both methods report whether they were honoured, so a caller can observe
+    that it lost a lease instead of assuming its outcome was recorded.
     """
 
     async def enqueue(self, job: Job) -> None:
@@ -131,15 +148,28 @@ class JobQueue(Protocol):
         ...
 
     async def claim(self, *, visibility_seconds: int = 60) -> Job | None:
-        """Claim the next available job, or return ``None`` if the queue is empty."""
+        """Claim the next available job, or return ``None`` if the queue is empty.
+
+        The returned job carries a fresh :attr:`Job.lease`.
+        """
         ...
 
-    async def ack(self, job_id: str) -> None:
-        """Mark the claimed ``job_id`` as processed."""
+    async def ack(self, job: Job) -> bool:
+        """Mark the claimed ``job`` as processed, if its lease is still current.
+
+        Returns:
+            ``True`` when the acknowledgment was applied; ``False`` when the
+            job is unknown, already acknowledged, or held by someone else.
+        """
         ...
 
-    async def nack(self, job_id: str) -> None:
-        """Requeue the claimed ``job_id`` for another delivery attempt."""
+    async def nack(self, job: Job) -> bool:
+        """Requeue the claimed ``job`` for another delivery attempt.
+
+        Returns:
+            ``True`` when the job was requeued; ``False`` when the job is
+            unknown, already acknowledged, or held by someone else.
+        """
         ...
 
 
@@ -591,6 +621,16 @@ class Job:
             starting fresh; when set, ``execution_id`` must reference the same
             execution.
         created_at: When the job was enqueued.
+        lease: Proof that the holder currently owns this job, minted afresh by
+            every :meth:`JobQueue.claim` and ``None`` on a job that has not
+            been claimed. It is what distinguishes worker A's claim of a job
+            from worker B's later claim of the same job, which a ``job_id``
+            alone cannot do.
+
+            Excluded from equality: two jobs are the same *work* when they
+            describe the same run, and which delivery of it you are holding is
+            not part of that identity. This keeps a claimed job comparable to
+            the job that was enqueued.
     """
 
     job_id: str
@@ -600,3 +640,4 @@ class Job:
     execution_id: ExecutionId | None = None
     resume_from: ExecutionId | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    lease: str | None = field(default=None, compare=False)

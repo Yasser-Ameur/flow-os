@@ -8,13 +8,19 @@ meant for development and tests; production deployments should use the durable
 Delivery follows at-least-once semantics: ``claim`` hides a job from later
 claims until its visibility window expires, after which the job becomes
 claimable again, even if it was never acknowledged.
+
+Each claim mints a lease. ``ack`` and ``nack`` are honoured only while the
+presented lease is the current one, so a worker that stalled past its window
+cannot acknowledge away a job that has since been handed to someone else.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from flowforge.application.ports import Job
@@ -41,6 +47,7 @@ class MemoryJobQueue:
             raise ValueError(f"max_pending must be >= 1, got {max_pending}")
         self._max_pending = max_pending
         self._pending: deque[Job] = deque()
+        #: job id -> (claimed job carrying its lease, visibility deadline)
         self._claims: dict[str, tuple[Job, datetime]] = {}
 
     async def enqueue(self, job: Job) -> None:
@@ -58,7 +65,8 @@ class MemoryJobQueue:
             raise JobQueueFullError(
                 f"in-memory job queue is full ({self._max_pending} outstanding jobs)"
             )
-        self._pending.append(job)
+        # A lease belongs to a delivery, not to the work; an enqueued job has none.
+        self._pending.append(replace(job, lease=None))
 
     async def claim(self, *, visibility_seconds: int = 60) -> Job | None:
         """Claim the next available job, or return ``None`` when the queue is
@@ -66,28 +74,51 @@ class MemoryJobQueue:
         self._requeue_expired()
         if not self._pending:
             return None
-        job = self._pending.popleft()
+        job = replace(self._pending.popleft(), lease=str(uuid4()))
         visible_until = datetime.now(UTC) + timedelta(seconds=visibility_seconds)
         self._claims[job.job_id] = (job, visible_until)
         return job
 
-    async def ack(self, job_id: str) -> None:
-        """Mark the claimed ``job_id`` as processed, removing it permanently.
+    async def ack(self, job: Job) -> bool:
+        """Mark the claimed ``job`` as processed, removing it permanently.
 
-        Acknowledging an unknown or already acknowledged id is a no-op so that
-        retried acknowledgments are safe.
+        Acknowledging an unknown or already acknowledged job is a no-op so that
+        retried acknowledgments are safe, and so is acknowledging one whose
+        lease has since been handed to another worker.
         """
-        self._claims.pop(job_id, None)
+        if not self._owns(job):
+            return False
+        self._claims.pop(job.job_id, None)
+        return True
 
-    async def nack(self, job_id: str) -> None:
-        """Requeue the claimed ``job_id`` for another delivery attempt.
+    async def nack(self, job: Job) -> bool:
+        """Requeue the claimed ``job`` for another delivery attempt.
 
-        A negative acknowledgment for an unknown or already acknowledged id is
-        a no-op.
+        A negative acknowledgment for an unknown, already acknowledged, or
+        no-longer-owned job is a no-op.
         """
-        claimed = self._claims.pop(job_id, None)
-        if claimed is not None:
-            self._pending.append(claimed[0])
+        if not self._owns(job):
+            return False
+        claimed = self._claims.pop(job.job_id)
+        self._pending.append(replace(claimed[0], lease=None))
+        return True
+
+    def _owns(self, job: Job) -> bool:
+        """Whether ``job`` presents the lease currently held on its id.
+
+        An elapsed visibility window ends ownership even though this adapter
+        only sweeps expired claims lazily, on the next :meth:`claim`. Reading
+        the deadline here rather than relying on that sweep is what makes the
+        window mean the same thing as the Redis adapter's key TTL: without it,
+        a worker whose lease had already run out could still acknowledge a job
+        that had effectively returned to the queue.
+        """
+        if job.lease is None:
+            return False
+        claimed = self._claims.get(job.job_id)
+        if claimed is None or claimed[0].lease != job.lease:
+            return False
+        return claimed[1] > datetime.now(UTC)
 
     def _requeue_expired(self) -> None:
         now = datetime.now(UTC)
@@ -102,7 +133,8 @@ class MemoryJobQueue:
         for job, _ in expired:
             self._claims.pop(job.job_id, None)
         for job, _ in expired:
-            self._pending.append(job)
+            # The lease died with the window; the next claim mints a new one.
+            self._pending.append(replace(job, lease=None))
 
 
 __all__ = ["JobQueueFullError", "MemoryJobQueue"]

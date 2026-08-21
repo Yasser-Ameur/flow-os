@@ -8,6 +8,14 @@ if it was never acknowledged. ``ack`` and ``nack`` map to ARQ's finish/retry
 paths (removal and immediate requeue respectively), so delivery stays
 at-least-once across processes and restarts.
 
+That guarantee needs a fence to hold. The in-progress key stores a lease token
+minted by each claim, and ``ack``/``nack`` compare the presented
+:attr:`~flowforge.application.ports.Job.lease` against it inside a ``WATCH``
+before acting. A worker that stalls past its window therefore loses the job to
+the next claimer and has its late acknowledgment refused, instead of deleting
+a job the new owner is still executing — which would lose that job entirely
+and make the at-least-once claim above false.
+
 The ``FUNCTION`` label stored on each ARQ job names a worker coroutine that is
 not used here: this adapter claims and runs jobs itself through the scheduler,
 it does not run ARQ's own ``Worker`` loop.
@@ -15,7 +23,9 @@ it does not run ARQ's own ``Worker`` loop.
 
 from __future__ import annotations
 
-from typing import cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 from arq.connections import ArqRedis, RedisSettings, create_pool
 from arq.constants import in_progress_key_prefix, job_key_prefix
@@ -24,6 +34,11 @@ from arq.utils import timestamp_ms
 from redis.exceptions import WatchError
 
 from flowforge.application.ports import Job
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from redis.asyncio.client import Pipeline
 
 FUNCTION = "flowos.execute_workflow"
 
@@ -34,10 +49,11 @@ class ArqJobQueue:
     """A Redis-backed job queue built on ARQ.
 
     Implements :class:`JobQueue`. ``enqueue`` raises ``ValueError`` for a
-    duplicate job id; ``claim`` hides a job until its visibility window
-    expires; ``ack`` removes a claimed job permanently; ``nack`` makes it
-    claimable again immediately. Acknowledging or rejecting an unknown id is a
-    safe no-op.
+    duplicate job id; ``claim`` hides a job until its visibility window expires
+    and hands back a job carrying its lease; ``ack`` removes a claimed job
+    permanently; ``nack`` makes it claimable again immediately. Both report
+    whether they were honoured, and both are a safe no-op for a job that is
+    unknown, already acknowledged, or no longer held by the caller.
     """
 
     def __init__(self, redis: ArqRedis) -> None:
@@ -69,32 +85,66 @@ class ArqJobQueue:
                 return claimed
         return None
 
-    async def ack(self, job_id: str) -> None:
-        """Mark the claimed ``job_id`` as processed, removing it permanently.
+    async def ack(self, job: Job) -> bool:
+        """Mark the claimed ``job`` as processed, removing it permanently.
 
-        Acknowledging an unknown or already acknowledged id is a no-op so that
-        retried acknowledgments are safe.
+        Applied only while ``job.lease`` is the lease currently recorded in the
+        in-progress key. Acknowledging an unknown, already acknowledged, or
+        no-longer-owned job is a no-op, so a retried acknowledgment stays safe
+        and a stalled worker cannot delete a job that has since been handed to
+        someone else.
         """
-        redis = self._redis
-        async with redis.pipeline(transaction=True) as pipe:
-            pipe.zrem(redis.default_queue_name, job_id)
+        job_id = job.job_id
+        queue_name = self._redis.default_queue_name
+
+        def remove(pipe: Pipeline) -> None:
+            pipe.zrem(queue_name, job_id)
             pipe.delete(job_key_prefix + job_id, in_progress_key_prefix + job_id)
-            await pipe.execute()
 
-    async def nack(self, job_id: str) -> None:
-        """Requeue the claimed ``job_id`` for another delivery attempt.
+        return await self._if_owner(job, remove)
 
-        A negative acknowledgment for an unknown or already acknowledged id is
-        a no-op.
+    async def nack(self, job: Job) -> bool:
+        """Requeue the claimed ``job`` for another delivery attempt.
+
+        Applied only while ``job.lease`` is current, so a stalled worker cannot
+        strip the lease of the worker that legitimately took the job over.
         """
-        redis = self._redis
-        if not await redis.exists(job_key_prefix + job_id):
-            return
+        job_id = job.job_id
+        queue_name = self._redis.default_queue_name
         now = timestamp_ms()
-        async with redis.pipeline(transaction=True) as pipe:
-            pipe.zadd(redis.default_queue_name, {job_id: now})
+
+        def requeue(pipe: Pipeline) -> None:
+            pipe.zadd(queue_name, {job_id: now})
             pipe.delete(in_progress_key_prefix + job_id)
-            await pipe.execute()
+
+        return await self._if_owner(job, requeue)
+
+    async def _if_owner(self, job: Job, commands: Callable[[Pipeline], None]) -> bool:
+        """Run ``commands`` atomically iff ``job`` still holds its lease.
+
+        ``WATCH`` on the in-progress key closes the window between reading the
+        lease and acting on it: a competing ``claim`` rewrites that key, which
+        aborts this transaction rather than letting it apply to the new
+        owner's claim. The explicit lease comparison covers the other half --
+        a window that simply elapsed with nobody taking the job over, where
+        there is no write to abort on.
+        """
+        if job.lease is None:
+            return False
+        in_progress_key = in_progress_key_prefix + job.job_id
+        async with self._redis.pipeline(transaction=True) as pipe:
+            await pipe.watch(in_progress_key)
+            current = await pipe.get(in_progress_key)
+            if current is None or current.decode() != job.lease:
+                await pipe.reset()  # type: ignore[no-untyped-call]
+                return False
+            pipe.multi()  # type: ignore[no-untyped-call]
+            commands(pipe)
+            try:
+                await pipe.execute()
+            except WatchError:
+                return False
+        return True
 
     async def _claim(self, job_id_bytes: object, now: int, visibility_seconds: int) -> Job | None:
         """Claim a single candidate job id, guarding against concurrent claims."""
@@ -110,7 +160,11 @@ class ArqJobQueue:
                 await pipe.reset()  # type: ignore[no-untyped-call]
                 return None
             pipe.multi()  # type: ignore[no-untyped-call]
-            pipe.psetex(in_progress_key, int(visibility_seconds * 1000), b"1")
+            # The in-progress key doubles as the lease record: its value is the
+            # token this delivery must present back to ack or nack, and it dies
+            # with the visibility window.
+            lease = str(uuid4())
+            pipe.psetex(in_progress_key, int(visibility_seconds * 1000), lease.encode())
             try:
                 await pipe.execute()
             except WatchError:
@@ -122,7 +176,7 @@ class ArqJobQueue:
         job = deserialize_job(raw).kwargs["job"]
         if not isinstance(job, Job):
             raise ValueError(f"job {job_id} carries an unexpected payload")
-        return job
+        return replace(job, lease=lease)
 
 
 async def create_arq_queue(url: str) -> ArqJobQueue:

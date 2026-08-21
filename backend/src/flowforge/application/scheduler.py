@@ -163,7 +163,7 @@ class Scheduler:
         try:
             await self._run_job(job, execution_id)
         except Exception:
-            await self._queue.nack(job.job_id)
+            await self._queue.nack(job)
             raise
         return True
 
@@ -198,7 +198,7 @@ class Scheduler:
             plan = compile_workflow(workflow)
         except KeyError:
             error = ExecutionError(ErrorKind.CONFIGURATION, f"workflow {job.workflow_id} not found")
-            await self._queue.ack(job.job_id)
+            await self._queue.ack(job)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -209,7 +209,7 @@ class Scheduler:
             return
         except ValueError as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._queue.ack(job.job_id)
+            await self._queue.ack(job)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -223,7 +223,7 @@ class Scheduler:
             resume_state, resume_inputs = await self._load_resume_state(job, workflow)
         except (KeyError, CheckpointError) as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._queue.ack(job.job_id)
+            await self._queue.ack(job)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -264,7 +264,7 @@ class Scheduler:
             self._active.pop(execution_id, None)
         if self._executions is not None:
             await self._executions.save(state)
-        await self._queue.ack(job.job_id)
+        await self._queue.ack(job)
         if state.status is ExecutionStatus.SUCCEEDED:
             await self._publish(KIND_JOB_SUCCEEDED, execution_id, job.workflow_id)
         else:

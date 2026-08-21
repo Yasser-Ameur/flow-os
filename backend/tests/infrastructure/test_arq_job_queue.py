@@ -100,13 +100,13 @@ async def test_ack_removes_job_permanently(queue: ArqJobQueue) -> None:
     claimed = await queue.claim()
     assert claimed is not None
 
-    await queue.ack(claimed.job_id)
+    assert await queue.ack(claimed) is True
 
     assert await queue.claim() is None
 
 
 async def test_ack_unknown_id_is_noop(queue: ArqJobQueue) -> None:
-    await queue.ack(str(uuid4()))
+    assert await queue.ack(_job()) is False
 
 
 async def test_nack_requeues_immediately(queue: ArqJobQueue) -> None:
@@ -115,13 +115,13 @@ async def test_nack_requeues_immediately(queue: ArqJobQueue) -> None:
     claimed = await queue.claim()
     assert claimed is not None
 
-    await queue.nack(claimed.job_id)
+    assert await queue.nack(claimed) is True
 
     assert await queue.claim() == job
 
 
 async def test_nack_unknown_id_is_noop(queue: ArqJobQueue) -> None:
-    await queue.nack(str(uuid4()))
+    assert await queue.nack(_job()) is False
 
 
 async def test_claimed_job_is_hidden_until_visibility_expires(queue: ArqJobQueue) -> None:

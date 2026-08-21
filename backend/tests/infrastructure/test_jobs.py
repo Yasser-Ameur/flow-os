@@ -58,23 +58,29 @@ async def test_ack_removes_job_permanently() -> None:
     queue = MemoryJobQueue()
     job = _job("job")
     await queue.enqueue(job)
-    assert await queue.claim() == job
-    await queue.ack(job.job_id)
+    claimed = await queue.claim()
+    assert claimed == job
+    assert claimed is not None
+    assert await queue.ack(claimed) is True
     assert await queue.claim() is None
 
 
 async def test_ack_is_idempotent_for_unknown_job() -> None:
     queue = MemoryJobQueue()
-    await queue.ack("never-enqueued")
-    await queue.ack("never-enqueued")
+    unknown = _job("never-enqueued")
+    assert await queue.ack(unknown) is False
+    assert await queue.ack(unknown) is False
 
 
-async def test_ack_after_visibility_expiry_leaves_job_claimable() -> None:
+async def test_ack_of_an_already_acknowledged_job_is_refused() -> None:
+    """A retried acknowledgment is safe: the second one changes nothing."""
     queue = MemoryJobQueue()
     job = _job("job")
     await queue.enqueue(job)
-    await queue.claim()
-    await queue.ack(job.job_id)
+    claimed = await queue.claim()
+    assert claimed is not None
+    assert await queue.ack(claimed) is True
+    assert await queue.ack(claimed) is False
     assert await queue.claim() is None
 
 
@@ -82,8 +88,10 @@ async def test_nack_requeues_job_for_redelivery() -> None:
     queue = MemoryJobQueue()
     job = _job("job")
     await queue.enqueue(job)
-    assert await queue.claim() == job
-    await queue.nack(job.job_id)
+    claimed = await queue.claim()
+    assert claimed == job
+    assert claimed is not None
+    assert await queue.nack(claimed) is True
     assert await queue.claim() == job
 
 
@@ -96,8 +104,10 @@ async def test_nack_places_job_at_back_of_queue() -> None:
     await queue.enqueue(second)
     await queue.enqueue(third)
 
-    assert await queue.claim() == first
-    await queue.nack(first.job_id)
+    claimed = await queue.claim()
+    assert claimed == first
+    assert claimed is not None
+    assert await queue.nack(claimed) is True
     assert await queue.claim() == second
     assert await queue.claim() == third
     assert await queue.claim() == first
@@ -105,7 +115,7 @@ async def test_nack_places_job_at_back_of_queue() -> None:
 
 async def test_nack_is_noop_for_unknown_job() -> None:
     queue = MemoryJobQueue()
-    await queue.nack("never-enqueued")
+    assert await queue.nack(_job("never-enqueued")) is False
     assert await queue.claim() is None
 
 
