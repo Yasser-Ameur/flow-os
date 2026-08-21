@@ -6,7 +6,19 @@ worker semantics: a claimed job is hidden behind an in-progress key for
 ``visibility_seconds`` and becomes claimable again once that key expires, even
 if it was never acknowledged. ``ack`` and ``nack`` map to ARQ's finish/retry
 paths (removal and immediate requeue respectively), so delivery stays
-at-least-once across processes and restarts.
+at-least-once across processes.
+
+Across a *restart* it stays at-least-once only as far as Redis does. This
+adapter keeps no copy of its own: a job the caller was told had been accepted
+exists wherever Redis put it, and a server configured for RDB snapshots alone
+can hold an accepted write in memory for the length of its longest save
+window. Killing a stock Debian Redis mid-workload loses roughly a third of the
+acknowledged enqueues, and loses them silently -- no client sees an error,
+because the crash happens after its reply. Run Redis with ``appendonly yes``
+and ``appendfsync always`` and the floor holds across a crash; run it weaker
+and the save window is a stated bound on how much acknowledged work a restart
+may discard. ``backend/tests/jepsen/test_queue_durability.py`` is both halves
+of that sentence against a real server.
 
 That guarantee needs a fence to hold. The in-progress key stores a lease token
 minted by each claim, and ``ack``/``nack`` compare the presented

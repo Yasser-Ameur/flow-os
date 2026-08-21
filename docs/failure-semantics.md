@@ -249,6 +249,20 @@ its window is therefore executed twice, concurrently, under the *same*
 `execution_id`. That is the contract, not a fault: the queue bounds duplication
 and node idempotency (§3, §5) is what makes it safe.
 
+**At-least-once is inherited from the store, not supplied by FlowOS.** The
+guarantee has a floor — a job that was accepted is delivered *at least* once —
+and FlowOS holds no copy of the job with which to keep that floor on its own.
+Redis is where the job is, so the floor is exactly as durable as Redis has been
+configured to be. Against a stock Debian server, which keeps RDB snapshots and
+no append-only file, killing the process mid-workload loses about a third of
+the acknowledged enqueues; every client had been told its job was accepted, and
+none of them saw an error, because the crash landed after the reply. Deploy
+Redis with `appendonly yes` and `appendfsync always` to have the floor hold
+across a crash. Anything weaker is a deliberate bound on how much acknowledged
+work a restart may discard, and it should be written down as one.
+`backend/tests/jepsen/test_queue_durability.py` measures both cases against a
+real server.
+
 Three properties keep the duplicate from becoming corruption.
 
 **A claim is fenced.** Every claim mints a lease, carried on the returned job.
@@ -351,6 +365,11 @@ the executor cancels each attempt in turn.
   happened is a human or domain-specific task.
 * **A cancellation for a job nobody is running.** There is no durable
   "cancel requested" flag; see §9.
+* **Durability the store beneath it does not have.** At-least-once is
+  inherited from Redis (§9), and FlowOS neither checks the server's
+  persistence settings at startup nor reports them. A deployment that has not
+  configured Redis to persist is running a weaker delivery guarantee than this
+  document describes, and nothing in FlowOS will say so.
 * **A generated model of the whole lifecycle.** The queue's ownership algebra
   is property-tested against an independent shadow model
   (`test_queue_ownership_model.py`): its state is small, its operations are
