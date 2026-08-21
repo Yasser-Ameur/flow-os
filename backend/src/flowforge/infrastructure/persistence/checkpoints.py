@@ -12,7 +12,9 @@ restoring a partial execution.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
+
+from sqlalchemy import update
 
 from flowforge.domain.checkpoint import deserialize_checkpoint, serialize_checkpoint
 from flowforge.domain.execution import workflow_snapshot_data
@@ -21,6 +23,7 @@ from flowforge.infrastructure.models import ExecutionRow
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from sqlalchemy import CursorResult
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from flowforge.domain.checkpoint import ExecutionCheckpoint
@@ -83,12 +86,38 @@ class SqlCheckpointStore:
                         f"execution {checkpoint.state.execution_id} "
                         "schedule_sequence cannot move backwards"
                     )
+                values: dict[str, object] = {
+                    "schedule_sequence": checkpoint.state.schedule_sequence,
+                    "checkpoint": serialize_checkpoint(checkpoint),
+                }
                 if row.workflow_version is None:
-                    row.workflow_version = checkpoint.state.workflow_version
+                    values["workflow_version"] = checkpoint.state.workflow_version
                 if row.workflow_snapshot is None and snapshot:
-                    row.workflow_snapshot = snapshot
-                row.schedule_sequence = checkpoint.state.schedule_sequence
-                row.checkpoint = serialize_checkpoint(checkpoint)
+                    values["workflow_snapshot"] = snapshot
+                # The comparison above is against a row read a moment ago, and
+                # the queue is allowed to put two workers on one execution: a
+                # job outliving its visibility window is delivered again, and
+                # both writers checkpoint the same execution_id. Re-stating the
+                # bound as the UPDATE's own predicate is what makes the guard
+                # hold, because the database evaluates it against the row as it
+                # is at write time rather than as this worker last saw it.
+                result = cast(
+                    "CursorResult[Any]",
+                    await session.execute(
+                        update(ExecutionRow)
+                        .where(
+                            ExecutionRow.execution_id == checkpoint.state.execution_id,
+                            ExecutionRow.schedule_sequence <= checkpoint.state.schedule_sequence,
+                        )
+                        .values(**values)
+                        .execution_options(synchronize_session=False)
+                    ),
+                )
+                if result.rowcount == 0:
+                    raise ValueError(
+                        f"execution {checkpoint.state.execution_id} "
+                        "schedule_sequence cannot move backwards"
+                    )
             await session.commit()
 
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
