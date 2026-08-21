@@ -74,7 +74,8 @@ from flowforge_sdk import NodeResult
 from simulation.seeded_loop import run_seeded
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Coroutine, Sequence
+    from typing import Any
     from uuid import UUID
 
     from flowforge.application.ports import Job
@@ -330,16 +331,28 @@ def test_seeded_schedules_explore_distinct_orderings() -> None:
     )
 
 
-@pytest.mark.parametrize("seed", [3, 17, 41])
-def test_a_seed_replays_its_interleaving_exactly(seed: int) -> None:
-    """The seed is the reproducer; a seed that does not replay is a flake report."""
-    first = _trace(run_seeded(seed, _one_delivery()))
-    second = _trace(run_seeded(seed, _one_delivery()))
+@pytest.mark.parametrize("scenario", [_one_delivery, _two_deliveries, _redelivered])
+def test_every_seed_replays_its_interleaving_exactly(
+    scenario: Callable[[], Coroutine[Any, Any, list[ExecutionEvent]]],
+) -> None:
+    """The seed is the reproducer; a seed that does not replay is a flake report.
 
-    assert first == second, (
-        f"seed {seed} produced two different interleavings, so a failure found "
-        "under it could not be replayed"
-    )
+    Every failure message below tells the reader to re-run under
+    `ShuffledLoop(seed)`. That instruction is only true if replay holds for the
+    scenario that failed and for the seed that failed, so it is checked over
+    all of `SEEDS` and over every scenario rather than a sample of either --
+    two deliveries add a second layer of scheduling through `asyncio.gather`,
+    which is exactly where replay would be lost if it were going to be.
+    """
+    for seed in SEEDS:
+        first = _trace(run_seeded(seed, scenario()))
+        second = _trace(run_seeded(seed, scenario()))
+
+        assert first == second, (
+            f"seed {seed} produced two different interleavings of "
+            f"{scenario.__name__}, so a failure found under it could not be "
+            "replayed"
+        )
 
 
 def test_ordering_ids_are_dense_within_one_delivery_under_every_schedule() -> None:
