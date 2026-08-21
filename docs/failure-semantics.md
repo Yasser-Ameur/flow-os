@@ -389,16 +389,18 @@ the executor cancels each attempt in turn.
   happened is a human or domain-specific task.
 * **A cancellation for a job nobody is running.** There is no durable
   "cancel requested" flag; see §9.
-* **The production database, in five of six adapters.** `config.py` documents
-  PostgreSQL for production, and `audit`, `credentials`, `executions`, `users`
-  and `workflows` are exercised only against in-memory SQLite on a
-  `StaticPool` — one connection, so every write is serialised. The concurrency
-  §9 is about cannot appear there: the store that would have to refuse a
-  second writer is never asked to. `checkpoints` is the exception, covered
-  against a real PostgreSQL by
-  `backend/tests/jepsen/test_checkpoint_monotonicity.py`, and that suite
-  exists because the defect it found was invisible to the SQLite one — which
-  is the reason to read this bullet as a live risk rather than a to-do.
+* **The production database, under concurrency, in five of six adapters.**
+  `config.py` documents PostgreSQL for production, and `audit`, `credentials`,
+  `executions`, `users` and `workflows` are concurrency-tested only against
+  in-memory SQLite on a `StaticPool` — one connection, so every write is
+  serialised. The concurrency §9 is about cannot appear there: the store that
+  would have to refuse a second writer is never asked to. `checkpoints` is the
+  exception, covered against a real PostgreSQL by
+  `backend/tests/jepsen/test_checkpoint_monotonicity.py`; that suite also
+  writes an `executions` row through `SqlExecutionRepository`, but as one
+  sequential `save` seeding the row it attacks, never as two writers racing.
+  It exists because the defect it found was invisible to the SQLite suite —
+  which is the reason to read this bullet as a live risk rather than a to-do.
 * **Durability the store beneath it does not have.** At-least-once is
   inherited from Redis (§9), and FlowOS neither checks the server's
   persistence settings at startup nor reports them. A deployment that has not
