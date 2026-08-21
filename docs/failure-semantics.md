@@ -265,16 +265,79 @@ stops it happening invisibly. In practice it means `visibility_seconds` is
 shorter than the work it covers.
 
 **Ordering ids never regress.** `schedule_sequence` is the durable high-water
-mark of emitted events; a resumed run numbers after it. It is written before
-each event reaches a subscriber, and persisted with the bound re-stated as the
-write's own predicate, so two workers checkpointing one execution cannot move
-it backwards. If they could, a resumed run would re-emit ids already in the
-stream and a consumer de-duplicating on them would drop real events.
+mark of emitted events; a run numbers after it — a resumed one, and a
+redelivered one, which restarts the execution rather than resuming it and
+would otherwise number from zero over ids the first delivery already used. It
+is written before each event reaches a subscriber, and persisted with the
+bound re-stated as the write's own predicate, so it cannot move backwards.
 
-What this does **not** give you: two concurrent runs of one execution both
-write execution snapshots, and the later write wins. The side effects are
-deduplicated by idempotency key and the ordering mark is monotonic, but the
-recorded outcome of a duplicated run is whichever worker finished last.
+**The fence follows the claim, not the execution id.** Everything downstream
+of the queue addresses a run by `execution_id`, which names *which* run and
+never *whose claim of it*. `JobQueue.owns` asks whether a claim is still the
+current one, and the scheduler fences on it:
+
+* **Cancellation.** A worker refuses a cancel for a run whose claim it no
+  longer holds. Accepting one would stop work nobody is waiting on while the
+  run that owns the job continues, and answer the caller as though the
+  execution had been cancelled.
+* **Checkpoints.** A worker stops writing the execution's durable frontier
+  once its claim is gone. It cannot be preempted — its node is in someone
+  else's hands — so it finishes its own work, and the loss is reported once as
+  `job.lease_lost` when its acknowledgment is refused.
+
+Sequence order is *not* ownership. The ordering mark is monotone, so a store
+enforcing it refuses whichever writer is behind — and a stale worker that
+started earlier is simply ahead. A higher `schedule_sequence` is not a claim
+to the job, which is why the fence is the lease and not the number.
+
+**A terminal execution is history.** The scheduler's lifecycle snapshots
+(`pending` on submit, `failed` on a configuration error) are written for a
+*job* and address the execution the job names — for a resume, one that has
+already finished. They leave a terminal status alone; the `job.failed` event
+is the report, because it is the job that failed.
+
+### What the ordering guarantee actually covers
+
+`schedule_sequence` is dense, unique, and strictly increasing **within one
+delivery**, and nowhere wider. Duplicate delivery puts two live publishers on
+one `execution_id`, each numbering from its own counter, so ids repeat across
+them and read in arrival order they go backwards. Merging them would mean
+allocating every id through the shared store.
+
+Every event therefore carries `delivery_id`, the run that published it: one
+per claim, shared by that run's `job.*` and `execution.*` events, and
+preserved through persisted history. Address an event by `event_id`, or order
+one publisher's stream by `(delivery_id, schedule_sequence)`. De-duplicating
+on `(execution_id, schedule_sequence)` drops real events. `job.*` events carry
+no ordering id at all: they describe the claim, not the execution's stream.
+
+### What this does not give you
+
+Two concurrent runs of one execution both write execution snapshots, and the
+later write wins. The side effects are deduplicated by idempotency key, the
+ordering mark is monotonic, and the durable frontier is fenced — but the
+recorded *outcome* of a duplicated run is whichever worker finished last.
+
+### Cancelling a run
+
+Cancellation is cooperative and reaches a run through the worker executing it,
+so `POST /executions/{id}/cancel` answers `409` in three cases that look alike
+from outside: the job is still queued and nobody owns it, the run finished, or
+the request reached a worker that no longer holds the claim. A cancellation is
+not durable — nothing records "cancel requested" for a job that is waiting, or
+for one whose worker has died — so a cancel is only possible while a worker is
+running the execution, and only on that worker.
+
+`202` means the request was accepted by the owner, not that the run stopped:
+in-flight attempts are aborted at the next check, and a run that was already
+finishing may complete first.
+
+Inside a plugin, cancellation is scoped to one node operation
+(`correlation_id`), not to the execution. A node attempt is usually cancelled
+by its own timeout, and the siblings of a parallel batch run in the same
+plugin under the same `execution_id`; cancelling by execution would fail the
+whole batch. A whole-execution cancellation still reaches every node, because
+the executor cancels each attempt in turn.
 
 ---
 
@@ -286,3 +349,16 @@ recorded outcome of a duplicated run is whichever worker finished last.
   dies between them is `UNKNOWN` as a whole; FlowOS has no visibility inside.
 * **Reconciliation.** FlowOS surfaces the ambiguity; deciding what actually
   happened is a human or domain-specific task.
+* **A cancellation for a job nobody is running.** There is no durable
+  "cancel requested" flag; see §9.
+* **A generated model of the whole lifecycle.** The queue's ownership algebra
+  is property-tested against an independent shadow model
+  (`test_queue_ownership_model.py`): its state is small, its operations are
+  total, and its invariants are absolute. The execution lifecycle is not, and
+  deliberately so. Its interesting interleavings happen *inside* `await`
+  points — a checkpoint landing between an event's ordering write and its
+  subscribers, a lease elapsing while a node is in a plugin's hands — not
+  between whole operations, so a sequence of generated commands cannot reach
+  them. The suites that do reach them drive gates and elapse windows at chosen
+  instants; replacing that with generation would trade a precise reproducer
+  for a flakier and less specific one.

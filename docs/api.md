@@ -93,6 +93,7 @@ contains `webhook_secret`; it reports `webhook_enabled` instead.
 | ------ | ------------------------- | --------------- | ----- |
 | GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` filter |
 | GET    | `/executions/{execution_id}` | `execution.read` | Latest snapshot |
+| POST   | `/executions/{execution_id}/cancel` | `workflow.execute` | Ask the owning worker to stop the run (202) |
 
 A snapshot:
 
@@ -110,6 +111,21 @@ A snapshot:
 `status` is one of `pending | running | paused | succeeded | failed |
 cancelled`. `error` is `{ "kind", "message", "node_id", "attempt" }` where
 `kind` is `configuration | timeout | retry_exhausted | runtime | cancelled`.
+
+### Cancelling a run
+
+`POST /executions/{execution_id}/cancel` returns `202` when the request
+reached the worker that currently holds the job's claim; that worker aborts
+its in-flight attempts at the next check. It is an acceptance, not a
+completion: a run that was already finishing may still complete.
+
+`404` means no such execution. `409` covers three cases that look alike from
+outside — the execution is already finished, the job is still queued and
+nobody owns it, or the request reached a worker that does not hold the claim.
+Cancellation is cooperative and reaches a run through the worker executing it,
+and is not durable: nothing records "cancel requested" for a job that is
+waiting or whose worker has died. See
+[failure semantics §9](failure-semantics.md).
 
 ## Runs
 
@@ -203,8 +219,14 @@ Frame types:
 - `{ "type": "snapshot", "state": { ... } }` — first frame, the current
   execution snapshot (same shape as the REST execution read).
 - `{ "type": "event", "event": { "kind", "execution_id", "workflow_id",
-  "timestamp", "node_id", "attempt", "error", "output" } }` — subsequent
-  lifecycle events as they are published.
+  "timestamp", "node_id", "attempt", "error", "output", "delivery_id",
+  "schedule_sequence" } }` — subsequent lifecycle events as they are
+  published. `delivery_id` names the run that published the event, one per
+  claim of the job; `schedule_sequence` is dense and increasing within a
+  delivery and nowhere wider, because at-least-once redelivery can put two
+  live publishers on one execution. Address an event by `event_id`, or order
+  one publisher's stream by `(delivery_id, schedule_sequence)`; see
+  [failure semantics §9](failure-semantics.md).
 - `{ "type": "error", "message": "..." }` — sent before closing on protocol or
   authorization failures.
 
@@ -217,5 +239,6 @@ status, or immediately if it is already terminal at connect time.
 - `401` — missing/invalid bearer token or webhook secret.
 - `403` — authenticated but missing the required permission.
 - `404` — unknown resources (webhook unknown ids answer `404` by design).
-- `409` — bootstrap already complete.
+- `409` — bootstrap already complete; a workflow edit against a stale version;
+  a cancellation no worker here can act on.
 - `429` — rate limit exceeded, with `Retry-After`.

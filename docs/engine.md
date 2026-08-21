@@ -146,6 +146,17 @@ cancelled`, `paused → running | cancelled`. Terminal statuses stamp
 `running → succeeded | failed | timed_out | cancelled`. A failed/timed-out node
 may start again (retry), appending a new attempt to its append-only history.
 
+Those tables govern a state object held in one worker's memory. The *stored*
+status is written through `ExecutionRepository.save`, an upsert with no notion
+of a transition, so the scheduler enforces the one rule that matters there: a
+terminal execution is history and its lifecycle snapshots leave it alone.
+
+`claimed`, `lease-lost`, and `reclaimed` are **not** execution statuses. They
+describe a *job's* delivery, live only for as long as a worker holds the claim,
+and are observable as `job.*` events rather than as a status the store records.
+An execution has no status for "a worker is holding this": duplicate delivery
+means two workers can be running one execution, and the store has one row.
+
 ## Checkpoints and resume
 
 `ExecutionState` is an immutable snapshot. The executor can resume from a prior
@@ -182,8 +193,14 @@ workflow id, timestamp, optional node id / attempt / error / output) on the
 ```json
 { "type": "event", "event": { "kind": "node.succeeded", "execution_id": "...",
   "workflow_id": "...", "timestamp": "…", "node_id": "n2", "attempt": 1,
+  "delivery_id": "...", "schedule_sequence": 7,
   "output": { "text": "Hello, World!" } } }
 ```
+
+`delivery_id` names the run that published the event — one per claim of the
+job. `schedule_sequence` is dense and increasing within a delivery and nowhere
+wider, because at-least-once redelivery can put two live publishers on one
+execution; see [failure semantics §9](failure-semantics.md).
 
 ## Scheduler interaction
 
@@ -206,3 +223,12 @@ elapsed mid-run and another worker took the job over, so the same execution
 ran twice; the scheduler publishes `job.lease_lost` rather than discarding
 that answer. The duplicate is the documented delivery contract — what would
 not be acceptable is it happening invisibly.
+
+The fence does not stop at the queue. `JobQueue.owns` asks the same ownership
+question without acting on it, and the scheduler consults it before doing
+anything on the run's behalf: `cancel()` refuses for a run whose claim it no
+longer holds, and the checkpoint hook stops writing the durable frontier. A
+redelivered run numbers its events after the durable ordering mark rather than
+from zero, so the two deliveries do not fight over a monotone value that has
+nothing to do with which of them owns the job. See
+[failure semantics §9](failure-semantics.md) for the whole contract.

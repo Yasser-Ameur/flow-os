@@ -250,6 +250,20 @@ always reads as unsupported.
 in-process node would. Both runtimes build that context through one shared
 translator (`plugins/node_context.py`), so they cannot drift.
 
+`scoped-cancel` means `CancelRequest` may name one logical node operation
+through `correlation_id` instead of the whole execution. The distinction is
+load-bearing: a node attempt is usually cancelled by its own per-attempt
+timeout, and the other nodes of a parallel batch are running in the same
+plugin under the same `execution_id`. Cancelling by execution takes them down
+with it, so one slow node fails its whole batch. A request without a
+`correlation_id` still cancels the execution — that is the older wire shape,
+and what a genuine execution cancellation means. A plugin that ignores the
+field degrades to exactly the old behaviour.
+
+A runtime built on `flowforge_sdk` gets this for free. A hand-written plugin
+that tracks its own in-flight work should key it by `correlation_id` and
+cancel only the matching requests when one is named.
+
 ---
 
 ## 6a. Permissions
