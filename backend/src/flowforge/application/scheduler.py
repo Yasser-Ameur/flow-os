@@ -62,6 +62,13 @@ if TYPE_CHECKING:
     from flowforge.domain.workflow import Workflow
 
 
+#: Statuses an execution does not come back from; see ``ExecutionState``'s own
+#: transition table, which this mirrors for the *stored* status.
+_TERMINAL_EXECUTION_STATUSES = frozenset(
+    {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _ActiveRun:
     """A run in progress here, together with the claim that authorises it.
@@ -444,6 +451,15 @@ class Scheduler:
         emitted for this execution -- and on a resumed run that assertion is
         false, is refused, and takes the failure report down with it. Carrying
         the recorded mark forward states what is already true instead.
+
+        An execution that has already reached a terminal status is history and
+        is left alone. These snapshots are written for a *job*, and address the
+        execution the job names -- which, for a resume, is one that already
+        finished. A resume refused for a changed workflow version is the job
+        failing before it ran anything; recording that as the execution's
+        outcome would rewrite a run that succeeded. The ``job.failed`` event is
+        the report, and the domain's own transition table says a terminal
+        status leads nowhere.
         """
         if self._executions is None:
             return
@@ -452,6 +468,8 @@ class Scheduler:
         except KeyError:
             schedule_sequence = 0
         else:
+            if recorded.status in _TERMINAL_EXECUTION_STATUSES:
+                return
             schedule_sequence = recorded.schedule_sequence
         await self._executions.save(
             ExecutionState(
