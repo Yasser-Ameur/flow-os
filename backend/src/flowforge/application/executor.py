@@ -292,9 +292,7 @@ class WorkflowExecutor:
                     on_checkpoint=on_checkpoint,
                 )
                 if failure is None:
-                    state = self._remember_state(state)
-                if failure is None and on_checkpoint is not None:
-                    await on_checkpoint(state)
+                    state = await self._checkpoint_frontier(state, on_checkpoint)
                 if failure is not None:
                     break
                 if self._cancel_event.is_set():
@@ -673,8 +671,7 @@ class WorkflowExecutor:
                 iteration=completed,
                 max_iterations=edge.max_iterations,
             )
-            if on_checkpoint is not None:
-                await on_checkpoint(state)
+            state = await self._checkpoint_frontier(state, on_checkpoint)
 
         await self._publish(
             KIND_LOOP_EXHAUSTED,
@@ -1095,6 +1092,31 @@ class WorkflowExecutor:
             await asyncio.wait_for(self._cancel_event.wait(), timeout=seconds)
         except TimeoutError:
             return
+
+    async def _checkpoint_frontier(
+        self,
+        state: ExecutionState,
+        on_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None,
+    ) -> ExecutionState:
+        """Hand ``state`` to the frontier hook stamped with the mark as of now.
+
+        The frontier is threaded through the batch code as a value and carries
+        whatever ordering mark it was last stamped with. Anything published
+        after that stamp -- ``loop.iteration.completed`` is published between
+        the two -- moves the run past it, and writing the frontier then records
+        a mark the run has already used. Both hooks write the same durable
+        field, so that is a regression: a store enforcing the mark refuses it
+        and unwinds the run, and one that does not lets a resume re-emit
+        ordering ids already in the stream.
+
+        Stamping here rather than at the call site keeps the two in step no
+        matter what is published in between.
+        """
+        if on_checkpoint is None:
+            return state
+        stamped = self._remember_state(state)
+        await on_checkpoint(stamped)
+        return stamped
 
     def _remember_state(self, state: ExecutionState) -> ExecutionState:
         """Make ``state`` the source for subsequent sequence checkpoints."""
