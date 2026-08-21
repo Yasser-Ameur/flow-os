@@ -82,3 +82,9 @@ redis-data/
 # --- Test artifacts ---
 test-results/
 junit.xml
+
+# --- Benchmark and scratch artifacts ---
+# tmp/ holds the Node-RED comparison clone, probe scripts, and screenshots
+# produced while benchmarking. It is scratch, not product, and must not be
+# linted, type-checked, or committed.
+tmp/
