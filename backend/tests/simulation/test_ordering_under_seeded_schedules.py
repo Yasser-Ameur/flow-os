@@ -324,7 +324,10 @@ def test_seeded_schedules_explore_distinct_orderings() -> None:
         "below proves nothing about the shuffle"
     )
     distinct = set(explored.values())
-    assert len(distinct) >= len(SEEDS) // 4, (
+    # Three quarters, against 44 of 48 measured. A floor far below the observed
+    # value would only catch a shuffle that died outright; a regression that
+    # left it permuting one short slice would still clear it and go unnoticed.
+    assert len(distinct) >= 3 * len(SEEDS) // 4, (
         f"{len(SEEDS)} seeds produced only {len(distinct)} distinct orderings "
         "of the executor's publishes; the shuffle is not reaching the code "
         "under test and every invariant asserted here is vacuous"
