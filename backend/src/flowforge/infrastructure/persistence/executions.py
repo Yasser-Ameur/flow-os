@@ -14,7 +14,8 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from flowforge.application.events import StoredEventRecords
 from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionState, ExecutionStatus
@@ -91,58 +92,100 @@ class SqlExecutionRepository:
         self._event_history_lock = asyncio.Lock()
 
     async def save(self, state: ExecutionState) -> None:
-        """Upsert ``state`` as the latest snapshot for its execution."""
+        """Upsert ``state`` as the latest snapshot for its execution.
+
+        Two writers reach this row -- this store and the checkpoint store --
+        and duplicate delivery can put two of each on one execution. Which
+        path a writer takes is a matter of microseconds, so both have to
+        decide alike; see ``test_checkpoint_concurrency.py``.
+        """
+        if await self._insert(state):
+            return
+        await self._update(state)
+
+    async def _insert(self, state: ExecutionState) -> bool:
+        """Create the execution's row, or report that somebody else did.
+
+        The read is a fast path; the unique constraint is the authority. A
+        competing insert that lands first turns this into an update, where the
+        snapshot is folded into the row that now exists.
+        """
+        async with self._session_factory() as session:
+            if await session.get(ExecutionRow, state.execution_id) is not None:
+                return False
+            session.add(
+                ExecutionRow(
+                    execution_id=state.execution_id,
+                    workflow_id=state.workflow_id,
+                    workflow_version=state.workflow_version,
+                    workflow_snapshot=_snapshot_json(state) or None,
+                    schedule_sequence=state.schedule_sequence,
+                    status=state.status.value,
+                    started_at=state.started_at,
+                    finished_at=state.finished_at,
+                    error=_serialize_error(state.error),
+                )
+            )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
+        return True
+
+    async def _update(self, state: ExecutionState) -> None:
+        """Fold ``state`` into the row that already exists."""
         async with self._session_factory() as session:
             row = await session.get(ExecutionRow, state.execution_id)
             if row is None:
-                session.add(
-                    ExecutionRow(
-                        execution_id=state.execution_id,
-                        workflow_id=state.workflow_id,
-                        workflow_version=state.workflow_version,
-                        workflow_snapshot=_snapshot_json(state) or None,
-                        schedule_sequence=state.schedule_sequence,
-                        status=state.status.value,
-                        started_at=state.started_at,
-                        finished_at=state.finished_at,
-                        error=_serialize_error(state.error),
-                    )
+                raise KeyError(f"execution {state.execution_id} not found")
+            if row.workflow_id != state.workflow_id:
+                raise ValueError(f"execution {state.execution_id} workflow identity is immutable")
+            if (
+                row.workflow_version is not None
+                and state.workflow_version is not None
+                and row.workflow_version != state.workflow_version
+            ):
+                raise ValueError(f"execution {state.execution_id} workflow version is immutable")
+            snapshot = _snapshot_json(state)
+            if row.workflow_snapshot is not None and snapshot and row.workflow_snapshot != snapshot:
+                raise ValueError(f"execution {state.execution_id} workflow snapshot is immutable")
+            if state.schedule_sequence < row.schedule_sequence:
+                raise ValueError(
+                    f"execution {state.execution_id} schedule_sequence cannot move backwards"
                 )
-            else:
-                if row.workflow_id != state.workflow_id:
-                    raise ValueError(
-                        f"execution {state.execution_id} workflow identity is immutable"
-                    )
-                if (
-                    row.workflow_version is not None
-                    and state.workflow_version is not None
-                    and row.workflow_version != state.workflow_version
-                ):
-                    raise ValueError(
-                        f"execution {state.execution_id} workflow version is immutable"
-                    )
-                snapshot = _snapshot_json(state)
-                if (
-                    row.workflow_snapshot is not None
-                    and snapshot
-                    and row.workflow_snapshot != snapshot
-                ):
-                    raise ValueError(
-                        f"execution {state.execution_id} workflow snapshot is immutable"
-                    )
-                if state.schedule_sequence < row.schedule_sequence:
-                    raise ValueError(
-                        f"execution {state.execution_id} schedule_sequence cannot move backwards"
-                    )
-                if row.workflow_version is None:
-                    row.workflow_version = state.workflow_version
-                if row.workflow_snapshot is None and snapshot:
-                    row.workflow_snapshot = snapshot
-                row.schedule_sequence = state.schedule_sequence
-                row.status = state.status.value
-                row.started_at = state.started_at
-                row.finished_at = state.finished_at
-                row.error = _serialize_error(state.error)
+            values: dict[str, object] = {
+                "status": state.status.value,
+                "started_at": state.started_at,
+                "finished_at": state.finished_at,
+                "error": _serialize_error(state.error),
+            }
+            if row.workflow_version is None:
+                values["workflow_version"] = state.workflow_version
+            if row.workflow_snapshot is None and snapshot:
+                values["workflow_snapshot"] = snapshot
+            # The status is last-write-wins between duplicate runs, and
+            # documented as such. The ordering mark is not this store's to
+            # decide: the comparison above was made against a row that may
+            # already have moved, and the checkpoint store reads the same
+            # column. Raising it in its own predicated statement is what
+            # keeps a stale writer's status from dragging the mark down
+            # with it.
+            await session.execute(
+                update(ExecutionRow)
+                .where(ExecutionRow.execution_id == state.execution_id)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            await session.execute(
+                update(ExecutionRow)
+                .where(
+                    ExecutionRow.execution_id == state.execution_id,
+                    ExecutionRow.schedule_sequence < state.schedule_sequence,
+                )
+                .values(schedule_sequence=state.schedule_sequence)
+                .execution_options(synchronize_session=False)
+            )
             await session.commit()
 
     async def get(self, execution_id: ExecutionId) -> ExecutionState:

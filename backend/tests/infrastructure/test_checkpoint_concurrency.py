@@ -1,4 +1,4 @@
-"""Checkpoint monotonicity under the duplicate delivery the queue permits.
+"""The executions row under the duplicate delivery the queue permits.
 
 ``SqlCheckpointStore.save`` refuses a checkpoint whose ``schedule_sequence``
 moves backwards. That value is the durable high-water mark of emitted event
@@ -25,6 +25,13 @@ both find no row both insert. The loser then meets a unique-constraint
 violation rather than the store's own answer, which is a different outcome for
 the same question, and if the loser was the one holding the newer frontier its
 checkpoint is dropped and the durable mark stays behind.
+
+Two stores write this row, not one: the checkpoint store owns the envelope,
+and the execution repository owns the summary columns. They share
+``schedule_sequence``, so a race in either can move the durable ordering mark
+-- and the repository's contract for the two is different. Its *status* is
+last-write-wins between duplicate runs, by design. Its *mark* is not something
+it decides at all; it only ever rises.
 """
 
 from __future__ import annotations
@@ -46,7 +53,7 @@ from flowforge.domain.execution import ExecutionState, ExecutionStatus, NodeExec
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.infrastructure.db import Base, create_engine, create_session_factory
 from flowforge.infrastructure.models import ExecutionRow
-from flowforge.infrastructure.persistence import SqlCheckpointStore
+from flowforge.infrastructure.persistence import SqlCheckpointStore, SqlExecutionRepository
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -332,3 +339,127 @@ async def test_a_first_write_with_no_race_still_inserts(file_engine: AsyncEngine
     await SqlCheckpointStore(factory).save(_checkpoint(schedule_sequence=2))
 
     assert await _stored(factory) == (2, 2)
+
+
+# --------------------------------------------------------------------------
+# The other writer of the same row: execution snapshots.
+# --------------------------------------------------------------------------
+
+
+def _snapshot(*, schedule_sequence: int, status: ExecutionStatus) -> ExecutionState:
+    return ExecutionState(
+        execution_id=_EXECUTION,
+        workflow_id=_WORKFLOW,
+        workflow_version=1,
+        workflow_snapshot={"name": "historical", "version": 1},
+        schedule_sequence=schedule_sequence,
+        status=status,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+async def _stored_snapshot(factory: Callable[[], Any]) -> tuple[int, str]:
+    async with factory() as session:
+        row = await session.get(ExecutionRow, _EXECUTION)
+        assert row is not None
+        return int(row.schedule_sequence), str(row.status)
+
+
+async def _race_the_snapshot(
+    factory: Callable[[], Any],
+    *,
+    held: ExecutionState,
+    overtaking: ExecutionState,
+    seed: ExecutionState | None = None,
+) -> BaseException | None:
+    """Hold one snapshot writer before its write; let another land underneath."""
+    if seed is not None:
+        await SqlExecutionRepository(factory).save(seed)  # type: ignore[arg-type]
+    gated_factory = _GatedFactory(factory)  # type: ignore[arg-type]
+    gated_factory.gate = asyncio.Event()
+    gated_factory.reached = asyncio.Event()
+    reached, gate = gated_factory.reached, gated_factory.gate
+    assert reached is not None
+    assert gate is not None
+
+    worker = asyncio.create_task(
+        SqlExecutionRepository(gated_factory).save(held)  # type: ignore[arg-type]
+    )
+    await asyncio.wait_for(reached.wait(), timeout=5)
+    await SqlExecutionRepository(factory).save(overtaking)  # type: ignore[arg-type]
+    gate.set()
+    try:
+        await asyncio.wait_for(worker, timeout=5)
+    except Exception as raised:
+        return raised
+    return None
+
+
+async def test_a_lost_snapshot_insert_race_applies_as_an_update(
+    file_engine: AsyncEngine,
+) -> None:
+    """Losing the insert is not losing the write.
+
+    A snapshot records what a run did. Whether the row happened to exist when
+    this worker looked is unrelated to that, so the outcome must land either
+    way rather than surfacing a unique-constraint violation.
+    """
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_snapshot(
+        factory,
+        held=_snapshot(schedule_sequence=9, status=ExecutionStatus.SUCCEEDED),
+        overtaking=_snapshot(schedule_sequence=7, status=ExecutionStatus.RUNNING),
+    )
+
+    assert raised is None, f"the snapshot was rejected by the insert path: {raised!r}"
+    assert await _stored_snapshot(factory) == (9, "succeeded")
+
+
+async def test_a_lost_snapshot_insert_race_from_behind_gives_the_stores_answer(
+    file_engine: AsyncEngine,
+) -> None:
+    """Behind is behind, whichever door it arrives through."""
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_snapshot(
+        factory,
+        held=_snapshot(schedule_sequence=3, status=ExecutionStatus.RUNNING),
+        overtaking=_snapshot(schedule_sequence=7, status=ExecutionStatus.SUCCEEDED),
+    )
+
+    assert isinstance(raised, ValueError), (
+        f"the losing insert surfaced {type(raised).__name__} instead of a refusal"
+    )
+    assert "cannot move backwards" in str(raised)
+    assert await _stored_snapshot(factory) == (7, "succeeded")
+
+
+async def test_a_concurrent_snapshot_cannot_lower_the_ordering_mark(
+    file_engine: AsyncEngine,
+) -> None:
+    """The stale-read hole, on the writer that shares the column.
+
+    This worker's mark was legitimate when it read the row and is stale by the
+    time it writes. Its *status* may still land -- duplicate runs are
+    last-write-wins and that is documented -- but the mark it carries is not a
+    decision it gets to make. Letting it through would leave the durable
+    ordering mark behind events that were already emitted, and the checkpoint
+    store reads that same column.
+    """
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_snapshot(
+        factory,
+        seed=_snapshot(schedule_sequence=5, status=ExecutionStatus.RUNNING),
+        held=_snapshot(schedule_sequence=6, status=ExecutionStatus.FAILED),
+        overtaking=_snapshot(schedule_sequence=9, status=ExecutionStatus.RUNNING),
+    )
+
+    assert raised is None, f"the snapshot write failed outright: {raised!r}"
+    mark, status = await _stored_snapshot(factory)
+    assert mark == 9, (
+        f"a snapshot written from a stale read moved the ordering mark to {mark}; "
+        "the checkpoint store reads that column and a resume would reuse ids"
+    )
+    assert status == "failed", "the snapshot's own outcome was discarded with its mark"
