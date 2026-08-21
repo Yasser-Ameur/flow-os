@@ -24,9 +24,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from flowforge.application.events import EventBus
+from flowforge.application.events import KIND_JOB_LEASE_LOST, EventBus, ExecutionEvent
 from flowforge.application.scheduler import Scheduler
-from flowforge.domain.execution import ExecutionStatus
+from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
@@ -311,3 +311,156 @@ async def test_a_redelivery_to_the_same_worker_replaces_the_cancellable_run() ->
         "the job; the live run can no longer be cancelled"
     )
     assert await asyncio.wait_for(run_two, timeout=2) is True
+
+
+# --------------------------------------------------------------------------
+# The moments around the end of a run, where "is it still cancellable?" is a
+# question about a window of a few statements rather than about a lease.
+# --------------------------------------------------------------------------
+
+
+class _GatedExecutions(InMemoryExecutionRepository):
+    """An execution store that can be held open on a chosen write.
+
+    The scheduler saves the final snapshot after the executor returns and
+    before it acknowledges the job. Holding that call open puts the test
+    exactly in the window between "the run is over" and "the queue has been
+    told", which is where several of the races on the list live.
+    """
+
+    def __init__(self, hold: ExecutionStatus) -> None:
+        super().__init__()
+        self._hold = hold
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def save(self, state: ExecutionState) -> None:
+        if state.status is self._hold:
+            self.reached.set()
+            await self.release.wait()
+        await super().save(state)
+
+
+async def test_cancel_between_completion_and_acknowledgment_is_refused() -> None:
+    """The run is over. There is nothing left to signal, and saying otherwise
+    would report a cancellation that never happened."""
+    queue = MemoryJobQueue()
+    workflow = _workflow()
+    gate = _Gate()
+    gate.release.set()
+    executions = _GatedExecutions(ExecutionStatus.SUCCEEDED)
+    worker = Scheduler(
+        queue=queue,
+        provider=_Provider(workflow),
+        registry=_Registry(gate),
+        bus=EventBus(),
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await worker.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    running = asyncio.create_task(worker.run_one())
+    await asyncio.wait_for(executions.reached.wait(), timeout=2)
+
+    assert await worker.cancel(execution_id) is False
+    assert await queue.owns(next(iter(queue._claims.values()))[0]) is True, (
+        "the job is still claimed here; the refusal is about the run being over"
+    )
+
+    executions.release.set()
+    assert await asyncio.wait_for(running, timeout=2) is True
+    assert (await executions.get(execution_id)).status is ExecutionStatus.SUCCEEDED
+
+
+async def test_cancel_racing_a_refused_acknowledgment_is_refused() -> None:
+    """Losing the lease and finishing at the same time is still not cancellable.
+
+    The worker is about to discover its acknowledgment is refused. Both halves
+    of the answer -- the run is over, and the claim is gone -- point the same
+    way.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow()
+    gate = _Gate()
+    gate.release.set()
+    executions = _GatedExecutions(ExecutionStatus.SUCCEEDED)
+    bus = EventBus()
+    seen: list[str] = []
+
+    async def record(event: ExecutionEvent) -> None:
+        seen.append(event.kind)
+
+    bus.subscribe(record)
+    worker = Scheduler(
+        queue=queue,
+        provider=_Provider(workflow),
+        registry=_Registry(gate),
+        bus=bus,
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await worker.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    running = asyncio.create_task(worker.run_one())
+    await asyncio.wait_for(executions.reached.wait(), timeout=2)
+    _elapse_visibility(queue)  # the window runs out while the snapshot is held
+
+    assert await worker.cancel(execution_id) is False
+
+    executions.release.set()
+    assert await asyncio.wait_for(running, timeout=2) is True
+    assert KIND_JOB_LEASE_LOST in seen, f"the refused acknowledgment was not reported; saw {seen}"
+
+
+async def test_cancel_racing_a_failing_run_is_refused_once_the_run_is_over() -> None:
+    """The nack path: the executor raised, and the job is on its way back.
+
+    ``run_one`` requeues the job after ``_run_job`` unwinds, so by the time
+    anything could be cancelled the run has already been deregistered.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow()
+    executions = InMemoryExecutionRepository()
+    bus = EventBus()
+
+    class _Exploding:
+        async def run(self, context: NodeContext) -> NodeResult:
+            raise RuntimeError("node blew up")
+
+    worker = Scheduler(
+        queue=queue,
+        provider=_Provider(workflow),
+        registry=_Registry(_Exploding()),
+        bus=bus,
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await worker.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    assert await worker.run_one() is True  # a node failure is a normal outcome
+    assert await worker.cancel(execution_id) is False
+
+
+async def test_cancelling_while_the_last_node_runs_still_cancels_the_run() -> None:
+    """The other side: as long as the owner is executing, cancel means cancel.
+
+    The work may well finish anyway -- cancellation is cooperative and is
+    checked at boundaries -- but the run ends CANCELLED, which is the answer
+    the caller asked for.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow()
+    gate = _Gate()
+    executions = InMemoryExecutionRepository()
+    worker = _scheduler(queue, workflow, gate, executions)
+    execution_id = ExecutionId(uuid4())
+    await worker.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    running = asyncio.create_task(worker.run_one())
+    await asyncio.wait_for(gate.entered.wait(), timeout=2)
+
+    assert await worker.cancel(execution_id) is True
+    gate.release.set()  # the node completes despite the request
+
+    assert await asyncio.wait_for(running, timeout=2) is True
+    assert (await executions.get(execution_id)).status is ExecutionStatus.CANCELLED
