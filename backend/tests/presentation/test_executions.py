@@ -187,6 +187,34 @@ async def test_cancel_execution_rejects_non_running_or_terminal_state(
     assert finished_response.status_code == 409
 
 
+async def test_cancel_execution_reports_a_worker_that_cannot_act(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A refusal from the scheduler is a 409, not a silent 202.
+
+    The worker that received the request may not hold the job's claim -- a run
+    outliving its visibility window is taken over -- and it says so. Answering
+    202 there would tell the caller an execution was cancelled while the worker
+    that owns it carries on.
+    """
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.RUNNING)
+    await executions.save(state)
+
+    class RefusingScheduler:
+        async def cancel(self, execution_id: ExecutionId) -> bool:
+            return False
+
+    app.state.scheduler = RefusingScheduler()
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 409
+    assert "worker" in response.json()["detail"]
+
+
 async def test_workflow_executions_lists_history(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],
