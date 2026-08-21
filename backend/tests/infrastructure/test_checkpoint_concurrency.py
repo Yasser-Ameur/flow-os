@@ -17,6 +17,14 @@ in-memory connection the sibling suites use, and force the damaging interleave
 with an explicit gate instead of hoping for it from timing. The database runs
 in WAL mode so a reader does not block the writer it is racing, which is what
 lets the interleave be driven deterministically rather than deadlocking.
+
+The same race has two paths through ``save``, and only one of them was ever
+attacked. When a row already exists the bound is re-stated as the UPDATE's own
+predicate. When it does not, the write is an INSERT -- and two workers that
+both find no row both insert. The loser then meets a unique-constraint
+violation rather than the store's own answer, which is a different outcome for
+the same question, and if the loser was the one holding the newer frontier its
+checkpoint is dropped and the durable mark stays behind.
 """
 
 from __future__ import annotations
@@ -82,10 +90,9 @@ class _GatedSession:
     against the earlier read.
     """
 
-    def __init__(self, inner: Any, gate: asyncio.Event | None, reached: asyncio.Event | None):
+    def __init__(self, inner: Any, factory: _GatedFactory):
         self._inner = inner
-        self._gate = gate
-        self._reached = reached
+        self._factory = factory
         self._session: Any = None
 
     async def __aenter__(self) -> _GatedSession:
@@ -99,8 +106,11 @@ class _GatedSession:
         return getattr(self._session, name)
 
     async def _trip(self) -> None:
-        reached, gate = self._reached, self._gate
-        self._reached = self._gate = None  # pause once, on the first write
+        reached, gate = self._factory.reached, self._factory.gate
+        # Pause once, on the first write anywhere -- ``save`` may open one
+        # session to try an insert and another to update, and it is the write
+        # that has to be held, not whichever session happens to come first.
+        self._factory.reached = self._factory.gate = None
         if reached is not None:
             reached.set()
         if gate is not None:
@@ -116,7 +126,14 @@ class _GatedSession:
 
 
 class _GatedFactory:
-    """Wraps a session factory, gating only the next session it hands out."""
+    """Wraps a session factory, gating the next write it hands out.
+
+    The gate belongs to the factory rather than to a session, because one
+    ``save`` may open more than one: an insert attempt that finds the row
+    already there opens nothing further, and the update that follows it is a
+    second session. Holding "the next session" would hold whichever came
+    first; holding "the next write" holds the one the race is about.
+    """
 
     def __init__(self, inner: async_sessionmaker[AsyncSession]) -> None:
         self._inner = inner
@@ -124,9 +141,7 @@ class _GatedFactory:
         self.reached: asyncio.Event | None = None
 
     def __call__(self) -> _GatedSession:
-        gate, reached = self.gate, self.reached
-        self.gate = self.reached = None
-        return _GatedSession(self._inner(), gate, reached)
+        return _GatedSession(self._inner(), self)
 
 
 @pytest.fixture
@@ -229,3 +244,91 @@ async def test_concurrent_saves_cannot_move_the_sequence_backwards(
         "mark backwards; a resumed run would re-emit sequence numbers it had "
         "already used, and the overtaking worker's checkpoint was lost"
     )
+
+
+# --------------------------------------------------------------------------
+# The other path into the same row: two workers that both find nothing there.
+# --------------------------------------------------------------------------
+
+
+async def _race_the_insert(
+    factory: Callable[[], Any], *, held: int, overtaking: int
+) -> BaseException | None:
+    """Hold one worker before its first write, let another create the row.
+
+    Returns whatever the held worker's ``save`` raised, or ``None``.
+    """
+    gated_factory = _GatedFactory(factory)  # type: ignore[arg-type]
+    gated_factory.gate = asyncio.Event()
+    gated_factory.reached = asyncio.Event()
+    reached, gate = gated_factory.reached, gated_factory.gate
+    assert reached is not None
+    assert gate is not None
+    held_store = SqlCheckpointStore(gated_factory)  # type: ignore[arg-type]
+
+    worker = asyncio.create_task(held_store.save(_checkpoint(schedule_sequence=held)))
+    await asyncio.wait_for(reached.wait(), timeout=5)  # read no row, not yet written
+
+    await SqlCheckpointStore(factory).save(  # type: ignore[arg-type]
+        _checkpoint(schedule_sequence=overtaking)
+    )
+
+    gate.set()
+    try:
+        await asyncio.wait_for(worker, timeout=5)
+    except Exception as raised:
+        return raised
+    return None
+
+
+async def test_a_lost_insert_race_gives_the_stores_own_answer(
+    file_engine: AsyncEngine,
+) -> None:
+    """Losing to a newer frontier is a refusal, not a driver error.
+
+    The update path answers this question with a ``ValueError`` naming the
+    ordering mark. Reaching the same row through an INSERT has to reach the
+    same answer, or a caller cannot tell "you are behind" from "the database
+    is unhappy" -- and the two need different responses.
+    """
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_insert(factory, held=3, overtaking=7)
+
+    assert isinstance(raised, ValueError), (
+        f"the losing insert surfaced {type(raised).__module__}.{type(raised).__name__} "
+        "instead of the store's own refusal"
+    )
+    assert "cannot move backwards" in str(raised)
+    assert await _stored(factory) == (7, 7)
+
+
+async def test_winning_an_insert_race_from_behind_still_stores_the_frontier(
+    file_engine: AsyncEngine,
+) -> None:
+    """The case that loses data rather than merely reporting oddly.
+
+    Whether a worker reads the row or finds nothing there is a matter of
+    microseconds and says nothing about which frontier is newer. A worker
+    holding the further-advanced checkpoint must store it either way; dropping
+    it leaves the durable mark behind what has already been emitted, which is
+    the regression this whole guard exists to prevent.
+    """
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_insert(factory, held=9, overtaking=7)
+
+    assert raised is None, f"the newer checkpoint was rejected by the insert path: {raised!r}"
+    assert await _stored(factory) == (9, 9), (
+        "an advancing checkpoint was lost because it arrived through the "
+        "insert path instead of the update path"
+    )
+
+
+async def test_a_first_write_with_no_race_still_inserts(file_engine: AsyncEngine) -> None:
+    """The negative control: nothing about the ordinary first write changes."""
+    factory = create_session_factory(file_engine)
+
+    await SqlCheckpointStore(factory).save(_checkpoint(schedule_sequence=2))
+
+    assert await _stored(factory) == (2, 2)
