@@ -225,9 +225,17 @@ class RpcClient:
             raise RemoteError(-1, "validate returned a non-object result")
         return ValidateResult.from_mapping(result)
 
-    async def cancel(self, execution_id: str) -> None:
-        """Ask the plugin to cancel the given execution."""
-        await self.request("cancel", {"execution_id": execution_id})
+    async def cancel(self, execution_id: str, correlation_id: str | None = None) -> None:
+        """Ask the plugin to cancel work it is running.
+
+        With a ``correlation_id`` only that one logical node operation is
+        cancelled; without it the whole execution is. The field is omitted
+        entirely when unset so a plugin that predates it sees the old shape.
+        """
+        params: dict[str, object] = {"execution_id": execution_id}
+        if correlation_id is not None:
+            params["correlation_id"] = correlation_id
+        await self.request("cancel", params)
 
     async def heartbeat(self) -> None:
         """Send a liveness heartbeat and await the plugin's acknowledgment."""

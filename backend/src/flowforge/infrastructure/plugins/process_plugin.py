@@ -235,7 +235,15 @@ class PluginRuntimeHandler:
     def __init__(self, manifest: CapabilityManifest, registry: NodeRegistry) -> None:
         self._manifest = manifest
         self._registry = registry
-        self._executions: dict[str, set[asyncio.Task[object]]] = {}
+        #: execution id -> in-flight task -> the correlation it is serving.
+        #:
+        #: Cancellation asks about one of two things, and they are different
+        #: sizes: a whole execution, or one logical node operation whose
+        #: attempt was cancelled. Keeping the correlation beside each task is
+        #: what lets the second question be answered without answering the
+        #: first -- the siblings of a timed-out node are running here too,
+        #: under the same execution id.
+        self._executions: dict[str, dict[asyncio.Task[object], str | None]] = {}
 
     async def handle(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
         if method == RpcMethod.INITIALIZE.value:
@@ -288,8 +296,8 @@ class PluginRuntimeHandler:
         context = build_node_context(request)
         task = asyncio.current_task()
         assert task is not None
-        active = self._executions.setdefault(request.execution_id, set())
-        active.add(task)
+        active = self._executions.setdefault(request.execution_id, {})
+        active[task] = request.correlation_id
         try:
             result: NodeResult = await runner.run(context)
         except asyncio.CancelledError:
@@ -298,15 +306,23 @@ class PluginRuntimeHandler:
                 f"execution {request.execution_id} was cancelled",
             ) from None
         finally:
-            active.discard(task)
+            active.pop(task, None)
             if not active:
                 self._executions.pop(request.execution_id, None)
         return to_execute_result(request, context, result)
 
     def _cancel(self, request: CancelRequest) -> CancelResult:
-        """Cancel every in-flight node request for one workflow execution."""
-        for task in tuple(self._executions.get(request.execution_id, ())):
-            task.cancel()
+        """Cancel in-flight node requests, at the scope the request names.
+
+        A ``correlation_id`` names one logical node operation and cancels only
+        that; without one the whole execution is cancelled, which is both the
+        older wire shape and what a genuine execution cancellation means.
+        """
+        active = self._executions.get(request.execution_id, {})
+        wanted = request.correlation_id
+        for task, correlation in tuple(active.items()):
+            if wanted is None or correlation == wanted:
+                task.cancel()
         return CancelResult(execution_id=request.execution_id)
 
     def _cancel_all(self) -> None:

@@ -133,7 +133,9 @@ class InProcessPluginHost:
         result = await runner.run(context)
         return to_execute_result(request, context, result)
 
-    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
+    async def cancel(
+        self, plugin_id: PluginId, execution_id: str, correlation_id: str | None = None
+    ) -> None:
         """In-process runs are awaited directly, so cancellation is a no-op.
 
         The executor cancels the awaiting task, which propagates

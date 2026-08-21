@@ -58,8 +58,17 @@ PROTOCOL_VERSION = "1.0"
 #:   :class:`~flowforge_sdk.NodeContext` an in-process node would.
 FEATURE_EXECUTION_CONTEXT = "execution-context"
 
+#: * ``scoped-cancel`` — :class:`CancelRequest` may name one logical node
+#:   operation through ``correlation_id`` instead of the whole execution. A
+#:   node attempt is cancelled for reasons that are its own -- its per-attempt
+#:   timeout, most often -- and the siblings running beside it in the same
+#:   execution are not part of that. A peer without this feature can only be
+#:   asked to cancel an execution, which remains the right request when the
+#:   execution really is being cancelled.
+FEATURE_SCOPED_CANCEL = "scoped-cancel"
+
 #: Every optional feature this implementation supports.
-RUNTIME_FEATURES: tuple[str, ...] = (FEATURE_EXECUTION_CONTEXT,)
+RUNTIME_FEATURES: tuple[str, ...] = (FEATURE_EXECUTION_CONTEXT, FEATURE_SCOPED_CANCEL)
 
 #: Largest newline-delimited JSON message a session may carry, in bytes.
 MAX_MESSAGE_SIZE_BYTES = 10 * 1024 * 1024
@@ -554,17 +563,37 @@ def _status_from_wire(value: object) -> ExecutionStatus:
 
 @dataclass(frozen=True, slots=True)
 class CancelRequest:
-    """A request to cancel a running execution."""
+    """A request to cancel running work.
+
+    Attributes:
+        execution_id: The workflow run the request concerns.
+        correlation_id: One logical node operation within it -- one node, one
+            loop iteration, stable across that node's retries. When set, only
+            requests carrying that correlation are cancelled; when omitted, the
+            whole execution is, which is both the older wire shape and the
+            right request when the execution itself is being cancelled.
+
+            The distinction matters because a node attempt is cancelled for
+            reasons of its own. A per-attempt timeout says nothing about the
+            other nodes of a parallel batch, and they are running in the same
+            plugin under the same ``execution_id``.
+    """
 
     execution_id: str
+    correlation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.execution_id.strip():
             raise ValueError("execution_id must not be blank")
+        if self.correlation_id is not None and not self.correlation_id.strip():
+            raise ValueError("correlation_id must not be blank when set")
 
     def to_mapping(self) -> dict[str, object]:
         """Serialize to the language-neutral JSON representation."""
-        return {"execution_id": self.execution_id}
+        mapping: dict[str, object] = {"execution_id": self.execution_id}
+        if self.correlation_id is not None:
+            mapping["correlation_id"] = self.correlation_id
+        return mapping
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, object]) -> CancelRequest:
@@ -573,7 +602,10 @@ class CancelRequest:
         Raises:
             ValueError: If a field has the wrong type.
         """
-        return cls(execution_id=as_str(mapping.get("execution_id"), field="execution_id") or "")
+        return cls(
+            execution_id=as_str(mapping.get("execution_id"), field="execution_id") or "",
+            correlation_id=as_str(mapping.get("correlation_id"), field="correlation_id"),
+        )
 
 
 @dataclass(frozen=True, slots=True)

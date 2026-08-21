@@ -161,12 +161,21 @@ class _HostRunner:
             outcome = "cancelled"
             if dispatched:
                 # Cancelling the local RPC waiter alone does not stop work in
-                # the plugin. Forward the workflow execution id before
-                # unwinding so the process runtime can cancel every in-flight
-                # node request belonging to this execution.
+                # the plugin, so the cancellation has to be forwarded. What was
+                # cancelled is *this attempt* -- most often by its own timeout
+                # -- so the request names this node operation and not the
+                # execution: the siblings of a parallel batch are running in
+                # the same plugin under the same execution id, and taking them
+                # down with it would make one slow node fail its whole batch.
+                # A whole-execution cancellation reaches every node anyway,
+                # because the executor cancels each attempt in turn.
                 with contextlib.suppress(Exception):
                     await asyncio.shield(
-                        self._host.cancel(self._plugin_id, str(context.execution_id))
+                        self._host.cancel(
+                            self._plugin_id,
+                            str(context.execution_id),
+                            context.correlation_id,
+                        )
                     )
             raise
         except RemoteError:

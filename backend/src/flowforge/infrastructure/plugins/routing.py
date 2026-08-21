@@ -77,9 +77,11 @@ class RuntimeRoutingPluginHost:
         """Dispatch an execution through this plugin's delegate."""
         return await self._route(plugin_id).execute(plugin_id, request)
 
-    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
-        """Cancel an execution through this plugin's delegate."""
-        await self._route(plugin_id).cancel(plugin_id, execution_id)
+    async def cancel(
+        self, plugin_id: PluginId, execution_id: str, correlation_id: str | None = None
+    ) -> None:
+        """Cancel work through this plugin's delegate."""
+        await self._route(plugin_id).cancel(plugin_id, execution_id, correlation_id)
 
     async def shutdown(self, plugin_id: PluginId) -> None:
         """Shut the plugin down and forget its route."""

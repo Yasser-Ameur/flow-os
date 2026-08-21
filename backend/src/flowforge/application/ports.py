@@ -484,8 +484,17 @@ class PluginHost(Protocol):
         """Send an ``execute`` request to the plugin and await its result."""
         ...
 
-    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
-        """Ask the plugin to cancel the given execution."""
+    async def cancel(
+        self, plugin_id: PluginId, execution_id: str, correlation_id: str | None = None
+    ) -> None:
+        """Ask the plugin to cancel work it is running.
+
+        ``correlation_id`` names one logical node operation; without it the
+        whole execution is cancelled. The two are different sizes and a caller
+        must mean the one it asks for: a node attempt cancelled by its own
+        timeout says nothing about the siblings running beside it under the
+        same execution id.
+        """
         ...
 
     async def shutdown(self, plugin_id: PluginId) -> None:

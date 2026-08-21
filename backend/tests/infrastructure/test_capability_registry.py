@@ -44,7 +44,7 @@ class _CancellableHost(_EchoHost):
     def __init__(self) -> None:
         super().__init__("cancellable")
         self.started = asyncio.Event()
-        self.cancelled: list[tuple[PluginId, str]] = []
+        self.cancelled: list[tuple[PluginId, str, str | None]] = []
 
     async def execute(self, plugin_id: PluginId, request: ExecuteRequest) -> ExecuteResult:
         self.calls.append((plugin_id, request))
@@ -52,8 +52,10 @@ class _CancellableHost(_EchoHost):
         await asyncio.Event().wait()
         return self.result
 
-    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
-        self.cancelled.append((plugin_id, execution_id))
+    async def cancel(
+        self, plugin_id: PluginId, execution_id: str, correlation_id: str | None = None
+    ) -> None:
+        self.cancelled.append((plugin_id, execution_id, correlation_id))
 
 
 class _Runner:
@@ -310,6 +312,14 @@ async def test_host_backed_runner_maps_failure() -> None:
 
 
 async def test_cancelling_host_backed_runner_forwards_remote_cancel() -> None:
+    """A cancelled attempt cancels *that node operation* in the plugin.
+
+    Dropping the local RPC waiter does not stop work already running there, so
+    the cancellation has to be forwarded. What it names matters: an attempt is
+    usually cancelled by its own timeout, and the siblings of a parallel batch
+    are running in the same plugin under the same execution id. Naming the
+    execution would take them down too.
+    """
     registry = CapabilityRegistry()
     plugin_id = _plugin_id()
     host = _CancellableHost()
@@ -322,7 +332,7 @@ async def test_cancelling_host_backed_runner_forwards_remote_cancel() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert host.cancelled == [(plugin_id, str(context.execution_id))]
+    assert host.cancelled == [(plugin_id, str(context.execution_id), context.correlation_id)]
 
 
 async def test_execute_dispatches_request_to_host() -> None:

@@ -338,9 +338,11 @@ class ProcessPluginHost:
             logger.warning("plugin %s: execution failed: %s", plugin_id, exc)
             raise
 
-    async def cancel(self, plugin_id: PluginId, execution_id: str) -> None:
-        """Ask the plugin to cancel the given execution."""
-        await self._require(plugin_id).client.cancel(execution_id)
+    async def cancel(
+        self, plugin_id: PluginId, execution_id: str, correlation_id: str | None = None
+    ) -> None:
+        """Ask the plugin to cancel work it is running."""
+        await self._require(plugin_id).client.cancel(execution_id, correlation_id)
 
     async def shutdown(self, plugin_id: PluginId) -> None:
         """Stop the plugin session and remove it from the host."""
