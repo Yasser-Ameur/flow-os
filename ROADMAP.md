@@ -55,7 +55,9 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Topological ordering and parallel batch planner
 - [x] Workflow compiler to `CompiledExecutionPlan`
 - [x] Async DAG executor
-- [x] Conditional branches (edge conditions); loops remain planned
+- [x] Conditional branches (edge conditions)
+- [x] Cyclic workflows: statically bounded loops with a declared
+      non-convergence policy, and multi-input joins (`all` / `any` / `quorum`)
 - [x] Retry, timeouts, cancellation
 - [x] Event bus with core execution events
 - [x] In-memory checkpoint snapshots and resume-from-snapshot in the executor
