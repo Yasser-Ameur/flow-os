@@ -9,6 +9,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Indeterminate execution outcomes.** `NodeStatus.UNKNOWN` and
+  `ErrorKind.INDETERMINATE` distinguish "the node reported failure" from "the
+  answer was lost". A lost answer is no longer retried blindly: the runtime
+  consults the node's declared effect, and a node whose repetition is unsafe
+  stops at `UNKNOWN` so a human reconciles rather than the platform sending a
+  second notification or taking a second payment. `UNKNOWN` is terminal and is
+  never re-run by a resume.
+- **`NodeEffect` on every node** (`pure`, `read_only`, `idempotent`,
+  `unsafe`). `unsafe` is the default and the fallback for an unrecognized
+  value, so an author who has not considered retry safety cannot opt into
+  duplicate side effects. Every shipped node is now classified honestly; a
+  workflow author can override per node when they know the specific use
+  (a `core.http.request` that is really a `GET`).
+- **Supervised plugin lifecycle.** `PluginStatus.BACKOFF` and `RestartPolicy`:
+  bounded exponential backoff with jitter, a restart budget counted in
+  *consecutive* failures, crash-loop detection, and a stable-uptime window that
+  clears the streak. A crash is now recoverable rather than permanent.
+  Lifecycle transitions are serialized per plugin, so shutdown/restart/crash
+  races cannot corrupt registry state.
+- **`RuntimeRoutingPluginHost`.** `supported_runtime` is now honoured rather
+  than advisory: each plugin is routed to the host its manifest asks for, and a
+  capability requesting a runtime the deployment lacks fails to start instead
+  of being silently downgraded.
+- **The reference plugin ships as a real process plugin.** The production path
+  — installed package → discovery → spawn → handshake → reconciliation →
+  registry → executor → node → shutdown — is exercised by the product itself,
+  with an end-to-end test that kills the real subprocess and watches the
+  supervisor recover it. No fabricated distributions.
+- **Plugin permissions** (`network`, `filesystem`, `credentials`,
+  `environment`, `subprocess`), declared for operator review. `credentials` is
+  genuinely enforced: a capability whose nodes require secrets without
+  declaring the permission is refused at registration, both by the SDK while
+  authoring and by the host at registration.
+- **Resource governance.** `ResourceLimits` with per-limit enforcement
+  reporting: limits the runtime applies are reported `enforced`, limits needing
+  cgroups or a container are reported `delegated`, so FlowOS never claims a
+  guarantee it cannot deliver. Per-capability concurrency limits and execution
+  deadlines are applied at dispatch.
+- **Backpressure.** `ConcurrencyLimits` bounds node attempts globally across a
+  worker and optionally per execution, so a wide fan-out queues instead of
+  opening a plugin request per node. Concurrent executions share one budget.
+- **Plugin lifecycle metrics**: `flowos_plugin_start_total`,
+  `flowos_plugin_crash_total`, `flowos_plugin_restart_total`, and the
+  `flowos_plugin_ready` gauge, all actually emitted.
+- **`flowforge plugin` CLI** — `init` scaffolds a package that is valid by
+  construction, `validate` runs the same checks the host runs at registration,
+  `inspect` shows what an operator sees. CI scaffolds a fresh plugin and runs
+  its tests on every push.
+- **Frontend test suite** (Vitest, 53 tests) covering the schema parser:
+  primitives, nested objects, arrays, enums, defaults, required fields,
+  validation failures, secrets, malformed schemas, and forward compatibility.
+- `docs/failure-semantics.md` — the failure contract in full.
+
+
+- **Capability-scoped plugin isolation.** A plugin runtime is now resolved from
+  exactly one installed distribution and one capability manifest
+  (`flowforge.infrastructure.plugins.isolation`). Only that distribution's
+  entry points are loaded and only the node types its manifest declares are
+  served, in-process and out-of-process alike. A manifest that declares a node
+  its package does not implement fails at load time.
+- **Explicit plugin identity.** Discovery returns a `PluginPackage`
+  (distribution + manifest) and `ProcessPluginHost` launches
+  `python -m …process_plugin --distribution … --capability …`, so the host
+  knows exactly which plugin it starts and the subprocess knows exactly what it
+  owns.
+- **Handshake reconciliation.** `initialize` now verifies the manifest a plugin
+  reports against the one discovery validated (id, version, runtime kind, node
+  set) and tears the session down on any divergence.
+- **Protocol version negotiation.** `is_protocol_compatible` enforces
+  major-locked, minor-forward compatibility in both directions, honouring a
+  capability's `min_protocol_version`. Unparseable versions fail closed.
+- **Full execution context over RPC.** `ExecuteRequest` carries `workflow_id`,
+  `node_id`, `node_name`, `attempt`, `workflow_inputs`, and `correlation_id`
+  (feature flag `execution-context`), so an out-of-process node observes the
+  same `NodeContext` an in-process one does.
+- **`NodeContext.trace_id`, `.correlation_id`, `.idempotency_key`.**
+  `correlation_id` is `"<execution_id>:<node_id>"` — stable across retries,
+  distinct between nodes.
+- **Per-node tracing.** `OtelNodeTracer` wraps every node attempt in a span, so
+  scheduler-driven runs are traced and plugins receive a real W3C trace id to
+  propagate.
+- **`flowforge_sdk.capability_manifest`** builds a plugin's capability manifest
+  from the node manifests it already declares, so the two cannot diverge.
+- **`flowforge_sdk.resolve_endpoint`** — the shared outbound-endpoint policy for
+  integration nodes.
+- **`GET /plugins` and `GET /plugins/{capability_id}`** report each plugin's
+  distribution, version, node types, credential requirements, lifecycle state,
+  binding state, and failure reason; plus
+  `flowos_plugin_executions_total` and
+  `flowos_plugin_execution_duration_seconds` metrics.
+- **Schema-driven node configuration in the editor.** The inspector renders a
+  form from the node's `config_schema` and `required_credentials` — typed
+  controls, enums, defaults, descriptions, required markers, a credential
+  selector, and masked secret fields — with raw JSON retained as an advanced
+  mode. No node types are hardcoded in the frontend.
+- `docs/plugins.md` (canonical plugin architecture) and
+  `docs/observability.md` (identifier convention, tracing, metrics).
+- `examples/reference_plugin` joined the workspace, gained a capability
+  manifest and a test suite, and is now the canonical plugin example.
+- CI gates for frontend lint/build, plugin packaging, capability loading, and
+  the process plugin runtime.
 - Durable execution checkpoints for restart-safe recovery. The scheduler
   persists a versioned `ExecutionState` frontier after every batch that
   completes without failure (SQL-backed `checkpoint` column in production,
@@ -18,6 +119,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   original run inputs, so a payload sent with `resume_from` is ignored. A
   resume is refused as a configuration error when the checkpoint's
   `workflow_version` does not match the stored workflow definition.
+
+### Changed
+
+- `GET /plugins` reports restart counts, crash timing, declared permissions,
+  per-limit enforcement status, and each node's effect.
+- `ExecuteRequest` gained `attempt` validation (`>= 1`).
+- Plugin dispatch that loses its answer is counted as `indeterminate` rather
+  than `errored`, keeping "the plugin is unhealthy" distinct from "we never
+  found out".
+
+
+- `CapabilityRegistry` is the single execution authority. Distributions that
+  publish a capability are excluded from the simple `flowforge.nodes` binding
+  path, so the two discovery mechanisms compose instead of racing to claim the
+  same node types. A capability plugin's nodes become executable only after its
+  plugin starts and binds.
+- `bind_entry_point_nodes` now raises `NodeBindingError` instead of skipping a
+  node type it cannot bind — an ambiguous registration fails the deployment.
+- `CapabilityRegistry.bind` is atomic: runners are staged and committed
+  together, so a malformed manifest can no longer half-register.
+- Plugin discovery with no configured directories now scans every installed
+  distribution rather than nothing, so an installed plugin works out of the box.
+  Setting `FLOWOS_PLUGIN_DIRECTORIES` restricts discovery as before.
+- A plugin that starts but cannot be bound is shut down again rather than left
+  running unbound.
+- Readiness requires a complete handshake (`ok`), not merely the absence of an
+  error.
+- MiniGoogle, NotiFly, and Pulse now publish capability manifests and are
+  managed by the plugin lifecycle.
+- Pulse `consume` returns `first_offset`, `last_offset`, and
+  `committed_offset`, and its delivery guarantees (at-least-once, and the two
+  crash windows around ack) are documented rather than implied.
+
+### Fixed
+
+- **A plugin crash mid-execution no longer causes a silent duplicate side
+  effect.** Transport loss and RPC timeouts previously surfaced as ordinary
+  runtime failures and were retried according to the retry policy.
+- **A cleanly stopped plugin no longer reports itself as ready.** The
+  `flowos_plugin_ready` gauge stayed at 1 after shutdown, and a plugin that
+  failed to start produced no readiness series at all.
+
+
+- **A plugin process is no longer a generic executor for every installed
+  plugin.** The out-of-process runtime previously loaded all installed
+  `flowforge.nodes` entry points and published a synthesized manifest, so a
+  plugin process could execute unrelated plugins' nodes and its manifest could
+  diverge from what it served. Both are now impossible.
+- **NotiFly `send` no longer collides on its idempotency key.** The key
+  defaulted to the execution id, so a workflow with two send nodes had the
+  second silently suppressed by NotiFly as a replay of the first. It is now
+  per node and still stable across retries.
+- **A workflow id is no longer transmitted as a trace id.** `_HostRunner` sent
+  `trace_id=workflow_id` and the subprocess reconstructed `workflow_id` from
+  it; both now travel in their own fields.
+- **`EntryPointNodeRegistry.requirements()` no longer reports no credentials.**
+  It returned an empty tuple despite `NodeManifest` carrying
+  `required_credentials`, which silently disabled credential injection when
+  that registry was the authority and pushed nodes onto plaintext fallbacks.
+- **Integration nodes can no longer be aimed at arbitrary internal addresses.**
+  `base_url` is workflow-authored configuration and bypassed the SSRF guard
+  applied to `core.http.request`; it is now constrained to the operator's
+  endpoint, operator-declared hosts, or public addresses.
+- Pulse gRPC streams are explicitly cancelled and channels are closed under a
+  shield, so a cancelled or timed-out consume cannot leak a stream or socket.
+- NotiFly `poll` reuses one HTTP client for its poll loop instead of opening a
+  connection per poll (measured ~35x faster for a 30-poll run over a socket).
+- `examples/reference_plugin` was absent from the workspace, ruff, mypy, and
+  pytest configuration; it is now a first-class workspace member.
 
 ## [0.1.0] - 2026-08-08
 

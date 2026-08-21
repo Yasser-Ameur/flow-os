@@ -1,5 +1,27 @@
 # FlowOS Ecosystem Audit
 
+> **HISTORICAL DOCUMENT — partially superseded.**
+>
+> This ecosystem analysis is dated **2026-08-10**. Its integration research on
+> NotiFly, Pulse, MiniGoogle, and NEXUS remains useful, but its FlowOS
+> findings are stale:
+>
+> * **F1 (credential injection is not wired) is resolved.** `ExecuteRequest`
+>   and `NodeContext` both carry `credentials`, the executor resolves a node's
+>   declared requirements before every attempt, and a missing required
+>   credential fails the node closed.
+> * The claim that `ExecuteRequest`/`NodeContext` have no credentials field is
+>   obsolete, as is the claim that `resolve_credentials` is never called.
+> * The idempotency guidance ("wire idempotency key from `execution_id`") was
+>   implemented and then **corrected**: keying on the execution alone makes two
+>   send nodes in one workflow collide. The key is
+>   `"<execution_id>:<node_id>"`; see `docs/observability.md`.
+>
+> Read **`docs/plugins.md`** and **`docs/observability.md`** for current
+> behaviour.
+
+---
+
 **Date:** 2026-08-10
 **Scope:** FlowOS, NotiFly, Pulse, MiniGoogle, NEXUS — the four-sibling + embedded integration target.
 **Status:** Analysis complete. Build work is next (see Phase 8.6 of ROADMAP.md).

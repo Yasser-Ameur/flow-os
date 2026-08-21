@@ -1,5 +1,19 @@
 # FlowOS Runtime Architecture Audit
 
+> **HISTORICAL DOCUMENT — superseded.**
+>
+> This audit records the state of the runtime on **2026-08-08**. Its central
+> finding — that the capability/plugin subsystem was implemented but dead at
+> runtime — **is no longer true**. The capability subsystem is now the single
+> execution authority: plugins are discovered, validated, isolated, started,
+> and bound at startup, and `GET /nodes`, the scheduler, and the executor all
+> resolve through `CapabilityRegistry`.
+>
+> Read **`docs/plugins.md`** for the current architecture. This file is kept
+> only as a record of what was wrong and why the current design exists.
+
+---
+
 **Date:** 2026-08-08
 **Scope:** Read-only, code-level audit of the node registry, plugin system,
 capability system, lifecycle, hosts, RPC/protocol, SDK, executor wiring,

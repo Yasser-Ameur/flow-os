@@ -52,6 +52,18 @@ make dev-api          # or: uv run --package flowforge uvicorn flowforge.present
 make dev-frontend     # or: cd frontend && npm run dev
 ```
 
+On Windows, start the API without ``--reload`` when process-isolated plugins
+are enabled:
+
+```powershell
+uv run --package flowforge python -m uvicorn flowforge.presentation.main:app --port 8000
+```
+
+Uvicorn's Windows reload worker uses a selector event loop, which cannot launch
+the subprocess transport required by process-isolated plugins. The API will
+isolate that plugin failure, but running without reload keeps all plugins
+available.
+
 Seed the first (admin) account, then run a workflow through the UI or API. The
 API docs are at `http://localhost:8000/docs`.
 
@@ -67,6 +79,9 @@ frontend gates run separately.
 | Types         | `uv run --package flowforge mypy --strict`                |
 | Tests (coverage) | `uv run --package flowforge pytest --cov --cov-fail-under=95 -q` |
 | SDK tests     | `uv run --package flowforge-sdk pytest -q` (from `sdk/`)  |
+| Frontend lint | `npm run lint` (from `frontend/`)                         |
+| Frontend build| `npm run build` (from `frontend/`)                        |
+| Plugin packaging | `uv build --package flowos-demo-nodes`                |
 | Frontend lint | `cd frontend && npm run lint`                             |
 | Frontend build| `cd frontend && npm run build` (tsc + vite)               |
 
@@ -87,6 +102,11 @@ Conventions enforced by the gates:
 ## Common development tasks
 
 ### Add a core node
+
+> Adding an **integration** (an external service) means writing a *plugin*,
+> not a built-in node: see `docs/plugins.md` and copy
+> `examples/reference_plugin`. The steps below are for nodes bundled with the
+> engine itself.
 
 1. Create `backend/src/flowforge/infrastructure/nodes/<name>.py` as a
    `flowforge_sdk.BaseNode` subclass (see the [SDK guide](sdk.md) and the

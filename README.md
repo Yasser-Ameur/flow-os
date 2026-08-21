@@ -154,6 +154,19 @@ implementation status table above.
 
 Guides for the architecture, database schema, plugin SDK, execution engine,
 API reference, deployment, and developer onboarding live under [`docs/`](docs/).
+Start with [`docs/plugins.md`](docs/plugins.md) for the plugin architecture
+(discovery, isolation, supervision, permissions, resource limits, credentials,
+packaging), [`docs/failure-semantics.md`](docs/failure-semantics.md) for what
+happens when things go wrong — retries, lost outcomes, and node effects — and
+[`docs/observability.md`](docs/observability.md) for the identifier convention,
+tracing, and metrics.
+
+Writing a plugin:
+
+```bash
+flowforge plugin init ./my-plugin --namespace acme
+cd my-plugin && pytest
+```
 Sample workflows, a reference plugin, and the MiniGoogle, NotiFly, and Pulse
 integration nodes live under [`examples/`](examples/); see
 [`docs/minigoogle.md`](docs/minigoogle.md),

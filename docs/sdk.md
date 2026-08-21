@@ -131,6 +131,12 @@ Notes on conventions:
 
 ## Registering the node
 
+> A package that publishes only `flowforge.nodes` is the *simple* path: fine
+> for built-in and small in-tree nodes, but it gets no manifest validation, no
+> lifecycle, and no isolation. A real integration should also publish a
+> `flowforge.capabilities` manifest — see **`docs/plugins.md`** and
+> `examples/reference_plugin`.
+
 The core discovers node plugins through the `flowforge.nodes` entry-point group.
 The entry-point value is a dotted path to the node *class*. In your plugin's
 `pyproject.toml`:

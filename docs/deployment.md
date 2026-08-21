@@ -21,6 +21,9 @@ and adjust:
 | `FLOWOS_LOG_FORMAT`            | `console`             | `console` (pretty) or `json` (structured lines)                    |
 | `FLOWOS_OTEL_ENDPOINT`         | —                     | OTLP/HTTP collector endpoint; unset = tracing no-op                |
 | `FLOWOS_OTEL_SERVICE_NAME`     | `flowos-api`          | Service name in exported trace resources                           |
+| `FLOWOS_PLUGIN_DIRECTORIES`    | — (unrestricted)      | `os.pathsep`-separated directories to restrict plugin discovery to; unset means every installed capability plugin is discovered |
+| `MINIGOOGLE_URL` / `NOTIFLY_URL` / `PULSE_ADDR` | localhost | Operator-configured integration endpoints; also the only non-public hosts a workflow may target |
+| `MINIGOOGLE_ALLOWED_HOSTS` / `NOTIFLY_ALLOWED_HOSTS` | — | Comma-separated extra hosts a workflow may point an integration node at |
 
 Generate secrets:
 
@@ -111,6 +114,13 @@ Wire these into your orchestrator's probes, load balancer, and monitoring.
   pipeline.
 - **Metrics** — scrape `/metrics` with Prometheus; `{id}` collapses UUID path
   segments so cardinality stays bounded.
+- **Plugins** — `GET /plugins` reports every discovered plugin, its version,
+  the node types it provides, and whether it is ready *and* bound. Alert on a
+  plugin in `failed`, and on a rising
+  `flowos_plugin_executions_total{outcome="errored"}`. Untrusted plugin code
+  should be hosted out of process **and** confined at the deployment layer —
+  the process boundary bounds node dispatch, not the operating system. See
+  [`docs/plugins.md`](plugins.md).
 - **Traces** — set `FLOWOS_OTEL_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) to
   export HTTP server spans via OTLP; unset means no-op tracing.
 

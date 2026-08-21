@@ -261,6 +261,14 @@ the backend.
   instead of being wired into the executor.
 - **Plugin SDK with zero dependencies.** `flowforge-sdk` is the entire public
   surface for node authors and imports nothing from the core.
+- **One execution authority.** `CapabilityRegistry` resolves every node type,
+  whether it came from a built-in entry point or a lifecycle-managed plugin.
+  `GET /nodes`, workflow validation, the scheduler, and credential resolution
+  all read from it, so they cannot disagree about what a node is.
+- **Plugin isolation is enforced, not assumed.** A plugin runtime is scoped to
+  one installed distribution and one capability manifest, in-process and
+  out-of-process alike; a plugin cannot execute node types it does not own.
+  See `docs/plugins.md`.
 
 ## Known limitations and planned work
 
@@ -271,8 +279,8 @@ These are honest gaps relative to the roadmap and are tracked as future work:
 - **Cancellation** — the executor supports cooperative cancellation
   (`WorkflowExecutor.cancel`), but no REST endpoint or UI exposes it yet.
 - **Loops** — conditional branches exist; loop constructs remain planned.
-- **Frontend tests** — the React app has no vitest/Playwright suite, and CI
-  does not run the frontend lint/build gates (both run locally).
+- **Frontend tests** — the React app has no vitest/Playwright suite. CI does
+  run its lint and build gates.
 - **Pagination** — list endpoints (`/workflows`, `/executions`, `/audit`,
   `/credentials`, `/nodes`) return unbounded lists.
 - **Production stack in CI** — the PostgreSQL/Redis path is covered by
