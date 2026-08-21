@@ -145,6 +145,7 @@ class _HostRunner:
             node_id=context.node_id,
             node_name=context.node_name,
             attempt=context.attempt,
+            iteration=context.iteration,
             workflow_inputs=context.workflow_inputs,
             correlation_id=context.correlation_id,
         )

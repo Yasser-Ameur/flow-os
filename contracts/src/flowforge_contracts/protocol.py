@@ -53,7 +53,7 @@ PROTOCOL_VERSION = "1.0"
 #:
 #: * ``execution-context`` — :class:`ExecuteRequest` carries the full workflow
 #:   execution context (``workflow_id``, ``node_id``, ``node_name``,
-#:   ``attempt``, ``workflow_inputs``, ``correlation_id``), so an
+#:   ``attempt``, ``iteration``, ``workflow_inputs``, ``correlation_id``), so an
 #:   out-of-process node observes the same
 #:   :class:`~flowforge_sdk.NodeContext` an in-process node would.
 FEATURE_EXECUTION_CONTEXT = "execution-context"
@@ -350,11 +350,18 @@ class ExecuteRequest:
         node_name: Human-readable name of the node.
         attempt: One-based attempt number within this execution; the only
             identifier that changes on retry.
+        iteration: One-based loop iteration; ``1`` outside a loop body and on
+            the first pass through one. A new iteration is a new intended side
+            effect, so unlike ``attempt`` it *does* change the correlation key.
+            Omitted from the wire form when ``1``, so a host that predates the
+            field and a plugin that ignores it both behave as before.
         workflow_inputs: The payload the run was started with.
         correlation_id: Business correlation key for this logical node
-            operation, stable across retries (``"<execution_id>:<node_id>"``).
-            This is what an external service should echo back, and what a
-            node should derive an idempotency key from.
+            operation, stable across retries and distinct per loop iteration
+            (``"<execution_id>:<node_id>"``, or
+            ``"<execution_id>#<iteration>:<node_id>"`` after the first
+            iteration). This is what an external service should echo back, and
+            what a node should derive an idempotency key from.
     """
 
     node_type: str
@@ -368,6 +375,7 @@ class ExecuteRequest:
     node_id: str | None = None
     node_name: str | None = None
     attempt: int = 1
+    iteration: int = 1
     workflow_inputs: Mapping[str, object] = field(default_factory=dict)
     correlation_id: str | None = None
 
@@ -378,6 +386,8 @@ class ExecuteRequest:
             raise ValueError(f"request_timeout must be positive, got {self.request_timeout}")
         if self.attempt < 1:
             raise ValueError(f"attempt must be >= 1, got {self.attempt}")
+        if self.iteration < 1:
+            raise ValueError(f"iteration must be >= 1, got {self.iteration}")
         object.__setattr__(self, "inputs", freeze_mapping(self.inputs))
         object.__setattr__(self, "config", freeze_mapping(self.config))
         object.__setattr__(self, "credentials", freeze_mapping(self.credentials))
@@ -405,6 +415,8 @@ class ExecuteRequest:
             data["node_name"] = self.node_name
         if self.attempt != 1:
             data["attempt"] = self.attempt
+        if self.iteration != 1:
+            data["iteration"] = self.iteration
         if self.workflow_inputs:
             data["workflow_inputs"] = to_wire(self.workflow_inputs)
         if self.correlation_id is not None:
@@ -436,6 +448,7 @@ class ExecuteRequest:
             node_id=as_str(mapping.get("node_id"), field="node_id"),
             node_name=as_str(mapping.get("node_name"), field="node_name"),
             attempt=as_int(mapping.get("attempt"), field="attempt", default=1) or 1,
+            iteration=as_int(mapping.get("iteration"), field="iteration", default=1) or 1,
             workflow_inputs=as_mapping(mapping.get("workflow_inputs"), field="workflow_inputs")
             or {},
             correlation_id=as_str(mapping.get("correlation_id"), field="correlation_id"),

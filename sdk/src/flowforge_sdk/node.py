@@ -342,6 +342,11 @@ class NodeContext:
         node_id: Identifier of this node within the workflow.
         node_name: Human-readable name of this node.
         attempt: One-based attempt number; ``1`` is the first run.
+        iteration: One-based loop iteration; ``1`` for a node that is not
+            inside a loop body, and for the first pass through one. Unlike
+            ``attempt``, a new iteration is a *new intended side effect*
+            rather than a repeat of the previous one, so it participates in
+            :attr:`correlation_id`.
         config: Node configuration from the workflow definition.
         inputs: Resolved inputs delivered through incoming edges, keyed by the
             source node id.
@@ -364,6 +369,7 @@ class NodeContext:
     node_id: str
     node_name: str
     attempt: int
+    iteration: int = 1
     config: Mapping[str, object] = field(default_factory=dict)
     inputs: Mapping[str, object] = field(default_factory=dict)
     workflow_inputs: Mapping[str, object] = field(default_factory=dict)
@@ -373,6 +379,8 @@ class NodeContext:
     def __post_init__(self) -> None:
         if self.attempt < 1:
             raise ValueError(f"attempt must be >= 1, got {self.attempt}")
+        if self.iteration < 1:
+            raise ValueError(f"iteration must be >= 1, got {self.iteration}")
         object.__setattr__(self, "config", MappingProxyType(dict(self.config)))
         object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
         object.__setattr__(self, "workflow_inputs", MappingProxyType(dict(self.workflow_inputs)))
@@ -386,17 +394,35 @@ class NodeContext:
         retries** of the same node in the same run and **distinct between
         different nodes** of that run. Send it to external services as the
         correlation identifier so their records line up with FlowOS runs.
+
+        A node inside a loop body runs once per iteration, and each iteration
+        is a *separate intended side effect* rather than a repeat of the last.
+        Iterations after the first therefore widen the scope with ``#<n>``,
+        giving ``"<execution_id>#<iteration>:<node_id>"``. The suffix sits on
+        the execution id rather than the node id because a node id is a
+        free-form authored string: appending to it would let a node literally
+        named ``"send#2"`` collide with iteration 2 of a node named ``"send"``,
+        whereas an execution id is a UUID and can contain neither ``#`` nor
+        ``:``. The first iteration keeps the historical two-part form, so
+        workflows without loops — and any key an external service has already
+        stored for them — are unaffected.
         """
-        return f"{self.execution_id}:{self.node_id}"
+        scope = (
+            self.execution_id if self.iteration == 1 else f"{self.execution_id}#{self.iteration}"
+        )
+        return f"{scope}:{self.node_id}"
 
     @property
     def idempotency_key(self) -> str:
         """Key an external service can use to deduplicate this operation.
 
         Identical to :attr:`correlation_id`: one logical side effect per node
-        per run. Because it does not include :attr:`attempt`, a retried node
-        re-sends the same key and a well-behaved service replays the original
-        result instead of performing the side effect twice.
+        per loop iteration per run. Because it does not include
+        :attr:`attempt`, a retried node re-sends the same key and a
+        well-behaved service replays the original result instead of performing
+        the side effect twice. Because it *does* include :attr:`iteration`, a
+        loop that sends three notifications sends three, rather than having the
+        second and third suppressed as replays of the first.
         """
         return self.correlation_id
 

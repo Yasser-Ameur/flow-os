@@ -46,6 +46,7 @@ def build_node_context(request: ExecuteRequest) -> NodeContext:
         node_id=node_id,
         node_name=request.node_name or node_id,
         attempt=request.attempt,
+        iteration=request.iteration,
         config=request.config,
         inputs=request.inputs,
         workflow_inputs=request.workflow_inputs,

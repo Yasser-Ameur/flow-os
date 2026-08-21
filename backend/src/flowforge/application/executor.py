@@ -753,7 +753,7 @@ class WorkflowExecutor:
                 iteration=iteration,
             )
             outcome = await self._run_attempt(
-                compiled, inputs, workflow_inputs, attempt, timeout_policy
+                compiled, inputs, workflow_inputs, attempt, timeout_policy, iteration=iteration
             )
 
             if outcome.kind == "succeeded":
@@ -884,9 +884,11 @@ class WorkflowExecutor:
         workflow_inputs: Mapping[str, object],
         attempt: int,
         timeout_policy: TimeoutPolicy | None,
+        *,
+        iteration: int = 1,
     ) -> _AttemptOutcome:
         dispatch = _Dispatch()
-        invoke = self._invoke(compiled, inputs, workflow_inputs, attempt, dispatch)
+        invoke = self._invoke(compiled, inputs, workflow_inputs, attempt, dispatch, iteration)
         attempt_task = asyncio.create_task(invoke)
         cancel_task = asyncio.create_task(self._cancel_event.wait())
         timeout = timeout_policy.timeout_seconds if timeout_policy is not None else None
@@ -987,6 +989,7 @@ class WorkflowExecutor:
         workflow_inputs: Mapping[str, object],
         attempt: int,
         dispatch: _Dispatch,
+        iteration: int = 1,
     ) -> NodeResult:
         runner = self._registry.get(compiled.node_type)
         execution_id = str(self._execution_id)
@@ -1000,6 +1003,7 @@ class WorkflowExecutor:
                     "node_id": compiled.node_id,
                     "node_name": compiled.name,
                     "attempt": attempt,
+                    "iteration": iteration,
                     "execution_id": execution_id,
                 },
             },
@@ -1017,6 +1021,7 @@ class WorkflowExecutor:
                 node_id=str(compiled.node_id),
                 node_name=compiled.name,
                 attempt=attempt,
+                iteration=iteration,
                 config=config,
                 inputs=inputs,
                 workflow_inputs=workflow_inputs,
