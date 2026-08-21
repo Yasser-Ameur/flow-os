@@ -175,6 +175,12 @@ class WorkflowExecutor:
             *every* execution on this worker. The scheduler passes one so
             concurrent workflows compete for a single budget instead of each
             getting its own.
+        delivery_id: Identity of the run this executor is performing, stamped
+            on every event it publishes. Duplicate delivery puts two live
+            executors on one ``execution_id``, each numbering its own events
+            from its own counter, so the ordering ids only address an event
+            within one of them. The scheduler passes the id of the claim; a
+            direct caller gets a fresh one.
     """
 
     def __init__(
@@ -188,6 +194,7 @@ class WorkflowExecutor:
         concurrency: ConcurrencyLimits | None = None,
         admission: asyncio.Semaphore | None = None,
         workflow_snapshot: Mapping[str, object] | None = None,
+        delivery_id: UUID | None = None,
     ) -> None:
         self._plan = plan
         self._registry = registry
@@ -198,6 +205,7 @@ class WorkflowExecutor:
         self._global_gate = admission
         per_workflow = self._concurrency.max_concurrent_nodes_per_workflow
         self._workflow_gate = asyncio.Semaphore(per_workflow) if per_workflow is not None else None
+        self._delivery_id = delivery_id if delivery_id is not None else uuid4()
         self._cancel_event = asyncio.Event()
         self._publish_lock = asyncio.Lock()
         self._random = Random()
@@ -1174,6 +1182,7 @@ class WorkflowExecutor:
                     iteration=iteration,
                     max_iterations=max_iterations,
                     schedule_sequence=self._schedule_sequence,
+                    delivery_id=self._delivery_id,
                 )
             )
 

@@ -265,4 +265,5 @@ def _event_json(event: ExecutionEvent) -> dict[str, object]:
         "iteration": event.iteration,
         "max_iterations": event.max_iterations,
         "schedule_sequence": event.schedule_sequence,
+        "delivery_id": str(event.delivery_id) if event.delivery_id is not None else None,
     }

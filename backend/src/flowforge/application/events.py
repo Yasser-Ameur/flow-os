@@ -201,6 +201,15 @@ class ExecutionEvent:
         attempt: One-based attempt number, when applicable.
         error: Failure recorded, when applicable.
         output: Node output, for successful node events.
+        delivery_id: The run that published this event -- one per claim of the
+            job, or one per direct ``execute`` call. ``schedule_sequence`` is
+            dense and strictly increasing *within* a delivery and nowhere
+            wider: duplicate delivery puts two live publishers on one
+            ``execution_id``, each numbering its own events, so the ids repeat
+            across them and read in arrival order they go backwards. Without
+            this field a consumer cannot tell the two apart, and
+            de-duplicating on ``(execution_id, schedule_sequence)`` drops real
+            events. ``None`` only for events built by hand.
     """
 
     kind: str
@@ -217,6 +226,7 @@ class ExecutionEvent:
     iteration: int | None = None
     max_iterations: int | None = None
     schedule_sequence: int | None = None
+    delivery_id: UUID | None = None
     event_id: UUID = field(default_factory=uuid4)
 
 
@@ -289,6 +299,7 @@ def event_to_record(event: ExecutionEvent) -> dict[str, object]:
         "iteration": event.iteration,
         "max_iterations": event.max_iterations,
         "schedule_sequence": event.schedule_sequence,
+        "delivery_id": str(event.delivery_id) if event.delivery_id is not None else None,
     }
 
 
@@ -329,11 +340,22 @@ def event_from_record(record: Mapping[str, object]) -> ExecutionEvent:
         iteration=_optional_int(record.get("iteration")),
         max_iterations=_optional_int(record.get("max_iterations")),
         schedule_sequence=_optional_int(record.get("schedule_sequence")),
+        delivery_id=_optional_uuid(record.get("delivery_id")),
     )
 
 
 def _optional_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _optional_uuid(value: object) -> UUID | None:
+    """Read a publisher id from a record written before the field existed."""
+    if value is None:
+        return None
+    try:
+        return UUID(str(value))
+    except ValueError:
+        return None
 
 
 class EventBus:

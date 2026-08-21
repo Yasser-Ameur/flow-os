@@ -19,7 +19,7 @@ import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.events import (
@@ -176,10 +176,14 @@ class Scheduler:
         if job is None:
             return False
         execution_id = job.execution_id or job.resume_from or ExecutionId(uuid4())
+        # One claim, one publisher. Every event this pass emits carries it, so
+        # a stream that has two live workers on one execution_id -- which
+        # at-least-once delivery permits -- says which of them spoke.
+        delivery_id = uuid4()
         try:
-            await self._run_job(job, execution_id)
+            await self._run_job(job, execution_id, delivery_id)
         except Exception:
-            await self._nack(job, execution_id)
+            await self._nack(job, execution_id, delivery_id)
             raise
         return True
 
@@ -218,46 +222,52 @@ class Scheduler:
         await run.executor.cancel()
         return True
 
-    async def _run_job(self, job: Job, execution_id: ExecutionId) -> None:
-        await self._publish(KIND_JOB_STARTED, execution_id, job.workflow_id)
+    async def _run_job(self, job: Job, execution_id: ExecutionId, delivery_id: UUID) -> None:
+        await self._publish(KIND_JOB_STARTED, execution_id, job.workflow_id, delivery=delivery_id)
         try:
             workflow = await self._provider.get(job.workflow_id)
             plan = compile_workflow(workflow)
         except KeyError:
             error = ExecutionError(ErrorKind.CONFIGURATION, f"workflow {job.workflow_id} not found")
-            await self._ack(job, execution_id)
+            await self._ack(job, execution_id, delivery_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
             )
-            await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+            await self._publish(
+                KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+            )
             return
         except ValueError as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._ack(job, execution_id)
+            await self._ack(job, execution_id, delivery_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
             )
-            await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+            await self._publish(
+                KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+            )
             return
 
         try:
             resume_state, resume_inputs = await self._load_resume_state(job, workflow)
         except (KeyError, CheckpointError) as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._ack(job, execution_id)
+            await self._ack(job, execution_id, delivery_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
             )
-            await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+            await self._publish(
+                KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+            )
             return
 
         executor = WorkflowExecutor(
@@ -269,6 +279,7 @@ class Scheduler:
             concurrency=self._concurrency,
             admission=self._admission,
             workflow_snapshot=_workflow_snapshot(workflow),
+            delivery_id=delivery_id,
         )
         checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         if self._checkpoints is not None:
@@ -298,14 +309,18 @@ class Scheduler:
                 del self._active[execution_id]
         if self._executions is not None:
             await self._executions.save(state)
-        await self._ack(job, execution_id)
+        await self._ack(job, execution_id, delivery_id)
         if state.status is ExecutionStatus.SUCCEEDED:
-            await self._publish(KIND_JOB_SUCCEEDED, execution_id, job.workflow_id)
+            await self._publish(
+                KIND_JOB_SUCCEEDED, execution_id, job.workflow_id, delivery=delivery_id
+            )
         else:
             error = state.error or ExecutionError(
                 ErrorKind.RUNTIME, f"execution {state.status.value}"
             )
-            await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
+            await self._publish(
+                KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+            )
 
     async def _ordering_floor(self, execution_id: ExecutionId) -> int:
         """Return the ordering mark already recorded as emitted for this run.
@@ -450,7 +465,7 @@ class Scheduler:
             )
         )
 
-    async def _ack(self, job: Job, execution_id: ExecutionId) -> None:
+    async def _ack(self, job: Job, execution_id: ExecutionId, delivery_id: UUID) -> None:
         """Acknowledge ``job``, reporting a lease this worker no longer holds.
 
         A refused acknowledgment means the visibility window elapsed mid-run
@@ -459,9 +474,11 @@ class Scheduler:
         the operator sees one successful job while two ran.
         """
         if not await self._queue.ack(job):
-            await self._publish(KIND_JOB_LEASE_LOST, execution_id, job.workflow_id)
+            await self._publish(
+                KIND_JOB_LEASE_LOST, execution_id, job.workflow_id, delivery=delivery_id
+            )
 
-    async def _nack(self, job: Job, execution_id: ExecutionId) -> None:
+    async def _nack(self, job: Job, execution_id: ExecutionId, delivery_id: UUID) -> None:
         """Reject ``job``, reporting a lease this worker no longer holds.
 
         The job is redelivered either way -- by this rejection, or by the
@@ -469,7 +486,9 @@ class Scheduler:
         operator whether the worker was too slow or the work simply failed.
         """
         if not await self._queue.nack(job):
-            await self._publish(KIND_JOB_LEASE_LOST, execution_id, job.workflow_id)
+            await self._publish(
+                KIND_JOB_LEASE_LOST, execution_id, job.workflow_id, delivery=delivery_id
+            )
 
     async def _publish(
         self,
@@ -478,6 +497,7 @@ class Scheduler:
         workflow_id: WorkflowId,
         *,
         error: ExecutionError | None = None,
+        delivery: UUID | None = None,
     ) -> None:
         await self._bus.publish(
             ExecutionEvent(
@@ -485,6 +505,7 @@ class Scheduler:
                 execution_id=execution_id,
                 workflow_id=workflow_id,
                 error=error,
+                delivery_id=delivery,
             )
         )
 

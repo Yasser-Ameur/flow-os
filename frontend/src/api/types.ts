@@ -192,6 +192,12 @@ export interface ExecutionEvent {
   iteration?: number | null
   max_iterations?: number | null
   schedule_sequence?: number | null
+  /**
+   * The run that published the event: one per claim of the job. Ordering ids
+   * are dense and increasing within a delivery and nowhere wider, because
+   * at-least-once redelivery puts two live workers on one execution.
+   */
+  delivery_id?: string | null
   /** Optional plugin debug telemetry. The stream remains valid when omitted. */
   plugin_id?: string | null
   plugin_status?: string | null
