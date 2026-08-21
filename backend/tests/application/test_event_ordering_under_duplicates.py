@@ -263,6 +263,28 @@ async def test_the_job_events_share_the_delivery_of_the_run_they_describe() -> N
     assert KIND_JOB_SUCCEEDED in kinds
 
 
+def test_history_written_before_the_field_existed_still_reads() -> None:
+    """Retained event history predates the field and must not fail to load.
+
+    The record is JSON on an existing row, not a column, so there is nothing to
+    migrate -- but a reader that assumed the key was there would break replay
+    for every execution recorded before today.
+    """
+    record = {
+        "event_id": str(uuid4()),
+        "kind": KIND_JOB_STARTED,
+        "execution_id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "schedule_sequence": 2,
+    }
+
+    restored = event_from_record(record)
+
+    assert restored.delivery_id is None
+    assert restored.schedule_sequence == 2
+
+
 async def test_the_publisher_survives_a_record_round_trip() -> None:
     """Replayed history has to carry it too, or replay loses the distinction."""
     delivery_id = uuid4()
