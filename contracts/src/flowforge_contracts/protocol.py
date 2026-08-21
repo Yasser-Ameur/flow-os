@@ -348,8 +348,11 @@ class ExecuteRequest:
         workflow_id: The workflow definition. Stable across all of its runs.
         node_id: The node within the workflow definition.
         node_name: Human-readable name of the node.
-        attempt: One-based attempt number within this execution; the only
-            identifier that changes on retry.
+        attempt: One-based attempt number within the current ``iteration``;
+            the only identifier that changes on retry, and the only one that
+            changes for no other reason. ``1`` is a first try, so
+            ``attempt > 1`` reliably means "this is a retry" even inside a
+            loop body.
         iteration: One-based loop iteration; ``1`` outside a loop body and on
             the first pass through one. A new iteration is a new intended side
             effect, so unlike ``attempt`` it *does* change the correlation key.

@@ -11,7 +11,7 @@ external-system correlation both depend on it.
 | `workflow_id` | the workflow **definition** | every run of it | workflow |
 | `execution_id` | one **run** of a workflow | retries, resume | run |
 | `node_id` | a node **within the definition** | every run | node in a workflow |
-| `attempt` | one **try** of a node in a run | nothing | try |
+| `attempt` | one **try** of a node in an iteration | nothing | try |
 | `iteration` | one **pass of a loop body** in a run | retries | node per iteration |
 | `correlation_id` | one **logical node operation** | retries | node per iteration per run |
 | `trace_id` | the **distributed trace** | — | trace |
@@ -23,8 +23,10 @@ Rules that follow, and that the code enforces:
   `ExecuteRequest` and are never substituted for each other.
 - **`execution_id` survives a resume.** Resuming a run continues the same
   execution, so external systems keyed on it stay consistent.
-- **`attempt` is the only thing that changes on retry.** Everything a node
-  sends outward for deduplication must therefore *exclude* it.
+- **`attempt` is the only thing that changes on retry, and changes for no
+  other reason.** It counts tries within one iteration and restarts at `1`
+  on the next, so `attempt > 1` always means "this is a retry". Everything
+  a node sends outward for deduplication must therefore *exclude* it.
 - **`correlation_id` is `"<execution_id>:<node_id>"`** — derived, not stored,
   and widened to `"<execution_id>#<iteration>:<node_id>"` from the second
   loop iteration onward. It is what an external service should echo back.

@@ -341,7 +341,10 @@ class NodeContext:
         execution_id: Identifier of this execution run.
         node_id: Identifier of this node within the workflow.
         node_name: Human-readable name of this node.
-        attempt: One-based attempt number; ``1`` is the first run.
+        attempt: One-based attempt number within the current ``iteration``;
+            ``1`` is the first try. It changes on retry and for no other
+            reason, so ``attempt > 1`` means "I already tried this" even for a
+            node inside a loop body, which starts each pass at ``1``.
         iteration: One-based loop iteration; ``1`` for a node that is not
             inside a loop body, and for the first pass through one. Unlike
             ``attempt``, a new iteration is a *new intended side effect*
