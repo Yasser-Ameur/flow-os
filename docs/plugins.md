@@ -245,8 +245,8 @@ capability set reports only what the peer actually listed, so an absent feature
 always reads as unsupported.
 
 `execution-context` means `ExecuteRequest` carries the full execution context
-(`workflow_id`, `node_id`, `node_name`, `attempt`, `workflow_inputs`,
-`correlation_id`) so an out-of-process node observes the same `NodeContext` an
+(`workflow_id`, `node_id`, `node_name`, `attempt`, `iteration`,
+`workflow_inputs`, `correlation_id`) so an out-of-process node observes the same `NodeContext` an
 in-process node would. Both runtimes build that context through one shared
 translator (`plugins/node_context.py`), so they cannot drift.
 

@@ -128,7 +128,8 @@ See `docs/observability.md` for the full identifier convention. The rule that
 governs retries:
 
 ```
-correlation_id = idempotency_key = "<execution_id>:<node_id>"
+correlation_id = idempotency_key = "<execution_id>:<node_id>"            # iteration 1
+correlation_id = idempotency_key = "<execution_id>#<iteration>:<node_id>" # iteration 2+
 ```
 
 * Includes `execution_id`, so a **retry** of the same node reuses the key and a
@@ -136,7 +137,24 @@ correlation_id = idempotency_key = "<execution_id>:<node_id>"
 * Includes `node_id`, so **two different nodes** in one run stay distinct.
   Keying on the execution alone is a real bug: a workflow with two
   `notifly.send` nodes would have the second silently suppressed as a replay.
+* Includes `iteration`, so **two passes of a loop body** stay distinct. This is
+  the same bug one level down: a `notifly.send` inside a loop that runs five
+  times is five intended notifications, not one notification retried four
+  times. Without the iteration the last four are suppressed as replays and the
+  run reports success having sent one.
 * Excludes `attempt`, which is the only identifier that changes on retry.
+
+The iteration widens the **execution** half of the key rather than the node
+half. A `node_id` is a free-form authored string, so appending to it would let
+a node literally named `send#2` collide with iteration 2 of a node named
+`send`; an `execution_id` is a UUID and can contain neither `#` nor `:`, so the
+split point is unambiguous. Iteration 1 keeps the historical two-part form,
+which means workflows without loops — and any key an external service has
+already stored against them — are unaffected by this rule.
+
+Both hosting modes carry it: `iteration` travels in the plugin protocol's
+`execute` request and is omitted from the wire when it is `1`, so a host or
+plugin that predates the field behaves exactly as before.
 
 ---
 

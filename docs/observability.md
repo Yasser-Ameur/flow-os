@@ -12,7 +12,8 @@ external-system correlation both depend on it.
 | `execution_id` | one **run** of a workflow | retries, resume | run |
 | `node_id` | a node **within the definition** | every run | node in a workflow |
 | `attempt` | one **try** of a node in a run | nothing | try |
-| `correlation_id` | one **logical node operation** | retries | node per run |
+| `iteration` | one **pass of a loop body** in a run | retries | node per iteration |
+| `correlation_id` | one **logical node operation** | retries | node per iteration per run |
 | `trace_id` | the **distributed trace** | — | trace |
 | `request_id` | one **JSON-RPC message** | — | message |
 
@@ -24,15 +25,18 @@ Rules that follow, and that the code enforces:
   execution, so external systems keyed on it stay consistent.
 - **`attempt` is the only thing that changes on retry.** Everything a node
   sends outward for deduplication must therefore *exclude* it.
-- **`correlation_id` is `"<execution_id>:<node_id>"`** — derived, not stored.
-  It is what an external service should echo back.
+- **`correlation_id` is `"<execution_id>:<node_id>"`** — derived, not stored,
+  and widened to `"<execution_id>#<iteration>:<node_id>"` from the second
+  loop iteration onward. It is what an external service should echo back.
+- **`iteration` changes on a loop pass, not on a retry.** A second pass is a
+  second intended side effect, so unlike `attempt` it *is* part of the key.
 - **`request_id`** is the JSON-RPC envelope id. Transport-level only; never
   business-meaningful, never persisted.
 
 ### Idempotency
 
 `NodeContext.idempotency_key` is `correlation_id`: one logical side effect per
-node per run.
+node per loop iteration per run.
 
 - Including `execution_id` makes a **retry** of the same node reuse the key, so
   a well-behaved service replays the original result instead of performing the
@@ -40,6 +44,9 @@ node per run.
 - Including `node_id` keeps **two different nodes** in one run distinct. Keying
   on the execution alone is a real bug: a workflow with two `notifly.send`
   nodes would have the second silently suppressed as a replay of the first.
+- Including `iteration` keeps **two passes of a loop body** distinct. Omitting
+  it is the same bug one level down: a `notifly.send` inside a loop that runs
+  five times would send once and report five successes.
 
 ### Trace ids
 
