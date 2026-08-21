@@ -374,10 +374,16 @@ the executor cancels each attempt in turn.
   is property-tested against an independent shadow model
   (`test_queue_ownership_model.py`): its state is small, its operations are
   total, and its invariants are absolute. The execution lifecycle is not, and
-  deliberately so. Its interesting interleavings happen *inside* `await`
-  points — a checkpoint landing between an event's ordering write and its
-  subscribers, a lease elapsing while a node is in a plugin's hands — not
-  between whole operations, so a sequence of generated commands cannot reach
-  them. The suites that do reach them drive gates and elapse windows at chosen
-  instants; replacing that with generation would trade a precise reproducer
-  for a flakier and less specific one.
+  deliberately so; there is still no shadow model of it.
+
+  What is no longer missing is the generation. The lifecycle's interesting
+  interleavings happen *inside* `await` points — a checkpoint landing between
+  an event's ordering write and its subscribers, a lease elapsing while a node
+  is in a plugin's hands — so a generated sequence of *commands* cannot reach
+  them, but a generated *schedule* can. `backend/tests/simulation/` permutes
+  the event loop's ready queue under a seed and checks the ordering guarantee
+  across 48 of them; a seed there replays a whole interleaving exactly, which
+  is a more complete reproducer than the hand-placed gates elsewhere, not a
+  flakier one. What remains unsolved is the model: those runs check invariants
+  this document states, not agreement with an independent implementation of
+  what the lifecycle should do.
