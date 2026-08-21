@@ -2,17 +2,21 @@ import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 
 import { ApiError } from '../api/client'
+import type { CredentialSummary } from '../api/types'
 import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
   EmptyState,
   ErrorBanner,
   Input,
   Modal,
+  PageHeader,
   Select,
   Spinner,
 } from '../components/ui'
+import { Icon } from '../components/icons'
 import { useAuth } from '../store/auth'
 import { useCredentials } from '../store/credentials'
 
@@ -121,38 +125,49 @@ export function CredentialsPage() {
   const hasPermission = useAuth((state) => state.hasPermission)
   const [showCreate, setShowCreate] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<CredentialSummary | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [query, setQuery] = useState('')
 
   useEffect(() => {
     void load()
   }, [load])
 
   const canWrite = hasPermission('credential.write')
+  const visibleCredentials = useMemo(() => {
+    const normalized = query.trim().toLowerCase()
+    return normalized === '' ? credentials : credentials.filter((credential) => `${credential.name} ${credential.credential_type}`.toLowerCase().includes(normalized))
+  }, [credentials, query])
 
-  async function onDelete(id: string, name: string) {
+  async function onDelete(id: string) {
     setActionError(null)
-    if (!window.confirm(`Delete credential "${name}"? This cannot be undone.`)) {
-      return
-    }
+    setDeleting(true)
     try {
       await remove(id)
+      setDeleteTarget(null)
     } catch (err) {
       setActionError(err instanceof ApiError ? err.message : 'failed to delete credential')
+    } finally {
+      setDeleting(false)
     }
   }
 
   return (
-    <div className="p-8">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold">Credentials</h1>
-          <p className="text-sm text-slate-400">Secrets available to nodes in your workflows.</p>
-        </div>
-        <div className="flex items-center gap-2">
+    <div className="page-shell">
+      <PageHeader eyebrow="Secret store" title="Credentials" description="Encrypted references available to authorized workflow nodes." actions={
+        <>
           <Button variant="secondary" onClick={() => void load()} disabled={loading}>
-            {loading ? <Spinner /> : 'Refresh'}
+            {loading ? <Spinner label="Refreshing credentials" /> : <><Icon name="refresh" size={14} /> Refresh</>}
           </Button>
-          {canWrite && <Button onClick={() => setShowCreate(true)}>New credential</Button>}
-        </div>
+          {canWrite && <Button onClick={() => setShowCreate(true)}><Icon name="plus" size={14} /> New credential</Button>}
+        </>
+      } />
+
+      <div className="metric-strip" aria-label="Credential summary">
+        <div className="metric-item"><span className="metric-label">Stored</span><span className="metric-value">{credentials.length}<small className="metric-note">references</small></span></div>
+        <div className="metric-item"><span className="metric-label">Exposure</span><span className="metric-value">Masked</span></div>
+        <div className="metric-item"><span className="metric-label">Access</span><span className="metric-value">{canWrite ? 'Managed' : 'Read only'}</span></div>
+        <div className="metric-item"><span className="metric-label">Storage</span><span className="metric-value">Server-side</span></div>
       </div>
 
       {actionError !== null && (
@@ -173,7 +188,11 @@ export function CredentialsPage() {
         />
       ) : (
         <Card>
-          <table className="w-full text-left text-sm">
+          <div className="section-heading">
+            <div className="node-search" style={{ margin: 0, width: 240 }}><Icon name="search" size={14} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a credential…" aria-label="Search credentials" /></div>
+            <span className="metric-note">Secrets are never displayed</span>
+          </div>
+          <table className="responsive-table w-full text-left text-sm">
             <thead>
               <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
                 <th className="px-4 py-3 font-medium">Name</th>
@@ -182,15 +201,15 @@ export function CredentialsPage() {
               </tr>
             </thead>
             <tbody>
-              {credentials.map((credential) => (
+              {visibleCredentials.map((credential) => (
                 <tr key={credential.credential_id} className="border-b border-slate-800/60 last:border-0">
-                  <td className="px-4 py-3 font-medium text-slate-200">{credential.name}</td>
-                  <td className="px-4 py-3">
+                  <td className="px-4 py-3" data-label="Credential"><span className="table-primary">{credential.name}</span><span className="table-secondary mono">{credential.credential_id.slice(0, 8)}</span></td>
+                  <td className="px-4 py-3" data-label="Type">
                     <Badge>{credential.credential_type}</Badge>
                   </td>
-                  <td className="px-4 py-3">
+                  <td className="px-4 py-3" data-label="Actions">
                     {canWrite && (
-                      <Button variant="danger" onClick={() => void onDelete(credential.credential_id, credential.name)}>
+                      <Button className="ml-auto" variant="danger" onClick={() => setDeleteTarget(credential)}>
                         Delete
                       </Button>
                     )}
@@ -203,6 +222,16 @@ export function CredentialsPage() {
       )}
 
       {showCreate && <CreateCredentialDialog onClose={() => setShowCreate(false)} />}
+      {deleteTarget !== null && (
+        <ConfirmDialog
+          title="Delete credential"
+          description={`Delete “${deleteTarget.name}”? Workflows that reference it will need another credential.`}
+          confirmLabel="Delete credential"
+          busy={deleting}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => void onDelete(deleteTarget.credential_id)}
+        />
+      )}
     </div>
   )
 }

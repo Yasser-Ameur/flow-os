@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 
@@ -8,12 +8,15 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
   EmptyState,
   ErrorBanner,
   Input,
   Modal,
+  PageHeader,
   Spinner,
 } from '../components/ui'
+import { Icon } from '../components/icons'
 import { useAuth } from '../store/auth'
 import { useWorkflows } from '../store/workflows'
 import { RunWorkflowDialog } from '../components/editor/RunWorkflowDialog'
@@ -92,6 +95,9 @@ export function WorkflowsPage() {
   const [showCreate, setShowCreate] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [runTarget, setRunTarget] = useState<WorkflowSummary | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<WorkflowSummary | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [query, setQuery] = useState('')
 
   useEffect(() => {
     void load()
@@ -111,35 +117,48 @@ export function WorkflowsPage() {
     }
   }
 
-  async function onDelete(workflowId: string, name: string) {
+  async function onDelete(workflowId: string) {
     setActionError(null)
-    if (!window.confirm(`Delete workflow "${name}"? This cannot be undone.`)) {
-      return
-    }
+    setDeleting(true)
     try {
       await remove(workflowId)
+      setDeleteTarget(null)
     } catch (err) {
       setActionError(err instanceof ApiError ? err.message : 'failed to delete workflow')
+    } finally {
+      setDeleting(false)
     }
   }
 
   const canWrite = hasPermission('workflow.write')
   const canExecute = hasPermission('workflow.execute')
   const canDelete = hasPermission('workflow.delete')
+  const visibleWorkflows = useMemo(() => {
+    const normalized = query.trim().toLowerCase()
+    return normalized === '' ? workflows : workflows.filter((workflow) => workflow.name.toLowerCase().includes(normalized))
+  }, [query, workflows])
 
   return (
-    <div className="p-8">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold">Workflows</h1>
-          <p className="text-sm text-slate-400">Automations defined on this deployment.</p>
-        </div>
-        <div className="flex items-center gap-2">
+    <div className="page-shell">
+      <PageHeader
+        eyebrow="Automation registry"
+        title="Workflows"
+        description="Compose, version, and operate automations on this deployment."
+        actions={
+          <>
           <Button variant="secondary" onClick={() => void load()} disabled={loading}>
-            {loading ? <Spinner /> : 'Refresh'}
+            {loading ? <Spinner label="Refreshing workflows" /> : <><Icon name="refresh" size={14} /> Refresh</>}
           </Button>
-          {canWrite && <Button onClick={() => setShowCreate(true)}>New workflow</Button>}
-        </div>
+          {canWrite && <Button onClick={() => setShowCreate(true)}><Icon name="plus" size={14} /> New workflow</Button>}
+          </>
+        }
+      />
+
+      <div className="metric-strip" aria-label="Workflow summary">
+        <div className="metric-item"><span className="metric-label">Registered</span><span className="metric-value">{workflows.length}<small className="metric-note">workflows</small></span></div>
+        <div className="metric-item"><span className="metric-label">Hosting</span><span className="metric-value">Self-hosted</span></div>
+        <div className="metric-item"><span className="metric-label">Access</span><span className="metric-value">{canWrite ? 'Editor' : 'Read only'}</span></div>
+        <div className="metric-item"><span className="metric-label">Visible</span><span className="metric-value">{visibleWorkflows.length}<small className="metric-note">matching</small></span></div>
       </div>
 
       {actionError !== null && (
@@ -160,33 +179,41 @@ export function WorkflowsPage() {
         />
       ) : (
         <Card>
-          <table className="w-full text-left text-sm">
+          <div className="section-heading">
+            <div className="node-search" style={{ margin: 0, width: 240 }}>
+              <Icon name="search" size={14} />
+              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a workflow…" aria-label="Search workflows" />
+            </div>
+            <span className="metric-note">{visibleWorkflows.length} shown</span>
+          </div>
+          <table className="responsive-table w-full text-left text-sm">
             <thead>
               <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
                 <th className="px-4 py-3 font-medium">Name</th>
                 <th className="px-4 py-3 font-medium">Version</th>
-                <th className="px-4 py-3 font-medium">Actions</th>
+                <th className="px-4 py-3 text-right font-medium">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {workflows.map((workflow) => (
+              {visibleWorkflows.map((workflow) => (
                 <tr key={workflow.id} className="border-b border-slate-800/60 last:border-0">
-                  <td className="px-4 py-3">
+                  <td className="px-4 py-3" data-label="Workflow">
                     <Link
                       to={`/workflows/${workflow.id}`}
-                      className="font-medium text-indigo-300 hover:text-indigo-200"
+                      className="table-link"
                     >
-                      {workflow.name}
+                      <span className="table-primary">{workflow.name}</span>
+                      <span className="table-secondary mono">{workflow.id.slice(0, 8)}</span>
                     </Link>
                   </td>
-                  <td className="px-4 py-3">
+                  <td className="px-4 py-3" data-label="Version">
                     <Badge>v{workflow.version}</Badge>
                   </td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-2">
+                  <td className="px-4 py-3" data-label="Actions">
+                    <div className="row-actions">
                       {canExecute && (
                         <Button variant="secondary" onClick={() => setRunTarget(workflow)}>
-                          Run
+                          <Icon name="run" size={13} /> Run
                         </Button>
                       )}
                       {canWrite && (
@@ -198,7 +225,7 @@ export function WorkflowsPage() {
                         </Button>
                       )}
                       {canDelete && (
-                        <Button variant="danger" onClick={() => void onDelete(workflow.id, workflow.name)}>
+                        <Button variant="danger" onClick={() => setDeleteTarget(workflow)}>
                           Delete
                         </Button>
                       )}
@@ -226,6 +253,17 @@ export function WorkflowsPage() {
           workflowName={runTarget.name}
           onClose={() => setRunTarget(null)}
           onRun={onRunWorkflow}
+        />
+      )}
+
+      {deleteTarget !== null && (
+        <ConfirmDialog
+          title="Delete workflow"
+          description={`Delete “${deleteTarget.name}”? Its workflow definition will be removed from this deployment.`}
+          confirmLabel="Delete workflow"
+          busy={deleting}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => void onDelete(deleteTarget.id)}
         />
       )}
     </div>

@@ -41,6 +41,9 @@ export interface NodeModel {
   node_type: string
   name: string
   config: Record<string, unknown>
+  /** Defaults to `all` when omitted by an older deployment. */
+  join_policy?: 'all' | 'any' | 'quorum'
+  join_threshold?: number | null
 }
 
 export interface EdgeModel {
@@ -49,6 +52,10 @@ export interface EdgeModel {
   target: string
   condition: string | null
   data_key: string | null
+  input_key?: string | null
+  aggregation?: 'list' | null
+  /** A bounded feedback edge. Absent on older DAG-only deployments. */
+  loop?: { max_iterations: number } | null
 }
 
 export interface WorkflowCreate {
@@ -57,6 +64,11 @@ export interface WorkflowCreate {
   nodes: NodeModel[]
   edges: EdgeModel[]
   webhook_secret?: string | null
+}
+
+export interface WorkflowUpdate extends WorkflowCreate {
+  /** Optimistic concurrency guard; older servers safely ignore this additive field. */
+  expected_version: number
 }
 
 export interface WorkflowRead {
@@ -83,6 +95,9 @@ export interface ExecutionRead {
   started_at: string
   finished_at: string | null
   error: ErrorRead | null
+  /** Immutable definition captured for this run; absent on legacy executions. */
+  workflow_snapshot?: Record<string, unknown> | null
+  workflow_version?: number | null
 }
 
 export interface RunRead {
@@ -113,6 +128,13 @@ export interface CredentialRead {
   updated_at: string
 }
 
+export interface CredentialRequirementRead {
+  name: string
+  credential_type: string
+  purpose: string
+  optional: boolean
+}
+
 export interface NodeManifestRead {
   node_type: string
   display_name: string
@@ -123,6 +145,7 @@ export interface NodeManifestRead {
   input_keys: string[]
   output_keys: string[]
   config_schema: Record<string, unknown>
+  required_credentials: CredentialRequirementRead[]
 }
 
 export interface AuditEventRead {
@@ -162,9 +185,23 @@ export interface ExecutionEvent {
   attempt: number | null
   error: ErrorRead | null
   output: unknown
+  /** Additive routing evidence emitted by loop-aware runtimes. */
+  edge_id?: string | null
+  route_taken?: boolean | null
+  reason?: string | null
+  iteration?: number | null
+  max_iterations?: number | null
+  schedule_sequence?: number | null
+  /** Optional plugin debug telemetry. The stream remains valid when omitted. */
+  plugin_id?: string | null
+  plugin_status?: string | null
+  progress?: number | null
+  log_level?: string | null
+  message?: string | null
 }
 
 export type StreamFrame =
   | { type: 'snapshot'; state: ExecutionSnapshot }
   | { type: 'event'; event: ExecutionEvent }
+  | { type: 'gap'; dropped: number }
   | { type: 'error'; message: string }

@@ -1,50 +1,92 @@
 import type { Edge, Node, NodeProps } from '@xyflow/react'
 import { Handle, Position } from '@xyflow/react'
 
+import { Icon } from '../icons'
+import { nodeVisual } from './nodeVisual'
+import type { NodeState, NodeTone } from './nodeVisual'
+import { portHandle } from './ports'
+
+export type JoinPolicy = 'all' | 'any' | 'quorum'
+export type EdgeRuntimeState = 'idle' | 'active' | 'observed' | 'skipped' | 'error'
+
 export interface WorkflowNodeData {
   label: string
   nodeType: string
   config: Record<string, unknown>
+  state?: NodeState
+  stateLabel?: string
+  statusKind?: 'config' | 'runtime'
+  tone?: NodeTone
+  inputPorts?: string[]
+  outputPorts?: string[]
+  invalidInputPorts?: string[]
+  invalidOutputPorts?: string[]
+  inboundCount?: number
+  joinPolicy?: JoinPolicy
+  joinThreshold?: number | null
   onDelete?: () => void
 }
 
 export interface WorkflowEdgeData {
   condition: string | null
   data_key: string | null
+  input_key?: string | null
+  aggregation?: 'list' | null
+  loop?: { max_iterations: number } | null
+  presentation?: string
+  runtimeState?: EdgeRuntimeState
 }
 
-// React Flow requires node/edge data to satisfy `Record<string, unknown>`;
-// intersecting with the index signature keeps the typed fields intact.
 export type WorkflowFlowNode = Node<WorkflowNodeData & Record<string, unknown>>
 export type WorkflowFlowEdge = Edge<WorkflowEdgeData & Record<string, unknown>>
 
 export function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
+  const configCount = Object.keys(data.config).length
+  const visual = nodeVisual(data.nodeType)
+  const state = data.state ?? 'neutral'
+  const stateLabel = data.stateLabel ?? 'Not observed'
+  const statusKind = data.statusKind ?? 'config'
+  const tone = data.tone ?? visual.tone
+  const inputPorts = data.inputPorts?.length ? data.inputPorts : ['input']
+  const outputPorts = data.outputPorts?.length ? data.outputPorts : ['output']
+  const invalidInputs = new Set(data.invalidInputPorts ?? [])
+  const invalidOutputs = new Set(data.invalidOutputPorts ?? [])
+  const inboundCount = data.inboundCount ?? 0
+  const joinPolicy = data.joinPolicy ?? 'all'
+
   return (
-    <div
-      className={`w-52 rounded-lg border bg-slate-900 px-3 py-2 text-slate-100 shadow-lg transition-shadow ${
-        selected ? 'border-indigo-400 shadow-indigo-500/20' : 'border-slate-700'
-      }`}
-    >
-      <Handle type="target" position={Position.Top} className="!h-2 !w-2 !bg-indigo-400" />
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium">{data.label}</p>
-          <p className="truncate text-xs text-slate-500">{data.nodeType}</p>
-        </div>
+    <div className={`workflow-node node-tone-${tone} node-status-${statusKind} node-state-${state}${selected ? ' selected' : ''}`} data-state={state}>
+      <div className="workflow-node-top">
+        <span className="workflow-node-icon"><Icon name={visual.icon} size={15} /></span>
+        <span className="workflow-node-copy"><strong>{data.label}</strong><span>{data.nodeType}</span></span>
         {data.onDelete !== undefined && selected && (
-          <button
-            type="button"
-            onClick={data.onDelete}
-            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
-            aria-label={`delete ${data.label}`}
-          >
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-          </button>
+          <button type="button" onClick={data.onDelete} className="icon-button" aria-label={`Delete ${data.label}`}><Icon name="x" size={13} /></button>
         )}
       </div>
-      <Handle type="source" position={Position.Bottom} className="!h-2 !w-2 !bg-emerald-400" />
+      <div className="workflow-node-ports">
+        <div className="workflow-port-column workflow-port-inputs" aria-label="Input ports">
+          {inputPorts.map((port) => (
+            <div className={`workflow-port-row${invalidInputs.has(port) ? ' is-invalid' : ''}`} key={port}>
+              <Handle className="workflow-port-handle" id={portHandle('input', port)} type="target" position={Position.Left} aria-label={`Input ${port}`} />
+              <span title={port}>{port}</span>
+              {invalidInputs.has(port) && <em>invalid</em>}
+            </div>
+          ))}
+        </div>
+        <div className="workflow-port-column workflow-port-outputs" aria-label="Output ports">
+          {outputPorts.map((port) => (
+            <div className={`workflow-port-row${invalidOutputs.has(port) ? ' is-invalid' : ''}`} key={port}>
+              {invalidOutputs.has(port) && <em>invalid</em>}
+              <span title={port}>{port}</span>
+              <Handle className="workflow-port-handle" id={portHandle('output', port)} type="source" position={Position.Right} aria-label={`Output ${port}`} />
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="workflow-node-meta">
+        <span><i className="node-state-dot" /> {stateLabel}</span>
+        <span>{inboundCount > 1 ? `${joinPolicy} · ${inboundCount} in` : `${configCount} ${configCount === 1 ? 'parameter' : 'parameters'}`}</span>
+      </div>
     </div>
   )
 }

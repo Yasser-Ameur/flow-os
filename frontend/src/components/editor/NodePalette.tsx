@@ -1,4 +1,8 @@
+import { useMemo, useState } from 'react'
+
 import type { NodeManifestRead } from '../../api/types'
+import { Icon } from '../icons'
+import { nodeVisual } from './nodeVisual'
 
 interface NodePaletteProps {
   manifests: NodeManifestRead[]
@@ -7,27 +11,49 @@ interface NodePaletteProps {
 }
 
 export function NodePalette({ manifests, disabled, onAdd }: NodePaletteProps) {
-  if (manifests.length === 0) {
-    return <p className="px-3 text-xs text-slate-500">No node types registered.</p>
-  }
+  const [query, setQuery] = useState('')
+  const groups = useMemo(() => {
+    const normalized = query.trim().toLowerCase()
+    const visible = normalized === '' ? manifests : manifests.filter((manifest) =>
+      `${manifest.display_name} ${manifest.node_type} ${manifest.category}`.toLowerCase().includes(normalized),
+    )
+    return visible.reduce<Record<string, NodeManifestRead[]>>((current, manifest) => {
+      const category = manifest.category || 'Core'
+      current[category] = [...(current[category] ?? []), manifest]
+      return current
+    }, {})
+  }, [manifests, query])
+
   return (
-    <div className="flex flex-col gap-1">
-      <p className="px-3 pb-1 text-xs font-medium uppercase tracking-wide text-slate-500">
-        Node palette
-      </p>
-      {manifests.map((manifest) => (
-        <button
-          key={manifest.node_type}
-          type="button"
-          disabled={disabled}
-          onClick={() => onAdd(manifest.node_type, manifest.display_name)}
-          className="flex flex-col gap-0.5 rounded-md px-3 py-2 text-left transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-          title={manifest.description}
-        >
-          <span className="text-sm font-medium text-slate-200">{manifest.display_name}</span>
-          <span className="font-mono text-xs text-slate-500">{manifest.node_type}</span>
-        </button>
-      ))}
+    <div>
+      <div className="panel-heading"><strong>Nodes</strong><span>{manifests.length}</span></div>
+      <label className="node-search">
+        <Icon name="search" size={13} />
+        <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search nodes…" aria-label="Search nodes" />
+      </label>
+      {manifests.length === 0 ? (
+        <p className="palette-empty">No node types registered.</p>
+      ) : Object.keys(groups).length === 0 ? (
+        <p className="palette-empty">No nodes match “{query}”.</p>
+      ) : (
+        <div className="palette-list">
+          {Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([category, items]) => (
+            <div key={category}>
+              <p className="palette-category">{category}</p>
+              {items.map((manifest) => {
+                const visual = nodeVisual(manifest.node_type, manifest.category)
+                return (
+                  <button key={manifest.node_type} type="button" disabled={disabled} onClick={() => onAdd(manifest.node_type, manifest.display_name)} className={`palette-item node-tone-${visual.tone}`} title={manifest.description}>
+                    <span className="palette-icon"><Icon name={visual.icon} size={14} /></span>
+                    <span className="palette-copy"><strong>{manifest.display_name}</strong><span>{manifest.node_type}</span></span>
+                    <Icon name="plus" size={13} className="palette-plus" />
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

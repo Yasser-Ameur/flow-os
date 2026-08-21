@@ -13,6 +13,7 @@ import type {
   WorkflowCreate,
   WorkflowRead,
   WorkflowSummary,
+  WorkflowUpdate,
 } from './types'
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? ''
@@ -50,6 +51,8 @@ function statusMessage(status: number): string {
       return 'resource not found'
     case 409:
       return 'the request conflicts with the current state'
+    case 412:
+      return 'this resource changed since it was loaded'
     case 422:
       return 'the request could not be validated'
     default:
@@ -156,7 +159,7 @@ export const api = {
 
   getWorkflow: (workflowId: string) => request<WorkflowRead>(`/workflows/${workflowId}`),
 
-  updateWorkflow: (workflowId: string, body: WorkflowCreate) =>
+  updateWorkflow: (workflowId: string, body: WorkflowUpdate) =>
     request<WorkflowRead>(`/workflows/${workflowId}`, {
       method: 'PUT',
       body: JSON.stringify(body),

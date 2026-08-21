@@ -3,7 +3,9 @@ import type { FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 
 import { ApiError } from '../api/client'
+import { ParticleReveal } from '../components/canvasui/ParticleReveal'
 import { Button, ErrorBanner, Input } from '../components/ui'
+import { Icon } from '../components/icons'
 import { useAuth } from '../store/auth'
 
 export function BootstrapPage() {
@@ -43,13 +45,24 @@ export function BootstrapPage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-slate-950 px-4 text-slate-100">
-      <div className="w-full max-w-sm">
-        <h1 className="text-3xl font-semibold tracking-tight">Set up FlowOS</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          This deployment has no accounts yet. The first account becomes an administrator.
-        </p>
-        <form onSubmit={onSubmit} className="mt-8 flex flex-col gap-4">
+    <div className="auth-shell">
+      <ParticleReveal className="auth-story-effect" radius={300} softness={0.65} size={3} scatter={28} drift={0.18} aberration={1.5} bend={4} fade={0.34} background="#0b0f0e">
+        <section className="auth-story" aria-label="Deployment setup introduction">
+          <div className="auth-brand"><span className="brand-mark"><Icon name="bolt" size={18} /></span> FlowOS</div>
+          <div className="auth-message">
+            <p className="eyebrow">First-run configuration</p>
+            <h2>Own the runtime from <em>day one.</em></h2>
+            <p>Create the first administrator. FlowOS records sensitive actions in this deployment's audit log.</p>
+          </div>
+          <div className="auth-proof"><span><Icon name="lock" size={13} /> Role-based access</span><span><Icon name="shield" size={13} /> Audited operations</span></div>
+        </section>
+      </ParticleReveal>
+      <section className="auth-form-side">
+        <div className="auth-card">
+          <p className="eyebrow">Initialize deployment</p>
+          <h1>Create administrator</h1>
+          <p>This first account receives full control-plane access.</p>
+          <form onSubmit={onSubmit} className="auth-form">
           <Input
             label="Email"
             type="email"
@@ -78,17 +91,16 @@ export function BootstrapPage() {
             autoComplete="new-password"
           />
           {error !== null && <ErrorBanner message={error} />}
-          <Button type="submit" disabled={busy}>
+          <Button type="submit" disabled={busy} className="auth-submit">
             {busy ? 'Creating…' : 'Create administrator account'}
           </Button>
-        </form>
-        <p className="mt-6 text-center text-xs text-slate-500">
+          </form>
+          <p className="auth-alt">
           Already set up?{' '}
-          <Link to="/login" className="text-indigo-400 hover:text-indigo-300">
-            Sign in
-          </Link>
-        </p>
-      </div>
+            <Link to="/login">Sign in</Link>
+          </p>
+        </div>
+      </section>
     </div>
   )
 }

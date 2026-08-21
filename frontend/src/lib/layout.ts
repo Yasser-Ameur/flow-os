@@ -1,14 +1,15 @@
 import type { EdgeModel, NodeModel } from '../api/types'
+import { analyzeGraph } from './graphTopology'
 
 export interface Point {
   x: number
   y: number
 }
 
-const NODE_WIDTH = 220
-const NODE_HEIGHT = 84
-const H_GAP = 48
-const V_GAP = 96
+const NODE_WIDTH = 248
+const NODE_HEIGHT = 132
+const H_GAP = 54
+const V_GAP = 82
 
 export function layoutWorkflow(nodes: readonly NodeModel[], edges: readonly EdgeModel[]): Record<string, Point> {
   const ids = nodes.map((node) => node.id)
@@ -19,8 +20,10 @@ export function layoutWorkflow(nodes: readonly NodeModel[], edges: readonly Edge
 
   const indegree = new Map<string, number>(ids.map((id) => [id, 0]))
   const out: Record<string, string[]> = Object.fromEntries(ids.map((id) => [id, []]))
+  const topology = analyzeGraph(ids, edges)
+  const ignored = new Set([...topology.loopEdgeIds, ...topology.feedbackEdgeIds])
   for (const edge of edges) {
-    if (!(edge.source in out)) continue
+    if (!(edge.source in out) || !(edge.target in out) || ignored.has(edge.id)) continue
     out[edge.source]?.push(edge.target)
     indegree.set(edge.target, (indegree.get(edge.target) ?? 0) + 1)
   }

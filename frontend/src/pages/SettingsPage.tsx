@@ -11,6 +11,7 @@ import {
   ErrorBanner,
   Input,
   Modal,
+  PageHeader,
   Spinner,
 } from '../components/ui'
 import { useAuth } from '../store/auth'
@@ -18,8 +19,8 @@ import { useAuth } from '../store/auth'
 function SectionCard({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <Card>
-      <div className="border-b border-slate-800 px-4 py-3">
-        <h2 className="text-sm font-medium text-slate-200">{title}</h2>
+      <div className="section-heading">
+        <h2>{title}</h2>
       </div>
       <div className="p-4">{children}</div>
     </Card>
@@ -160,7 +161,7 @@ function UsersSection() {
       ) : users.length === 0 ? (
         <EmptyState title="No users" hint="Create a user to grant access to the control plane." />
       ) : (
-        <table className="w-full text-left text-sm">
+        <table className="responsive-table w-full text-left text-sm">
           <thead>
             <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
               <th className="py-2 pr-4 font-medium">Email</th>
@@ -170,8 +171,8 @@ function UsersSection() {
           <tbody>
             {users.map((user) => (
               <tr key={user.id} className="border-b border-slate-800/60 last:border-0">
-                <td className="py-2 pr-4 text-slate-200">{user.email}</td>
-                <td className="py-2">
+                <td className="py-2 pr-4 text-slate-200" data-label="Email">{user.email}</td>
+                <td className="py-2" data-label="Roles">
                   <div className="flex flex-wrap gap-1">
                     {user.roles.map((role) => <Badge key={role}>{role}</Badge>)}
                   </div>
@@ -239,7 +240,7 @@ function AuditSection() {
       ) : events.length === 0 ? (
         <EmptyState title="No audit events yet" hint="Sensitive actions are recorded here." />
       ) : (
-        <table className="w-full text-left text-sm">
+        <table className="responsive-table w-full text-left text-sm">
           <thead>
             <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
               <th className="py-2 pr-4 font-medium">Time</th>
@@ -252,16 +253,16 @@ function AuditSection() {
           <tbody>
             {events.map((event) => (
               <tr key={event.audit_id} className="border-b border-slate-800/60 last:border-0">
-                <td className="py-2 pr-4 text-slate-400">{new Date(event.created_at).toLocaleString()}</td>
-                <td className="py-2 pr-4 font-mono text-xs text-slate-400">
+                <td className="py-2 pr-4 text-slate-400" data-label="Time">{new Date(event.created_at).toLocaleString()}</td>
+                <td className="py-2 pr-4 font-mono text-xs text-slate-400" data-label="Actor">
                   {event.actor_id?.slice(0, 8) ?? 'system'}
                 </td>
-                <td className="py-2 pr-4 text-slate-200">{event.action}</td>
-                <td className="py-2 pr-4 text-slate-400">
+                <td className="py-2 pr-4 text-slate-200" data-label="Action">{event.action}</td>
+                <td className="py-2 pr-4 text-slate-400" data-label="Resource">
                   {event.resource_type}
                   {event.resource_id !== null ? `:${event.resource_id.slice(0, 8)}` : ''}
                 </td>
-                <td className="py-2">
+                <td className="py-2" data-label="Outcome">
                   <Badge color={event.outcome === 'success' ? 'green' : 'red'}>{event.outcome}</Badge>
                 </td>
               </tr>
@@ -318,7 +319,7 @@ function NodesSection() {
       ) : manifests.length === 0 ? (
         <EmptyState title="No node types registered" />
       ) : (
-        <table className="w-full text-left text-sm">
+        <table className="responsive-table w-full text-left text-sm">
           <thead>
             <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
               <th className="py-2 pr-4 font-medium">Name</th>
@@ -330,12 +331,12 @@ function NodesSection() {
           <tbody>
             {manifests.map((manifest) => (
               <tr key={manifest.node_type} className="border-b border-slate-800/60 last:border-0">
-                <td className="py-2 pr-4 font-medium text-slate-200">{manifest.display_name}</td>
-                <td className="py-2 pr-4 font-mono text-xs text-slate-400">{manifest.node_type}</td>
-                <td className="py-2 pr-4">
+                <td className="py-2 pr-4 font-medium text-slate-200" data-label="Name">{manifest.display_name}</td>
+                <td className="py-2 pr-4 font-mono text-xs text-slate-400" data-label="Type">{manifest.node_type}</td>
+                <td className="py-2 pr-4" data-label="Category">
                   <Badge>{manifest.category}</Badge>
                 </td>
-                <td className="py-2 text-slate-400">{manifest.version}</td>
+                <td className="py-2 text-slate-400" data-label="Version">{manifest.version}</td>
               </tr>
             ))}
           </tbody>
@@ -352,12 +353,9 @@ export function SettingsPage() {
   const canReadNodes = hasPermission('system.read')
 
   return (
-    <div className="p-8">
-      <div className="mb-6">
-        <h1 className="text-xl font-semibold">Settings</h1>
-        <p className="text-sm text-slate-400">Account, access control, and platform status.</p>
-      </div>
-      <div className="flex max-w-4xl flex-col gap-6">
+    <div className="page-shell">
+      <PageHeader eyebrow="Deployment administration" title="Settings" description="Account, access control, runtime registry, and audit history." />
+      <div className="settings-grid">
         <AccountSection />
         {canReadNodes && <NodesSection />}
         {canReadAudit && <AuditSection />}

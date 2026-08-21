@@ -1,4 +1,9 @@
+import { ThinkingOrb } from 'thinking-orbs'
+import { useEffect, useId, useRef } from 'react'
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from 'react'
+import { createPortal } from 'react-dom'
+
+import { Icon } from './icons'
 
 type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost'
 
@@ -7,39 +12,27 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const BUTTON_STYLES: Record<ButtonVariant, string> = {
-  primary:
-    'bg-indigo-500 text-white hover:bg-indigo-400 disabled:bg-indigo-500/40 disabled:text-white/60',
-  secondary:
-    'bg-slate-700 text-slate-100 hover:bg-slate-600 disabled:bg-slate-700/60 disabled:text-slate-100/50',
-  danger: 'bg-rose-600 text-white hover:bg-rose-500 disabled:bg-rose-600/40 disabled:text-white/60',
-  ghost: 'text-slate-300 hover:bg-slate-800 hover:text-white disabled:text-slate-400/50',
+  primary: 'button-primary',
+  secondary: 'button-secondary',
+  danger: 'button-danger',
+  ghost: 'button-ghost',
 }
 
 export function Button({ variant = 'primary', className = '', type = 'button', ...props }: ButtonProps) {
-  const styles = BUTTON_STYLES[variant]
-  return (
-    <button
-      type={type}
-      className={`inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed ${styles} ${className}`}
-      {...props}
-    />
-  )
+  return <button type={type} className={`button-base ${BUTTON_STYLES[variant]} ${className}`} {...props} />
 }
 
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string
+  hint?: string
 }
 
-export function Input({ label, className = '', ...props }: InputProps) {
+export function Input({ label, hint, className = '', ...props }: InputProps) {
   return (
-    <label className="block">
-      {label !== undefined && (
-        <span className="mb-1 block text-xs font-medium text-slate-400">{label}</span>
-      )}
-      <input
-        className={`w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:border-indigo-500 ${className}`}
-        {...props}
-      />
+    <label className="field-group">
+      {label !== undefined && <span className="field-label">{label}</span>}
+      <input className={`field-control ${className}`} {...props} />
+      {hint !== undefined && <span className="field-hint">{hint}</span>}
     </label>
   )
 }
@@ -50,48 +43,36 @@ interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
 
 export function Select({ label, className = '', children, ...props }: SelectProps) {
   return (
-    <label className="block">
-      {label !== undefined && (
-        <span className="mb-1 block text-xs font-medium text-slate-400">{label}</span>
-      )}
-      <select
-        className={`w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 outline-none focus:border-indigo-500 ${className}`}
-        {...props}
-      >
-        {children}
-      </select>
+    <label className="field-group">
+      {label !== undefined && <span className="field-label">{label}</span>}
+      <span className="select-wrap">
+        <select className={`field-control appearance-none pr-9 ${className}`} {...props}>{children}</select>
+        <Icon name="chevronDown" size={14} className="select-chevron" />
+      </span>
     </label>
   )
 }
 
 export function Card({ className = '', children }: { className?: string; children: ReactNode }) {
-  return (
-    <div className={`rounded-lg border border-slate-800 bg-slate-900/60 ${className}`}>
-      {children}
-    </div>
-  )
+  return <div className={`surface-card ${className}`}>{children}</div>
 }
 
-export function Spinner() {
-  return (
-    <span
-      className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-slate-500 border-t-transparent"
-      aria-label="loading"
-    />
-  )
+export function Spinner({ label = 'Loading' }: { label?: string }) {
+  return <ThinkingOrb state="working" size={20} theme="dark" aria-label={label} />
 }
 
 const BADGE_COLORS: Record<string, string> = {
-  slate: 'bg-slate-700 text-slate-200',
-  green: 'bg-emerald-500/15 text-emerald-300',
-  amber: 'bg-amber-500/15 text-amber-300',
-  red: 'bg-rose-500/15 text-rose-300',
-  indigo: 'bg-indigo-500/15 text-indigo-300',
+  slate: 'badge-neutral',
+  green: 'badge-success',
+  amber: 'badge-running',
+  red: 'badge-danger',
+  indigo: 'badge-accent',
 }
 
 export function Badge({ color = 'slate', children }: { color?: string; children: ReactNode }) {
   return (
-    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${BADGE_COLORS[color] ?? BADGE_COLORS.slate}`}>
+    <span className={`badge ${BADGE_COLORS[color] ?? BADGE_COLORS.slate}`}>
+      <span className="badge-dot" aria-hidden="true" />
       {children}
     </span>
   )
@@ -99,60 +80,139 @@ export function Badge({ color = 'slate', children }: { color?: string; children:
 
 export function EmptyState({ title, hint }: { title: string; hint?: string }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-700 py-16 text-center">
-      <p className="text-sm font-medium text-slate-300">{title}</p>
-      {hint !== undefined && <p className="text-xs text-slate-500">{hint}</p>}
+    <div className="empty-state">
+      <span className="empty-state-icon" aria-hidden="true"><Icon name="spark" size={20} /></span>
+      <p className="empty-state-title">{title}</p>
+      {hint !== undefined && <p className="empty-state-hint">{hint}</p>}
     </div>
   )
 }
 
 export function ErrorBanner({ message }: { message: string }) {
   return (
-    <div
-      className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-      role="alert"
-    >
-      {message}
+    <div className="error-banner" role="alert">
+      <span className="error-mark" aria-hidden="true">!</span>
+      <span>{message}</span>
     </div>
   )
 }
 
-export function Modal({
+export function Modal({ title, onClose, children, dismissible = true }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean }) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  const onCloseRef = useRef(onClose)
+  const dismissibleRef = useRef(dismissible)
+  onCloseRef.current = onClose
+  dismissibleRef.current = dismissible
+
+  useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const root = document.getElementById('root')
+    const previousOverflow = document.body.style.overflow
+    const previousAriaHidden = root?.getAttribute('aria-hidden') ?? null
+    document.body.style.overflow = 'hidden'
+    if (root !== null) {
+      root.inert = true
+      root.setAttribute('aria-hidden', 'true')
+    }
+    const panel = panelRef.current
+    const selector = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+    const focusable = panel?.querySelector<HTMLElement>(selector)
+    window.setTimeout(() => (focusable ?? panel)?.focus(), 0)
+
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        if (dismissibleRef.current) {
+          event.preventDefault()
+          onCloseRef.current()
+        }
+        return
+      }
+      if (event.key !== 'Tab' || panel === null) return
+      const elements = Array.from(panel.querySelectorAll<HTMLElement>(selector))
+      if (elements.length === 0) {
+        event.preventDefault()
+        panel.focus()
+        return
+      }
+      const first = elements[0]
+      const last = elements[elements.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last?.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first?.focus()
+      }
+    }
+
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.body.style.overflow = previousOverflow
+      if (root !== null) {
+        root.inert = false
+        if (previousAriaHidden === null) root.removeAttribute('aria-hidden')
+        else root.setAttribute('aria-hidden', previousAriaHidden)
+      }
+      previousFocus?.focus()
+    }
+  }, [])
+
+  return createPortal(
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={() => { if (dismissibleRef.current) onCloseRef.current() }}>
+      <div ref={panelRef} className="modal-panel" tabIndex={-1} onClick={(event) => event.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <p className="eyebrow">FlowOS control plane</p>
+            <h2 id={titleId}>{title}</h2>
+          </div>
+          <button type="button" onClick={() => onCloseRef.current()} disabled={!dismissible} className="icon-button" aria-label="Close dialog"><Icon name="x" size={17} /></button>
+        </div>
+        <div className="modal-body">{children}</div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+export function ConfirmDialog({
   title,
+  description,
+  confirmLabel,
+  busy = false,
+  onConfirm,
   onClose,
-  children,
 }: {
   title: string
+  description: string
+  confirmLabel: string
+  busy?: boolean
+  onConfirm: () => void
   onClose: () => void
-  children: ReactNode
 }) {
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-md rounded-lg border border-slate-700 bg-slate-900 p-5 shadow-xl"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-100">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-            aria-label="close"
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-        {children}
+    <Modal title={title} onClose={onClose} dismissible={!busy}>
+      <p className="confirm-copy">{description}</p>
+      <div className="confirm-actions">
+        <Button variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant="danger" onClick={onConfirm} disabled={busy}>
+          {busy ? <Spinner label={confirmLabel} /> : confirmLabel}
+        </Button>
       </div>
+    </Modal>
+  )
+}
+
+export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description: string; actions?: ReactNode }) {
+  return (
+    <div className="page-header">
+      <div>
+        {eyebrow !== undefined && <p className="eyebrow">{eyebrow}</p>}
+        <h1>{title}</h1>
+        <p className="page-description">{description}</p>
+      </div>
+      {actions !== undefined && <div className="page-actions">{actions}</div>}
     </div>
   )
 }
