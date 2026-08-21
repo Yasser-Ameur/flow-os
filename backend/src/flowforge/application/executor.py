@@ -220,6 +220,7 @@ class WorkflowExecutor:
         resume_from: ExecutionState | None = None,
         on_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None,
         on_sequence_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None,
+        sequence_floor: int = 0,
     ) -> ExecutionState:
         """Execute (or resume) the plan and return the final execution state.
 
@@ -237,6 +238,10 @@ class WorkflowExecutor:
                 It is awaited before each event is published, preventing a
                 resumed worker from reusing an ordering id even when the prior
                 worker crashed inside an event subscriber between batches.
+            sequence_floor: Ordering ids already recorded as emitted for this
+                execution. A run that restarts rather than resumes -- which is
+                what a redelivered job does -- would otherwise number from zero
+                over ids the previous delivery already used.
 
         Returns:
             The final :class:`ExecutionState`.
@@ -247,7 +252,10 @@ class WorkflowExecutor:
         if resume_from is not None and resume_from.status in _TERMINAL_EXECUTION_STATUSES:
             return resume_from
         self._execution_id = execution_id or ExecutionId(uuid4())
-        self._schedule_sequence = resume_from.schedule_sequence if resume_from is not None else 0
+        self._schedule_sequence = max(
+            resume_from.schedule_sequence if resume_from is not None else 0,
+            sequence_floor,
+        )
         self._sequence_checkpoint = on_sequence_checkpoint
         workflow_inputs = inputs or {}
         # Measured from the start of this attempt, like a node timeout, so a
@@ -368,7 +376,7 @@ class WorkflowExecutor:
                 if resume_from is not None and resume_from.workflow_snapshot
                 else self._workflow_snapshot
             ),
-            schedule_sequence=(resume_from.schedule_sequence if resume_from is not None else 0),
+            schedule_sequence=self._schedule_sequence,
         )
 
     async def _run_batch(

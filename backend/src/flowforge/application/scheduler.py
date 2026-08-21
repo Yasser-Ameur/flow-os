@@ -275,7 +275,7 @@ class Scheduler:
             payload = dict(resume_inputs) if resume_state is not None else dict(job.payload)
 
             async def save_progress(state: ExecutionState) -> None:
-                await self._save_checkpoint(state, workflow.version, payload)
+                await self._save_checkpoint(job, state, workflow.version, payload)
 
             checkpoint_hook = save_progress
         run = _ActiveRun(executor=executor, job=job)
@@ -287,6 +287,7 @@ class Scheduler:
                 resume_from=resume_state,
                 on_checkpoint=checkpoint_hook,
                 on_sequence_checkpoint=checkpoint_hook,
+                sequence_floor=await self._ordering_floor(execution_id),
             )
         finally:
             # Both deliveries of a redelivered job can land on one worker, and
@@ -306,8 +307,35 @@ class Scheduler:
             )
             await self._publish(KIND_JOB_FAILED, execution_id, job.workflow_id, error=error)
 
+    async def _ordering_floor(self, execution_id: ExecutionId) -> int:
+        """Return the ordering mark already recorded as emitted for this run.
+
+        A redelivered job does not resume: it runs the execution again from the
+        start, so its executor would number events from zero over ids the
+        previous delivery already used -- and the stores, which hold the mark
+        as a high-water mark, refuse the first write. Reading what is already
+        recorded lets the new owner number above it instead.
+
+        An unreadable checkpoint envelope is not this method's problem: a
+        resume has already refused it by the time this runs, and a job that
+        merely restarts should not be blocked from starting by one.
+        """
+        floor = 0
+        if self._executions is not None:
+            with contextlib.suppress(KeyError):
+                floor = max(floor, (await self._executions.get(execution_id)).schedule_sequence)
+        if self._checkpoints is not None:
+            with contextlib.suppress(KeyError, CheckpointError):
+                stored = await self._checkpoints.get(execution_id)
+                floor = max(floor, stored.state.schedule_sequence)
+        return floor
+
     async def _save_checkpoint(
-        self, state: ExecutionState, workflow_version: int, inputs: Mapping[str, object]
+        self,
+        job: Job,
+        state: ExecutionState,
+        workflow_version: int,
+        inputs: Mapping[str, object],
     ) -> None:
         """Persist the current execution frontier for resume, if wired.
 
@@ -319,8 +347,19 @@ class Scheduler:
         frontier so a resumed run can re-attempt it. Terminal states are
         recorded by the executions store, not as checkpoints: resuming a
         finished execution is a no-op.
+
+        A checkpoint is the state a later resume restores from, so writing one
+        is a claim about the run rather than about this worker. Only the holder
+        of the claim may make it. A worker whose window elapsed cannot be
+        preempted -- its node is in someone else's hands -- so it runs on, but
+        the durable record belongs to whoever owns the job now. Skipping is
+        silent here on purpose: the same discovery is reported once, as
+        ``job.lease_lost``, when the run finishes and its acknowledgment is
+        refused.
         """
         if self._checkpoints is None:
+            return
+        if not await self._queue.owns(job):
             return
         await self._checkpoints.save(
             ExecutionCheckpoint(
