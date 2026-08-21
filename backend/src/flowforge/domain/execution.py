@@ -288,10 +288,26 @@ class NodeExecution:
         return replace(self, status=NodeStatus.SKIPPED)
 
     def requeue(self) -> NodeExecution:
-        """Prepare a completed loop-body node for its next iteration."""
+        """Prepare a completed loop-body node for its next iteration.
+
+        The recorded attempts are cleared along with the output, because an
+        attempt answers "is this a retry of work I already tried?" and a new
+        iteration is not. Carrying them forward makes a node that has never
+        failed report a rising :attr:`NodeAttempt.number` — three clean passes
+        recorded as "three attempts, all succeeded", which is not a coherent
+        retry record, and which a node reading ``context.attempt > 1`` or an
+        operator reading "attempt 3" in the UI both misread as failure.
+
+        Nothing is lost: ``attempts`` is a projection of the node's *current*
+        state, while the cross-iteration history lives in the event stream,
+        where every ``node.*`` event carries both ``attempt`` and
+        ``iteration``. The retry budget already reset per iteration, so this
+        makes the recorded state agree with the behaviour rather than changing
+        it.
+        """
         if self.status not in (NodeStatus.SUCCEEDED, NodeStatus.SKIPPED):
             raise InvalidTransitionError(f"cannot requeue node from status {self.status.value}")
-        return replace(self, status=NodeStatus.PENDING, output=None)
+        return replace(self, status=NodeStatus.PENDING, output=None, attempts=())
 
     def cancel(self, *, at: datetime | None = None) -> NodeExecution:
         """Cancel a node that never started or is still running."""
