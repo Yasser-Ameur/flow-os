@@ -241,8 +241,12 @@ async def test_execution_event_records_are_bounded_and_report_drops() -> None:
     assert history.dropped == 1
 
 
-def _checkpoint(*, execution_id: ExecutionId | None = None) -> ExecutionCheckpoint:
-    state = _state(execution_id=execution_id, status=ExecutionStatus.RUNNING)
+def _checkpoint(
+    *, execution_id: ExecutionId | None = None, workflow_id: WorkflowId | None = None
+) -> ExecutionCheckpoint:
+    state = _state(
+        execution_id=execution_id, workflow_id=workflow_id, status=ExecutionStatus.RUNNING
+    )
     return ExecutionCheckpoint(
         schema_version=CHECKPOINT_SCHEMA_VERSION,
         workflow_version=1,
@@ -269,8 +273,10 @@ async def test_checkpoint_get_missing_raises_key_error() -> None:
 async def test_checkpoint_save_replaces_previous() -> None:
     repo = InMemoryCheckpointStore()
     execution_id = ExecutionId(uuid4())
-    first = _checkpoint(execution_id=execution_id)
-    second = _checkpoint(execution_id=execution_id)
+    # One execution runs one workflow, so both checkpoints must name it.
+    workflow_id = WorkflowId(uuid4())
+    first = _checkpoint(execution_id=execution_id, workflow_id=workflow_id)
+    second = _checkpoint(execution_id=execution_id, workflow_id=workflow_id)
 
     await repo.save(first)
     await repo.save(second)

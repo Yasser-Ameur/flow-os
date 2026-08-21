@@ -301,14 +301,48 @@ class InMemoryCheckpointStore:
 
     Implements :class:`CheckpointStore`. ``save`` keeps the latest checkpoint
     per execution; ``get`` raises ``KeyError`` for executions without one.
+
+    The guards below belong to the port, not to a storage technology: an
+    execution runs one workflow at one version, and ``schedule_sequence`` is a
+    high-water mark that only moves forward. Leaving them to the SQL adapter
+    alone would mean the suites that run on this store -- which is most of
+    them -- exercise semantics no deployment has.
     """
 
     def __init__(self) -> None:
         self._checkpoints: dict[ExecutionId, ExecutionCheckpoint] = {}
 
     async def save(self, checkpoint: ExecutionCheckpoint) -> None:
-        """Upsert ``checkpoint`` under its execution id."""
-        self._checkpoints[checkpoint.state.execution_id] = checkpoint
+        """Upsert ``checkpoint`` under its execution id.
+
+        Raises:
+            ValueError: If the checkpoint rewrites the execution's workflow
+                identity, version, or recorded definition, or moves its
+                ordering mark backwards.
+        """
+        state = checkpoint.state
+        existing = self._checkpoints.get(state.execution_id)
+        if existing is not None:
+            previous = existing.state
+            if previous.workflow_id != state.workflow_id:
+                raise ValueError(f"execution {state.execution_id} workflow identity is immutable")
+            if (
+                previous.workflow_version is not None
+                and state.workflow_version is not None
+                and previous.workflow_version != state.workflow_version
+            ):
+                raise ValueError(f"execution {state.execution_id} workflow version is immutable")
+            if (
+                previous.workflow_snapshot
+                and state.workflow_snapshot
+                and previous.workflow_snapshot != state.workflow_snapshot
+            ):
+                raise ValueError(f"execution {state.execution_id} workflow snapshot is immutable")
+            if state.schedule_sequence < previous.schedule_sequence:
+                raise ValueError(
+                    f"execution {state.execution_id} schedule_sequence cannot move backwards"
+                )
+        self._checkpoints[state.execution_id] = checkpoint
 
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
         """Return the checkpoint for ``execution_id``, or raise ``KeyError``."""
