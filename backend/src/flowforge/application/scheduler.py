@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -59,6 +60,20 @@ if TYPE_CHECKING:
     )
     from flowforge.domain.policies import RetryPolicy, TimeoutPolicy
     from flowforge.domain.workflow import Workflow
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveRun:
+    """A run in progress here, together with the claim that authorises it.
+
+    The executor answers "what is running"; the job answers "on whose
+    authority". Cancellation needs both, because an ``execution_id`` is stable
+    across every delivery of the same work and therefore cannot say which
+    delivery is the current one.
+    """
+
+    executor: WorkflowExecutor
+    job: Job
 
 
 class Scheduler:
@@ -112,7 +127,7 @@ class Scheduler:
         self._concurrency = concurrency or ConcurrencyLimits()
         limit = self._concurrency.max_concurrent_nodes
         self._admission = asyncio.Semaphore(limit) if limit is not None else None
-        self._active: dict[ExecutionId, WorkflowExecutor] = {}
+        self._active: dict[ExecutionId, _ActiveRun] = {}
 
     async def submit(
         self,
@@ -185,11 +200,22 @@ class Scheduler:
         Returns ``False`` when this scheduler does not currently own the
         execution, allowing an API or distributed control plane to distinguish
         an accepted cancellation from a stale or misrouted request.
+
+        Owning it means two things, and an ``execution_id`` establishes only
+        the first. There must be a run of it here, and this worker must still
+        hold the claim that authorises the run: a job outliving its visibility
+        window is delivered again, so the run still executing here may have
+        been taken over. Cancelling that one stops work nobody is waiting on
+        while the run that matters continues, and answers the caller as though
+        the execution were cancelled. Refusing is the honest answer -- the
+        request reached a worker that cannot act on it.
         """
-        executor = self._active.get(execution_id)
-        if executor is None:
+        run = self._active.get(execution_id)
+        if run is None:
             return False
-        await executor.cancel()
+        if not await self._queue.owns(run.job):
+            return False
+        await run.executor.cancel()
         return True
 
     async def _run_job(self, job: Job, execution_id: ExecutionId) -> None:
@@ -252,7 +278,8 @@ class Scheduler:
                 await self._save_checkpoint(state, workflow.version, payload)
 
             checkpoint_hook = save_progress
-        self._active[execution_id] = executor
+        run = _ActiveRun(executor=executor, job=job)
+        self._active[execution_id] = run
         try:
             state = await executor.execute(
                 execution_id=execution_id,
@@ -262,7 +289,12 @@ class Scheduler:
                 on_sequence_checkpoint=checkpoint_hook,
             )
         finally:
-            self._active.pop(execution_id, None)
+            # Both deliveries of a redelivered job can land on one worker, and
+            # the later one owns the entry. Removing it by key would let a
+            # finishing stale run deregister the run that still holds the
+            # claim, leaving a live execution nothing can cancel.
+            if self._active.get(execution_id) is run:
+                del self._active[execution_id]
         if self._executions is not None:
             await self._executions.save(state)
         await self._ack(job, execution_id)
