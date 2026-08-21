@@ -381,9 +381,24 @@ class Scheduler:
         errors) is distinct from checkpoint persistence: it keeps the
         executions store observable from the moment a run is accepted until
         its final state lands.
+
+        The snapshot is fresh in every respect except one. ``schedule_sequence``
+        is the durable high-water mark of emitted event ordering, shared with
+        the checkpoint store, and a repository rightly refuses a write that
+        moves it backwards. A lifecycle snapshot has no opinion about it, so
+        leaving it at the default would assert that nothing has ever been
+        emitted for this execution -- and on a resumed run that assertion is
+        false, is refused, and takes the failure report down with it. Carrying
+        the recorded mark forward states what is already true instead.
         """
         if self._executions is None:
             return
+        try:
+            recorded = await self._executions.get(execution_id)
+        except KeyError:
+            schedule_sequence = 0
+        else:
+            schedule_sequence = recorded.schedule_sequence
         await self._executions.save(
             ExecutionState(
                 execution_id=execution_id,
@@ -392,6 +407,7 @@ class Scheduler:
                 started_at=datetime.now(UTC),
                 finished_at=datetime.now(UTC) if status is ExecutionStatus.FAILED else None,
                 error=error,
+                schedule_sequence=schedule_sequence,
             )
         )
 
