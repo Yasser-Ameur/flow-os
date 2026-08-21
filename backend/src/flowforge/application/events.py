@@ -39,6 +39,16 @@ KIND_EXECUTION_CANCELLED = "execution.cancelled"
 KIND_JOB_STARTED = "job.started"
 KIND_JOB_SUCCEEDED = "job.succeeded"
 KIND_JOB_FAILED = "job.failed"
+KIND_JOB_LEASE_LOST = "job.lease_lost"
+"""A worker finished a job whose lease it no longer held.
+
+Its visibility window elapsed mid-run and another worker took the job over, so
+this run's side effects happened alongside a second, concurrent run of the same
+execution. That duplicate is the documented at-least-once contract rather than
+a fault, but it is not something to discover by accident: the event is what
+lets an operator see that a workflow ran twice, and it usually means the
+visibility window is shorter than the work it is covering.
+"""
 KIND_NODE_STARTED = "node.started"
 KIND_NODE_SUCCEEDED = "node.succeeded"
 KIND_NODE_FAILED = "node.failed"

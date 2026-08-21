@@ -23,6 +23,7 @@ from uuid import uuid4
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.events import (
     KIND_JOB_FAILED,
+    KIND_JOB_LEASE_LOST,
     KIND_JOB_STARTED,
     KIND_JOB_SUCCEEDED,
     EventBus,
@@ -163,7 +164,7 @@ class Scheduler:
         try:
             await self._run_job(job, execution_id)
         except Exception:
-            await self._queue.nack(job)
+            await self._nack(job, execution_id)
             raise
         return True
 
@@ -198,7 +199,7 @@ class Scheduler:
             plan = compile_workflow(workflow)
         except KeyError:
             error = ExecutionError(ErrorKind.CONFIGURATION, f"workflow {job.workflow_id} not found")
-            await self._queue.ack(job)
+            await self._ack(job, execution_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -209,7 +210,7 @@ class Scheduler:
             return
         except ValueError as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._queue.ack(job)
+            await self._ack(job, execution_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -223,7 +224,7 @@ class Scheduler:
             resume_state, resume_inputs = await self._load_resume_state(job, workflow)
         except (KeyError, CheckpointError) as exc:
             error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
-            await self._queue.ack(job)
+            await self._ack(job, execution_id)
             await self._record_snapshot(
                 execution_id=execution_id,
                 workflow_id=job.workflow_id,
@@ -264,7 +265,7 @@ class Scheduler:
             self._active.pop(execution_id, None)
         if self._executions is not None:
             await self._executions.save(state)
-        await self._queue.ack(job)
+        await self._ack(job, execution_id)
         if state.status is ExecutionStatus.SUCCEEDED:
             await self._publish(KIND_JOB_SUCCEEDED, execution_id, job.workflow_id)
         else:
@@ -361,6 +362,27 @@ class Scheduler:
                 error=error,
             )
         )
+
+    async def _ack(self, job: Job, execution_id: ExecutionId) -> None:
+        """Acknowledge ``job``, reporting a lease this worker no longer holds.
+
+        A refused acknowledgment means the visibility window elapsed mid-run
+        and another worker took the job over, so this run happened alongside a
+        second one. Discarding that answer would make the duplicate invisible:
+        the operator sees one successful job while two ran.
+        """
+        if not await self._queue.ack(job):
+            await self._publish(KIND_JOB_LEASE_LOST, execution_id, job.workflow_id)
+
+    async def _nack(self, job: Job, execution_id: ExecutionId) -> None:
+        """Reject ``job``, reporting a lease this worker no longer holds.
+
+        The job is redelivered either way -- by this rejection, or by the
+        window that already elapsed -- but which of the two happened tells an
+        operator whether the worker was too slow or the work simply failed.
+        """
+        if not await self._queue.nack(job):
+            await self._publish(KIND_JOB_LEASE_LOST, execution_id, job.workflow_id)
 
     async def _publish(
         self,
