@@ -14,7 +14,9 @@ minted by each claim, and ``ack``/``nack`` compare the presented
 before acting. A worker that stalls past its window therefore loses the job to
 the next claimer and has its late acknowledgment refused, instead of deleting
 a job the new owner is still executing — which would lose that job entirely
-and make the at-least-once claim above false.
+and make the at-least-once claim above false. ``owns`` reads that same key to
+answer the ownership question on its own, for callers that must fence work
+outside the queue.
 
 The ``FUNCTION`` label stored on each ARQ job names a worker coroutine that is
 not used here: this adapter claims and runs jobs itself through the scheduler,
@@ -118,6 +120,18 @@ class ArqJobQueue:
             pipe.delete(in_progress_key_prefix + job_id)
 
         return await self._if_owner(job, requeue)
+
+    async def owns(self, job: Job) -> bool:
+        """Return whether ``job``'s claim is still the current one.
+
+        A plain read of the in-progress key: it holds the lease of the current
+        claim and dies with the visibility window, so a missing key and a
+        different value both mean the same thing -- this delivery is over.
+        """
+        if job.lease is None:
+            return False
+        current = await self._redis.get(in_progress_key_prefix + job.job_id)
+        return current is not None and current.decode() == job.lease
 
     async def _if_owner(self, job: Job, commands: Callable[[Pipeline], None]) -> bool:
         """Run ``commands`` atomically iff ``job`` still holds its lease.

@@ -140,7 +140,9 @@ class JobQueue(Protocol):
     live lease, unhiding a job while it still runs.
 
     Both methods report whether they were honoured, so a caller can observe
-    that it lost a lease instead of assuming its outcome was recorded.
+    that it lost a lease instead of assuming its outcome was recorded, and
+    ``owns`` exposes the same question on its own so a worker can check
+    before mutating state that belongs to the run rather than to the queue.
     """
 
     async def enqueue(self, job: Job) -> None:
@@ -169,6 +171,24 @@ class JobQueue(Protocol):
         Returns:
             ``True`` when the job was requeued; ``False`` when the job is
             unknown, already acknowledged, or held by someone else.
+        """
+        ...
+
+    async def owns(self, job: Job) -> bool:
+        """Return whether ``job``'s claim is still the current one.
+
+        The same question ``ack`` and ``nack`` answer before acting, asked
+        without acting. A worker holds a claim for the length of its
+        visibility window and no longer; everything it does on behalf of that
+        job -- writing checkpoints, accepting a cancellation -- is only
+        legitimate while this returns ``True``.
+
+        It is a read of the present, not a reservation of the future: the
+        lease can expire immediately afterwards, so a caller acting on the
+        answer narrows the window in which it can mutate state it no longer
+        owns, rather than closing it. Closing it entirely would need the
+        fence to be part of each write, which the stores this fence protects
+        are not addressed by.
         """
         ...
 

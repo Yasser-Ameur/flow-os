@@ -12,6 +12,7 @@ claimable again, even if it was never acknowledged.
 Each claim mints a lease. ``ack`` and ``nack`` are honoured only while the
 presented lease is the current one, so a worker that stalled past its window
 cannot acknowledge away a job that has since been handed to someone else.
+``owns`` answers the same ownership question without acting on it.
 """
 
 from __future__ import annotations
@@ -102,6 +103,10 @@ class MemoryJobQueue:
         claimed = self._claims.pop(job.job_id)
         self._pending.append(replace(claimed[0], lease=None))
         return True
+
+    async def owns(self, job: Job) -> bool:
+        """Return whether ``job``'s claim is still the current one."""
+        return self._owns(job)
 
     def _owns(self, job: Job) -> bool:
         """Whether ``job`` presents the lease currently held on its id.

@@ -260,3 +260,69 @@ async def test_ack_after_lease_expiry_but_before_reclaim_is_still_stale(
     assert await harness.queue.claim(visibility_seconds=60) == job, (
         "an acknowledgment from an expired lease removed a job that had returned to the queue"
     )
+
+
+# --------------------------------------------------------------------------
+# Asking the ownership question without acting on it.
+# --------------------------------------------------------------------------
+
+
+async def test_owns_is_true_only_for_the_current_claim(
+    harness: _MemoryHarness | _ArqHarness,
+) -> None:
+    """The fence ``ack``/``nack`` apply, exposed as a question.
+
+    Work that happens outside the queue -- writing a checkpoint, accepting a
+    cancellation -- is only the current owner's to do. Asking has to give the
+    same answer acting would, or a caller fencing on it is fencing on
+    something else.
+    """
+    job = _job()
+    await harness.queue.enqueue(job)
+
+    worker_a = await harness.queue.claim(visibility_seconds=60)
+    assert worker_a is not None
+    assert await harness.queue.owns(worker_a) is True
+
+    await harness.expire_lease(job.job_id)  # A stalls past its window
+    assert await harness.queue.owns(worker_a) is False, (
+        "a worker whose visibility window elapsed still believes it owns the job"
+    )
+
+    worker_b = await harness.queue.claim(visibility_seconds=60)
+    assert worker_b is not None
+    assert await harness.queue.owns(worker_b) is True
+    assert await harness.queue.owns(worker_a) is False, (
+        "ownership followed the execution id rather than the claim that holds it"
+    )
+
+
+async def test_owns_agrees_with_ack_on_every_claim_state(
+    harness: _MemoryHarness | _ArqHarness,
+) -> None:
+    """Asking and acting must never disagree.
+
+    Two fences that can answer differently are worse than one, because the
+    caller picks whichever it happened to consult.
+    """
+    job = _job()
+    await harness.queue.enqueue(job)
+    claimed = await harness.queue.claim(visibility_seconds=60)
+    assert claimed is not None
+
+    assert await harness.queue.owns(claimed) is True
+    assert await harness.queue.ack(claimed) is True
+    assert await harness.queue.owns(claimed) is False, (
+        "an acknowledged claim still reports ownership"
+    )
+    assert await harness.queue.ack(claimed) is False
+
+
+async def test_an_unclaimed_job_is_owned_by_nobody(
+    harness: _MemoryHarness | _ArqHarness,
+) -> None:
+    """A job that was never claimed carries no lease, so nobody owns it."""
+    job = _job()
+    await harness.queue.enqueue(job)
+
+    assert await harness.queue.owns(job) is False
