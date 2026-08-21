@@ -21,7 +21,7 @@ checkpoint landing between an event's ordering write and its subscribers, a
 visibility window elapsing while a node is running -- without anyone choosing
 the instant.
 
-Two things make those interleavings reachable at all:
+Three things make those interleavings reachable at all:
 
 * A durable write suspends. ``InMemoryCheckpointStore`` does not, and a
   publish path that never suspends cannot interleave, so the checkpoint hook
@@ -29,13 +29,29 @@ Two things make those interleavings reachable at all:
 * The second scenario claims with a window that has already elapsed, so the
   run loses its lease at whatever point the schedule puts the loss. That is
   §9's own example, with the timing generated instead of chosen.
+* Every scenario's workers share one checkpoint store, because a deployment
+  has one. Handing each worker its own would leave
+  ``Scheduler._ordering_floor`` reading an empty store and returning 0 on
+  every call, so the high-water mark would be bypassed by the fixture rather
+  than tested by it.
+
+The three scenarios are not equally sharp, and it is worth being plain about
+which is doing work. ``_one_delivery`` runs one executor, whose publishes are
+serialised by a single lock, so its density holds under every schedule by
+construction -- it is a guard on that lock, not a search. ``_two_deliveries``
+puts two executors on one execution, where the lock is per-executor and the
+lease decides who may write. ``_redelivered`` is the only one that reaches the
+ordering floor, because the floor is unreadable until some delivery has
+finished writing a mark.
 
 Seed count: 48, chosen as a time budget and not as a saturation point. 48 seeds
 reach 44 distinct orderings of this workflow's publish stream, against exactly
-one for a stock FIFO loop, and the count is still climbing at 48 -- so more
-seeds would explore more, and the ceiling is that the whole module has to stay
-inside a couple of seconds of a default gate people run on every commit. A
-suite nobody waits for is a suite nobody runs. Raise ``SEEDS`` when hunting.
+one for a stock FIFO loop, and the count is still climbing at 48 (12 seeds give
+12, 24 give 22, 36 give 33) -- so more seeds would explore more, and the
+ceiling is only that the module has to stay affordable in a gate people run on
+every commit. It costs about fourteen seconds as it stands, most of it in the
+replay check, which runs every scenario twice per seed. A suite nobody waits
+for is a suite nobody runs. Raise ``SEEDS`` when hunting.
 """
 
 from __future__ import annotations
@@ -151,13 +167,26 @@ def _workflow() -> Workflow:
     )
 
 
-def _scheduler(queue: MemoryJobQueue, workflow: Workflow, bus: EventBus) -> Scheduler:
+def _scheduler(
+    queue: MemoryJobQueue,
+    workflow: Workflow,
+    bus: EventBus,
+    checkpoints: _SuspendingCheckpoints,
+) -> Scheduler:
+    """Build a worker against a caller-supplied store.
+
+    The store is a parameter because a deployment has one, and two workers on
+    one execution reach the same one. Giving each worker a private store would
+    make `Scheduler._ordering_floor` read an empty store and return 0 every
+    time -- so the high-water mark this module is about would be bypassed by
+    the fixture rather than exercised by it.
+    """
     return Scheduler(
         queue=queue,
         provider=_Provider(workflow),
         registry=_Registry(),
         bus=bus,
-        checkpoints=_SuspendingCheckpoints(),
+        checkpoints=checkpoints,
     )
 
 
@@ -172,14 +201,23 @@ async def _one_delivery() -> list[ExecutionEvent]:
     bus.subscribe(handler)
     workflow = _workflow()
     queue = MemoryJobQueue()
-    worker = _scheduler(queue, workflow, bus)
+    worker = _scheduler(queue, workflow, bus, _SuspendingCheckpoints())
     await worker.submit(workflow_id=workflow.id, execution_id=ExecutionId(uuid4()))
     await worker.run_one()
     return events
 
 
 async def _two_deliveries() -> list[ExecutionEvent]:
-    """Two workers on one ``execution_id``, overlapping wherever the seed says."""
+    """Two workers on one ``execution_id``, overlapping wherever the seed says.
+
+    Both reach one store, as they would in a deployment. That the two streams
+    still both number from 1 is not the fixture bypassing the floor: the second
+    worker claims before the first has written anything it was still allowed to
+    write, so the floor it reads is legitimately 0. Which of them may write at
+    all is the lease's decision, not the number's -- `_save_checkpoint` skips a
+    worker that no longer `owns` the job -- so this scenario also covers the
+    fence. `_redelivered` below is the case where the mark is already there.
+    """
     events: list[ExecutionEvent] = []
     bus = EventBus()
 
@@ -189,10 +227,41 @@ async def _two_deliveries() -> list[ExecutionEvent]:
     bus.subscribe(handler)
     workflow = _workflow()
     queue = _ElapsedWindowQueue()
-    first = _scheduler(queue, workflow, bus)
-    second = _scheduler(queue, workflow, bus)
+    checkpoints = _SuspendingCheckpoints()
+    first = _scheduler(queue, workflow, bus, checkpoints)
+    second = _scheduler(queue, workflow, bus, checkpoints)
     await first.submit(workflow_id=workflow.id, execution_id=ExecutionId(uuid4()))
     await asyncio.gather(first.run_one(), second.run_one())
+    return events
+
+
+async def _redelivered() -> list[ExecutionEvent]:
+    """One execution delivered twice in succession, sharing one store.
+
+    At-least-once means a job that already ran can arrive again. The second
+    delivery does not resume -- it runs the workflow from the start -- so its
+    executor would renumber from 1 over ids the first delivery already used if
+    nothing stopped it. What stops it is `Scheduler._ordering_floor` reading
+    the mark the first delivery left behind, which is reachable only once a
+    completed delivery has actually written one.
+    """
+    events: list[ExecutionEvent] = []
+    bus = EventBus()
+
+    async def handler(event: ExecutionEvent) -> None:
+        events.append(event)
+
+    bus.subscribe(handler)
+    workflow = _workflow()
+    queue = MemoryJobQueue()
+    checkpoints = _SuspendingCheckpoints()
+    execution = ExecutionId(uuid4())
+    first = _scheduler(queue, workflow, bus, checkpoints)
+    await first.submit(workflow_id=workflow.id, execution_id=execution)
+    await first.run_one()
+    second = _scheduler(queue, workflow, bus, checkpoints)
+    await second.submit(workflow_id=workflow.id, execution_id=execution)
+    await second.run_one()
     return events
 
 
@@ -274,7 +343,17 @@ def test_a_seed_replays_its_interleaving_exactly(seed: int) -> None:
 
 
 def test_ordering_ids_are_dense_within_one_delivery_under_every_schedule() -> None:
-    """§9's guarantee, over generated schedules rather than chosen instants."""
+    """§9's guarantee for a single publisher, over generated schedules.
+
+    Honest about what this costs and buys: one executor holds
+    `WorkflowExecutor._publish_lock` across the increment, the durable write
+    and the subscriber dispatch, so density here is serialised by that lock and
+    no schedule can break it. Running 48 seeds therefore asserts nothing that
+    one seed would not. It is kept as the guard on that lock -- narrowing its
+    critical section, or dropping it for a finer one, would show up here and
+    nowhere else in this suite -- and as the control for the two-publisher case
+    below, where the lock is per-executor and stops being sufficient.
+    """
     for seed in SEEDS:
         events = run_seeded(seed, _one_delivery())
         assert len(_by_delivery(events)) == 1, f"seed {seed}: one claim must be one publisher"
@@ -311,3 +390,33 @@ def test_ordering_ids_repeat_across_deliveries() -> None:
         "ids, so this scenario is not exercising the duplicate-publisher case "
         "the guarantee is scoped against"
     )
+
+
+def test_a_redelivered_run_numbers_above_the_marks_already_recorded() -> None:
+    """§9's "ordering ids never regress", which needs a mark to already exist.
+
+    The overlap case above cannot reach this: both workers are numbering from
+    the same empty store. Here the first delivery finishes and leaves its mark,
+    so the second reads a real floor and must start above it -- the one place
+    in this suite where `Scheduler._ordering_floor` decides the answer, and
+    unlike the density checks it is not held up by any lock.
+
+    A regression that dropped the floor read is not subtle here: the second
+    delivery would restart at 1 and collide with every id the first recorded.
+    """
+    for seed in SEEDS:
+        events = run_seeded(seed, _redelivered())
+        grouped = _by_delivery(events)
+        assert len(grouped) == 2, (
+            f"seed {seed}: the redelivery is invisible in the stream, so "
+            "nothing below is being tested"
+        )
+        _assert_dense_within_each_delivery(events, seed)
+
+        earlier, later = grouped.values()
+        assert min(later) > max(earlier), (
+            f"seed {seed}: the redelivered run numbered from {min(later)}, at "
+            f"or below the {max(earlier)} the first delivery had already "
+            f"recorded, so ordering ids regressed across deliveries; re-run "
+            f"with ShuffledLoop({seed}) to replay it"
+        )
