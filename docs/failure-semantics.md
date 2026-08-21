@@ -7,6 +7,30 @@
 A workflow engine is defined by its failure behaviour more than its success
 path. This document is the contract.
 
+## The guarantee, in one sentence
+
+> FlowOS delivers each **job** **at-least-once**, ordered **per
+> `delivery_id`**, deduplicated by **`<execution_id>[#<iteration>]:<node_id>`**
+> at **the external service each node calls**, visible to readers as
+> **read-your-writes** on the `executions` row, and on ambiguity reports
+> **`UNKNOWN`** rather than guessing.
+
+Every slot is narrower than the words make it sound, and the narrowness is the
+contract:
+
+* **Ordered per `delivery_id`, not per `execution_id`.** Duplicate delivery
+  puts two live publishers on one execution, each numbering from its own
+  counter, so ordering ids repeat across them and read in arrival order they
+  go backwards (§9).
+* **The dedup boundary is outside FlowOS.** FlowOS supplies the key and
+  guarantees its shape; the service the node calls is what has to honour it,
+  and FlowOS cannot verify that it does (§5, §10).
+* **At-least-once is inherited from Redis, not supplied by FlowOS.** The floor
+  holds exactly as far as the store beneath it has been configured to hold it
+  (§9).
+* **Read-your-writes assumes one primary and no read replicas.** Adding a
+  replica behind that read path silently downgrades this slot to eventual.
+
 ---
 
 ## 1. The distinction that matters
