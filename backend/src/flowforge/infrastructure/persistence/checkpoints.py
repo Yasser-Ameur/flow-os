@@ -188,11 +188,21 @@ def _refuse_incompatible(
 
     ``workflow_snapshot`` is checked only here. It is a ``json`` column, and
     PostgreSQL gives that type no equality operator, so unlike the other three
-    this bound cannot be re-stated as part of the write. It rides on the
-    version guard: two deliveries carrying different snapshots of one execution
-    carry different ``workflow_version`` values, and that is refused at write
-    time. A snapshot that changed underneath a version that did not is an
-    upstream integrity problem this store cannot see.
+    this bound cannot be re-stated as part of the write. Against a row that
+    already carries a snapshot that is enough, because a differing one is
+    refused before any write is attempted. Against a row whose snapshot is
+    still unset it is not: two workers that both read it unset both fill it in,
+    the write's predicate says nothing about the column, and the second one's
+    content replaces the first's without an error. The column is immutable
+    under one writer and last-write-wins under two.
+
+    Closing that with an ``IS NULL`` predicate would refuse the ordinary case
+    along with it -- two deliveries carrying the *same* snapshot would have the
+    loser's write matched by nothing and reported as an ordering failure it is
+    not. It is left open instead, because two snapshots of one execution at one
+    ``workflow_version`` already disagree upstream, which is a problem this
+    store cannot see. Both halves are pinned by
+    ``tests/infrastructure/test_checkpoint_concurrency.py``.
     """
     execution_id = checkpoint.state.execution_id
     if row.workflow_id != checkpoint.state.workflow_id:
