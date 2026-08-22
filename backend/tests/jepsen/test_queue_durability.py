@@ -175,10 +175,22 @@ async def _crash_once_accepted(
 
 
 async def _drain(queue: ArqJobQueue) -> set[str]:
-    """Claim everything the queue still has, and report which jobs those were."""
+    """Claim everything the queue still has, and report which jobs those were.
+
+    Every claim is acknowledged, which is what a worker draining a queue does
+    and is also the only thing keeping this loop honest. ``claim`` scans the
+    first ``CLAIM_BATCH`` jobs whose visibility window has opened and skips
+    those already in progress, and claiming does not move a job's score -- an
+    unacknowledged claim stays a candidate. Leave them there and the scan
+    eventually returns nothing but in-progress jobs, ``claim`` answers ``None``
+    with the queue still full, and the remainder is reported as data loss.
+    Measured against a real server: 120 enqueued, 100 drained, 20 jobs that
+    were never lost at all.
+    """
     delivered: set[str] = set()
     while (job := await queue.claim(visibility_seconds=600)) is not None:
         delivered.add(job.job_id)
+        await queue.ack(job)
     return delivered
 
 
