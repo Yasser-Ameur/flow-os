@@ -51,16 +51,24 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.integration, requires_redis()]
 
-#: Enough clients that the kill lands between some client's request and its
-#: reply, which is the case that produces an indeterminate operation.
+#: Concurrent clients. Concurrency is what lets the kill land between a
+#: client's request and its reply, and on the durable test it does: an fsync
+#: per enqueue stretches the workload past the fault, and 7 to 36 of the 80
+#: operations came back indeterminate across four measured runs. It does not
+#: happen on the loss test, where 80 unsynced enqueues finish in about a tenth
+#: of a second while issuing the kill takes the better part of one -- there the
+#: fault lands after the last acknowledgement, which is all that test needs.
 CLIENTS = 8
 
 #: Jobs per client. The whole workload finishes inside a minute, which is below
 #: every snapshot point in the stock configuration -- that is the point.
 PER_CLIENT = 10
 
-#: Kill once this many enqueues have been acknowledged, so the fault lands in
-#: the middle of the workload rather than after a duration somebody guessed.
+#: Kill once this many enqueues have been acknowledged, tying the fault to the
+#: workload's progress rather than to a duration somebody guessed. It bounds
+#: when the kill is *issued*, not when the signal lands: the crash goes out
+#: through a subprocess, so how much of the workload is still in flight by then
+#: is a property of the store's write latency and not of this number.
 KILL_AFTER = 20
 
 #: The outside bound on a run, from the first enqueue to the kill -- the minute
