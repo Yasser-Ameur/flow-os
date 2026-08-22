@@ -20,18 +20,63 @@ from typing import TYPE_CHECKING
 from flowforge.domain.errors import InvalidTransitionError
 
 if TYPE_CHECKING:
+    from collections.abc import ItemsView, Iterator, KeysView, ValuesView
+
     from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 
 
 _SNAPSHOT_SCALARS = (str, int, float, bool)
 
 
+class _FrozenSnapshot(Mapping[str, object]):
+    """Workflow identity data that :func:`_freeze_snapshot` has already walked.
+
+    The type is the receipt. Only :func:`_freeze_snapshot` builds one, and only
+    around values it has just frozen, so meeting one again means there is
+    nothing left to do. Recognising that is the point of the type existing:
+    ``dataclasses.replace`` re-runs ``__post_init__``, an execution replaces
+    its state once per emitted event, and re-deriving an identical tree every
+    time made a run cost time quadratic in the size of the workflow it ran.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: dict[str, object]) -> None:
+        self._data = MappingProxyType(data)
+
+    def __getitem__(self, key: str) -> object:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    # Delegated rather than inherited: the JSON projections walk the whole
+    # snapshot every time one is written, and the ``Mapping`` defaults would
+    # route each of those reads back through ``__getitem__`` one key at a time.
+    def keys(self) -> KeysView[str]:
+        return self._data.keys()
+
+    def items(self) -> ItemsView[str, object]:
+        return self._data.items()
+
+    def values(self) -> ValuesView[object]:
+        return self._data.values()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({dict(self._data)!r})"
+
+
 def _freeze_snapshot(value: object) -> object:
     """Return an immutable, JSON-safe copy of workflow identity data."""
     if value is None or isinstance(value, _SNAPSHOT_SCALARS):
         return value
+    if isinstance(value, _FrozenSnapshot):
+        return value
     if isinstance(value, Mapping):
-        return MappingProxyType({str(key): _freeze_snapshot(item) for key, item in value.items()})
+        return _FrozenSnapshot({str(key): _freeze_snapshot(item) for key, item in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(_freeze_snapshot(item) for item in value)
     return str(value)

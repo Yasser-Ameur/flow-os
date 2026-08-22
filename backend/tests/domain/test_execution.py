@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -277,6 +278,25 @@ def test_workflow_snapshot_is_recursively_immutable_and_detached() -> None:
     assert nodes[0]["config"]["nested"]["items"] == (1, 2)
     with pytest.raises(TypeError):
         nodes[0]["config"]["new"] = True  # type: ignore[index]
+
+
+def test_replacing_a_state_reuses_the_snapshot_it_already_froze() -> None:
+    """A run replaces its state once per emitted event, and ``replace`` re-runs
+    ``__post_init__``. Freezing an already-frozen snapshot returns something
+    equal either way, so equality cannot tell whether the work was skipped --
+    identity is what says the tree was reused rather than rebuilt.
+    """
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        workflow_snapshot={"nodes": [{"config": {"nested": {"items": [1, 2]}}}]},
+        status=ExecutionStatus.RUNNING,
+        started_at=_at(),
+    )
+
+    moved = replace(state, schedule_sequence=state.schedule_sequence + 1)
+
+    assert moved.workflow_snapshot is state.workflow_snapshot
 
 
 def test_execution_state_rejects_negative_schedule_sequence() -> None:
