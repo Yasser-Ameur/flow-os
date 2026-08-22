@@ -65,13 +65,26 @@ _EXECUTION = ExecutionId(uuid4())
 _WORKFLOW = WorkflowId(uuid4())
 
 
-def _checkpoint(*, schedule_sequence: int) -> ExecutionCheckpoint:
+def _checkpoint(
+    *,
+    schedule_sequence: int,
+    workflow_version: int = 1,
+    workflow_snapshot: dict[str, object] | None = None,
+) -> ExecutionCheckpoint:
+    """A checkpoint for the shared execution.
+
+    ``workflow_snapshot`` defaults to the historical definition every ordering
+    test carries; passing an empty mapping instead is how a row with the column
+    unset is produced, which is the state the fill-in race needs.
+    """
     node = NodeExecution(NodeId("a")).start(1).finish(NodeStatus.SUCCEEDED)
     state = ExecutionState(
         execution_id=_EXECUTION,
         workflow_id=_WORKFLOW,
-        workflow_version=1,
-        workflow_snapshot={"name": "historical", "version": 1},
+        workflow_version=workflow_version,
+        workflow_snapshot=(
+            {"name": "historical", "version": 1} if workflow_snapshot is None else workflow_snapshot
+        ),
         schedule_sequence=schedule_sequence,
         status=ExecutionStatus.RUNNING,
         started_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -79,7 +92,7 @@ def _checkpoint(*, schedule_sequence: int) -> ExecutionCheckpoint:
     )
     return ExecutionCheckpoint(
         schema_version=CHECKPOINT_SCHEMA_VERSION,
-        workflow_version=1,
+        workflow_version=workflow_version,
         state=state,
     )
 
@@ -339,6 +352,116 @@ async def test_a_first_write_with_no_race_still_inserts(file_engine: AsyncEngine
     await SqlCheckpointStore(factory).save(_checkpoint(schedule_sequence=2))
 
     assert await _stored(factory) == (2, 2)
+
+
+# --------------------------------------------------------------------------
+# The other thing the row carries: which workflow this execution belongs to.
+# --------------------------------------------------------------------------
+
+
+async def _stored_identity(
+    factory: Callable[[], Any],
+) -> tuple[int | None, dict[str, object] | None]:
+    """Return the row's workflow version and snapshot, as stored."""
+    async with factory() as session:
+        row = await session.get(ExecutionRow, _EXECUTION)
+        assert row is not None
+        return row.workflow_version, row.workflow_snapshot
+
+
+async def _seed_versionless_row(factory: Callable[[], Any]) -> None:
+    """A row whose workflow version was never filled in.
+
+    Written directly rather than through the store, because the store has no
+    way to produce one: every checkpoint carries a version. Rows like this are
+    what the ``IS NULL`` half of the write's version predicate exists for.
+    """
+    async with factory() as session:
+        session.add(
+            ExecutionRow(
+                execution_id=_EXECUTION,
+                workflow_id=_WORKFLOW,
+                workflow_version=None,
+                workflow_snapshot=None,
+                schedule_sequence=0,
+                status=ExecutionStatus.RUNNING.value,
+                started_at=datetime(2026, 1, 1, tzinfo=UTC),
+                finished_at=None,
+                checkpoint=None,
+            )
+        )
+        await session.commit()
+
+
+async def _race_the_update(
+    factory: Callable[[], Any],
+    *,
+    held: ExecutionCheckpoint,
+    overtaking: ExecutionCheckpoint,
+    seed: ExecutionCheckpoint | None = None,
+) -> BaseException | None:
+    """Hold one checkpoint writer before its write; let another land underneath.
+
+    The held worker carries the *higher* sequence in both callers below. That
+    is deliberate: a held worker that is behind on the ordering mark is refused
+    by the sequence predicate, which would answer a question neither of these
+    tests is asking.
+    """
+    if seed is not None:
+        await SqlCheckpointStore(factory).save(seed)  # type: ignore[arg-type]
+    gated_factory = _GatedFactory(factory)  # type: ignore[arg-type]
+    gated_factory.gate = asyncio.Event()
+    gated_factory.reached = asyncio.Event()
+    reached, gate = gated_factory.reached, gated_factory.gate
+    assert reached is not None
+    assert gate is not None
+
+    worker = asyncio.create_task(
+        SqlCheckpointStore(gated_factory).save(held)  # type: ignore[arg-type]
+    )
+    await asyncio.wait_for(reached.wait(), timeout=5)
+    await SqlCheckpointStore(factory).save(overtaking)  # type: ignore[arg-type]
+    gate.set()
+    try:
+        await asyncio.wait_for(worker, timeout=5)
+    except Exception as raised:
+        return raised
+    return None
+
+
+async def test_two_versions_cannot_both_fill_in_one_versionless_row(
+    file_engine: AsyncEngine,
+) -> None:
+    """The ``IS NULL`` half of the version predicate, under the race it is for.
+
+    ``DEFAULT_DATABASE_URL`` is SQLite, so this file's engine is what an
+    out-of-the-box deployment actually runs on, and nothing here had ever put
+    two different workflow versions on one row -- every other checkpoint in
+    this suite is version 1, which cannot tell a guard that works from one that
+    is never consulted.
+
+    Both workers read a row whose version is unset, so both decide to fill it
+    in. Only one may: the version is the row's statement of which workflow
+    definition the execution ran, and a resumed run reads it to decide what to
+    resume into.
+    """
+    factory = create_session_factory(file_engine)
+    await _seed_versionless_row(factory)
+
+    raised = await _race_the_update(
+        factory,
+        held=_checkpoint(schedule_sequence=3, workflow_version=2),
+        overtaking=_checkpoint(schedule_sequence=2, workflow_version=1),
+    )
+
+    assert isinstance(raised, ValueError), (
+        f"a second workflow version filled in a row that already had one, "
+        f"surfacing {raised!r}; the execution now claims a definition it "
+        "never ran"
+    )
+    assert "version is immutable" in str(raised)
+    version, _ = await _stored_identity(factory)
+    assert version == 1, f"the row settled on version {version}, not the one that landed first"
 
 
 # --------------------------------------------------------------------------
