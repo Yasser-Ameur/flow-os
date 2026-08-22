@@ -464,6 +464,63 @@ async def test_two_versions_cannot_both_fill_in_one_versionless_row(
     assert version == 1, f"the row settled on version {version}, not the one that landed first"
 
 
+async def test_a_second_snapshot_is_refused_when_nothing_races(
+    file_engine: AsyncEngine,
+) -> None:
+    """The single-writer control for the test below, which is its whole point."""
+    factory = create_session_factory(file_engine)
+    store = SqlCheckpointStore(factory)
+
+    await store.save(_checkpoint(schedule_sequence=1, workflow_snapshot={}))
+    await store.save(_checkpoint(schedule_sequence=2, workflow_snapshot={"name": "first"}))
+    with pytest.raises(ValueError, match="snapshot is immutable"):
+        await store.save(_checkpoint(schedule_sequence=3, workflow_snapshot={"name": "second"}))
+
+    _, snapshot = await _stored_identity(factory)
+    assert snapshot == {"name": "first"}
+
+
+async def test_two_workers_filling_one_unset_snapshot_keep_only_the_last(
+    file_engine: AsyncEngine,
+) -> None:
+    """The bound that is not part of the write, and what that costs.
+
+    ``workflow_snapshot`` is a ``json`` column and PostgreSQL gives that type
+    no equality operator, so alone among the row's identity columns this one
+    cannot be re-stated as the UPDATE's own predicate. It is compared against
+    the row as it was *read*. Two workers that both read it unset therefore
+    both decide to fill it in, both pass a predicate that says nothing about
+    the column, and the second one's content replaces the first's in silence.
+
+    The test above is the control: run sequentially, that same pair is refused.
+    This is a guard that holds for one writer and not for two, on a column
+    whose own refusal calls it immutable.
+
+    Asserting the overwrite rather than working around it is deliberate. It is
+    the evidence behind the qualification in ``_refuse_incompatible``'s
+    docstring, and the day this fill-in becomes atomic this test is what says
+    that docstring has to change with it.
+    """
+    factory = create_session_factory(file_engine)
+
+    raised = await _race_the_update(
+        factory,
+        seed=_checkpoint(schedule_sequence=1, workflow_snapshot={}),
+        held=_checkpoint(schedule_sequence=3, workflow_snapshot={"name": "held"}),
+        overtaking=_checkpoint(schedule_sequence=2, workflow_snapshot={"name": "overtaking"}),
+    )
+
+    assert raised is None, (
+        f"the concurrent fill-in was refused ({raised!r}); if this bound is now "
+        "enforced at write time, _refuse_incompatible's docstring says it is not"
+    )
+    _, snapshot = await _stored_identity(factory)
+    assert snapshot == {"name": "held"}, (
+        f"the row kept {snapshot!r}; this test no longer demonstrates the "
+        "silent overwrite its docstring and the store's own describe"
+    )
+
+
 # --------------------------------------------------------------------------
 # The other writer of the same row: execution snapshots.
 # --------------------------------------------------------------------------
