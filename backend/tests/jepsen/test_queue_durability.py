@@ -118,6 +118,12 @@ async def durable_redis(redis_url: str) -> AsyncIterator[None]:
         yield
     finally:
         await client.aclose()
+        # Wait before restoring rather than after. If the crash raised before
+        # the injector waited for the server, this teardown reaches a dead one,
+        # its own restore raises, and ``appendonly yes`` stays in the file the
+        # server reads on the way back up -- after which the loss test skips,
+        # silently, on this machine forever.
+        await wait_for_redis(redis_url)
         restore: Redis = Redis.from_url(redis_url)
         try:
             for name, value in before.items():
