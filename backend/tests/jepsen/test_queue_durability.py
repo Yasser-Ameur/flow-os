@@ -63,6 +63,13 @@ PER_CLIENT = 10
 #: the middle of the workload rather than after a duration somebody guessed.
 KILL_AFTER = 20
 
+#: The outside bound on a run, from the first enqueue to the kill -- the minute
+#: the jobs-per-client note above is counting on. A save point that could fire
+#: inside that window would persist the very writes the loss test needs the
+#: server to be holding in memory alone, so that test declines rather than
+#: assert a loss the configuration may have prevented.
+RUN_SECONDS = 60
+
 #: The process id reserved for the fault injector in the recorded history.
 NEMESIS = -1
 
@@ -174,6 +181,22 @@ async def _crash_once_accepted(
     history.log(NEMESIS, "recovered", nemesis.unit)
 
 
+def _snapshots_within(save: str, seconds: int, writes: int) -> list[tuple[int, int]]:
+    """Return the save points that could fire during a run of this size.
+
+    ``save`` arrives in Redis's own format: alternating seconds and change
+    counts. A point fires only when both are reached, so one asking for more
+    writes than the workload makes, or more time than the workload takes,
+    cannot be what decided the outcome.
+    """
+    numbers = [int(value) for value in save.split()]
+    return [
+        (after, changes)
+        for after, changes in zip(numbers[::2], numbers[1::2], strict=True)
+        if after <= seconds and changes <= writes
+    ]
+
+
 async def _drain(queue: ArqJobQueue) -> set[str]:
     """Claim everything the queue still has, and report which jobs those were.
 
@@ -270,6 +293,12 @@ async def test_at_least_once_is_only_as_durable_as_the_store_beneath_it(
         await client.aclose()
     if persistence["aof_enabled"] == 1:
         pytest.skip("this Redis has an append-only file; the durable case covers it")
+    snapshotting = _snapshots_within(save_points, RUN_SECONDS, CLIENTS * PER_CLIENT)
+    if snapshotting:
+        pytest.skip(
+            f"this Redis snapshots inside the run window ({snapshotting}); the "
+            "loss this test asserts is the one such a snapshot prevents"
+        )
 
     history, accepted, delivered = await _run_workload(queue, redis_nemesis, redis_url)
 
