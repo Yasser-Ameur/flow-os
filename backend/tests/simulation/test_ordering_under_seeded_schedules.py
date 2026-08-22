@@ -139,9 +139,17 @@ class _SuspendingCheckpoints:
         await asyncio.sleep(0)
         await self._inner.save(checkpoint)
 
+    async def mark_sequence(self, checkpoint: ExecutionCheckpoint) -> None:
+        await asyncio.sleep(0)
+        await self._inner.mark_sequence(checkpoint)
+
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
         await asyncio.sleep(0)
         return await self._inner.get(execution_id)
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        await asyncio.sleep(0)
+        return await self._inner.ordering_floor(execution_id)
 
 
 class _ElapsedWindowQueue(MemoryJobQueue):

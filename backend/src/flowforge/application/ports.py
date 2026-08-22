@@ -267,10 +267,32 @@ class CheckpointStore(Protocol):
     unsupported envelopes surface as
     :class:`~flowforge.domain.checkpoint.CheckpointError` so callers can fail
     safely instead of partially restoring state.
+
+    The ordering mark is a second, far smaller fact about an execution, and it
+    moves far more often than the frontier does: once per published event
+    against once per batch. ``mark_sequence`` and ``ordering_floor`` are the
+    pair that writes and reads it on its own. They belong to the port rather
+    than to an adapter's discretion because the read has to see what the write
+    left -- a store answering ``ordering_floor`` out of the envelope would
+    report the last *frontier* after a crash, and the job redelivered from
+    there would renumber over ids already emitted.
     """
 
     async def save(self, checkpoint: ExecutionCheckpoint) -> None:
         """Persist *checkpoint* as the latest checkpoint of its execution."""
+        ...
+
+    async def mark_sequence(self, checkpoint: ExecutionCheckpoint) -> None:
+        """Record the checkpoint's ordering mark, leaving the envelope alone.
+
+        The mark only moves forward, and an execution still runs one workflow
+        at one version, so those bounds hold here as they do for ``save``. An
+        execution with nothing stored yet is stored in full instead: the mark
+        has nowhere to live until the execution does.
+
+        Raises:
+            ValueError: On the same terms as ``save``.
+        """
         ...
 
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
@@ -278,6 +300,17 @@ class CheckpointStore(Protocol):
 
         Raises:
             KeyError: If no checkpoint exists for the id.
+        """
+        ...
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        """Return the highest ordering mark recorded for an execution.
+
+        Zero when the store holds nothing for the id: an execution that has
+        emitted nothing bounds nothing. Unlike ``get`` this never reports a
+        malformed envelope, because it does not read one -- a run that merely
+        restarts should not be blocked from starting by an envelope only a
+        resume needs to understand.
         """
         ...
 

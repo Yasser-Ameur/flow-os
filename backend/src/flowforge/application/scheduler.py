@@ -289,13 +289,20 @@ class Scheduler:
             delivery_id=delivery_id,
         )
         checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
+        sequence_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         if self._checkpoints is not None:
             payload = dict(resume_inputs) if resume_state is not None else dict(job.payload)
 
             async def save_progress(state: ExecutionState) -> None:
                 await self._save_checkpoint(job, state, workflow.version, payload)
 
+            async def mark_progress(state: ExecutionState) -> None:
+                await self._save_checkpoint(
+                    job, state, workflow.version, payload, ordering_only=True
+                )
+
             checkpoint_hook = save_progress
+            sequence_hook = mark_progress
         run = _ActiveRun(executor=executor, job=job)
         self._active[execution_id] = run
         try:
@@ -304,7 +311,7 @@ class Scheduler:
                 inputs=dict(resume_inputs) if resume_state is not None else dict(job.payload),
                 resume_from=resume_state,
                 on_checkpoint=checkpoint_hook,
-                on_sequence_checkpoint=checkpoint_hook,
+                on_sequence_checkpoint=sequence_hook,
                 sequence_floor=await self._ordering_floor(execution_id),
             )
         finally:
@@ -338,18 +345,19 @@ class Scheduler:
         as a high-water mark, refuse the first write. Reading what is already
         recorded lets the new owner number above it instead.
 
-        An unreadable checkpoint envelope is not this method's problem: a
-        resume has already refused it by the time this runs, and a job that
-        merely restarts should not be blocked from starting by one.
+        The mark is read as the mark and not out of the last checkpoint
+        envelope, because the two are no longer written together: events move
+        the mark on their own, so an envelope is only ever as current as the
+        last completed batch. Reading it there would put the floor at the last
+        frontier after a crash and let the new owner renumber over everything
+        emitted since -- which is the failure the mark exists to prevent.
         """
         floor = 0
         if self._executions is not None:
             with contextlib.suppress(KeyError):
                 floor = max(floor, (await self._executions.get(execution_id)).schedule_sequence)
         if self._checkpoints is not None:
-            with contextlib.suppress(KeyError, CheckpointError):
-                stored = await self._checkpoints.get(execution_id)
-                floor = max(floor, stored.state.schedule_sequence)
+            floor = max(floor, await self._checkpoints.ordering_floor(execution_id))
         return floor
 
     async def _save_checkpoint(
@@ -358,6 +366,8 @@ class Scheduler:
         state: ExecutionState,
         workflow_version: int,
         inputs: Mapping[str, object],
+        *,
+        ordering_only: bool = False,
     ) -> None:
         """Persist the current execution frontier for resume, if wired.
 
@@ -378,19 +388,28 @@ class Scheduler:
         silent here on purpose: the same discovery is reported once, as
         ``job.lease_lost``, when the run finishes and its acknowledgment is
         refused.
+
+        ``ordering_only`` writes just the ordering mark. That write happens
+        once per published event, where the frontier has not moved and only
+        the mark has, so folding it into a full envelope write made every
+        event pay to re-serialize a state identical to the stored one. The
+        claim it makes is the same claim, and so is the check that this worker
+        is still entitled to make it.
         """
         if self._checkpoints is None:
             return
         if not await self._queue.owns(job):
             return
-        await self._checkpoints.save(
-            ExecutionCheckpoint(
-                schema_version=CHECKPOINT_SCHEMA_VERSION,
-                workflow_version=workflow_version,
-                state=state,
-                inputs=inputs,
-            )
+        checkpoint = ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            workflow_version=workflow_version,
+            state=state,
+            inputs=inputs,
         )
+        if ordering_only:
+            await self._checkpoints.mark_sequence(checkpoint)
+            return
+        await self._checkpoints.save(checkpoint)
 
     async def _load_resume_state(
         self, job: Job, workflow: Workflow

@@ -311,6 +311,10 @@ class InMemoryCheckpointStore:
 
     def __init__(self) -> None:
         self._checkpoints: dict[ExecutionId, ExecutionCheckpoint] = {}
+        # The mark is kept beside the envelope rather than read out of it, for
+        # the same reason the SQL store keeps it in its own column: a mark
+        # written on its own has to be visible to the next read of it.
+        self._marks: dict[ExecutionId, int] = {}
 
     async def save(self, checkpoint: ExecutionCheckpoint) -> None:
         """Upsert ``checkpoint`` under its execution id.
@@ -338,12 +342,48 @@ class InMemoryCheckpointStore:
                 and previous.workflow_snapshot != state.workflow_snapshot
             ):
                 raise ValueError(f"execution {state.execution_id} workflow snapshot is immutable")
-            if state.schedule_sequence < previous.schedule_sequence:
-                raise ValueError(
-                    f"execution {state.execution_id} schedule_sequence cannot move backwards"
-                )
+        if state.schedule_sequence < self._marks.get(state.execution_id, 0):
+            raise ValueError(
+                f"execution {state.execution_id} schedule_sequence cannot move backwards"
+            )
         self._checkpoints[state.execution_id] = checkpoint
+        self._marks[state.execution_id] = state.schedule_sequence
+
+    async def mark_sequence(self, checkpoint: ExecutionCheckpoint) -> None:
+        """Record the ordering mark, leaving the stored envelope alone.
+
+        Raises:
+            ValueError: If the checkpoint rewrites the execution's workflow
+                identity or version, or moves its ordering mark backwards.
+        """
+        state = checkpoint.state
+        existing = self._checkpoints.get(state.execution_id)
+        if existing is None:
+            await self.save(checkpoint)
+            return
+        previous = existing.state
+        if previous.workflow_id != state.workflow_id:
+            raise ValueError(f"execution {state.execution_id} workflow identity is immutable")
+        if (
+            previous.workflow_version is not None
+            and state.workflow_version is not None
+            and previous.workflow_version != state.workflow_version
+        ):
+            raise ValueError(f"execution {state.execution_id} workflow version is immutable")
+        # The snapshot bound is deliberately not checked here. The SQL store
+        # enforces it by reading the row first, and the whole point of a mark
+        # is that it does not read the row; stating it here would make this
+        # store refuse a write its counterpart accepts.
+        if state.schedule_sequence < self._marks.get(state.execution_id, 0):
+            raise ValueError(
+                f"execution {state.execution_id} schedule_sequence cannot move backwards"
+            )
+        self._marks[state.execution_id] = state.schedule_sequence
 
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
         """Return the checkpoint for ``execution_id``, or raise ``KeyError``."""
         return self._checkpoints[execution_id]
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        """Return the ordering mark recorded for ``execution_id``, or zero."""
+        return self._marks.get(execution_id, 0)

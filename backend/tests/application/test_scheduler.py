@@ -596,11 +596,13 @@ async def test_repeated_resume_never_reuses_schedule_sequence() -> None:
             await scheduler.run_one()
 
     await run_until_crash("b", resume=False)
-    first_high_watermark = (await checkpoints.get(execution_id)).state.schedule_sequence
+    # The mark, not the envelope: a crash lands between batches, so the last
+    # stored frontier is by definition older than the last event emitted.
+    first_high_watermark = await checkpoints.ordering_floor(execution_id)
     assert first_high_watermark == sequences[-1]
 
     await run_until_crash("c", resume=True)
-    second_high_watermark = (await checkpoints.get(execution_id)).state.schedule_sequence
+    second_high_watermark = await checkpoints.ordering_floor(execution_id)
     assert second_high_watermark == sequences[-1]
     assert second_high_watermark > first_high_watermark
 

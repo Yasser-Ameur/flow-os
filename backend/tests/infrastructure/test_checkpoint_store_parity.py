@@ -155,3 +155,76 @@ async def test_the_recorded_definition_is_immutable(store: CheckpointStore) -> N
         await store.save(
             _checkpoint(schedule_sequence=2, workflow_snapshot={"name": "edited", "version": 1})
         )
+
+
+async def test_the_ordering_floor_of_an_unknown_execution_is_zero(store: CheckpointStore) -> None:
+    """Nothing emitted bounds nothing, and saying so must not need an envelope."""
+    assert await store.ordering_floor(ExecutionId(uuid4())) == 0
+
+
+async def test_a_mark_moves_the_floor_without_moving_the_envelope(
+    store: CheckpointStore,
+) -> None:
+    """The split the ordering contract now rests on.
+
+    Events move the mark between batches; only a batch writes a frontier. A
+    store that folded the two together would answer ``ordering_floor`` with
+    the last frontier, and the worker that took over after a crash would
+    renumber over every id emitted since.
+    """
+    await store.save(_checkpoint(schedule_sequence=3))
+
+    await store.mark_sequence(_checkpoint(schedule_sequence=9))
+
+    assert await store.ordering_floor(_EXECUTION) == 9
+    assert (await store.get(_EXECUTION)).state.schedule_sequence == 3
+
+
+async def test_a_mark_on_an_unknown_execution_stores_it_whole(store: CheckpointStore) -> None:
+    """The first event of a run is published before any frontier exists.
+
+    A mark with nowhere to live has to make somewhere, or the run's opening
+    ordering ids would be silently unrecorded.
+    """
+    await store.mark_sequence(_checkpoint(schedule_sequence=1))
+
+    assert await store.ordering_floor(_EXECUTION) == 1
+    assert (await store.get(_EXECUTION)).state.schedule_sequence == 1
+
+
+async def test_a_mark_cannot_move_the_floor_backwards(store: CheckpointStore) -> None:
+    await store.mark_sequence(_checkpoint(schedule_sequence=7))
+
+    with pytest.raises(ValueError, match="cannot move backwards"):
+        await store.mark_sequence(_checkpoint(schedule_sequence=3))
+
+    assert await store.ordering_floor(_EXECUTION) == 7
+
+
+async def test_a_checkpoint_cannot_move_the_floor_backwards(store: CheckpointStore) -> None:
+    """A frontier is refused below a mark, not merely below another frontier.
+
+    Both hooks fire on one run, and the mark is always the further ahead of
+    the two. Bounding a save by the last stored envelope instead would let a
+    frontier land under ids the same run had already emitted.
+    """
+    await store.save(_checkpoint(schedule_sequence=2))
+    await store.mark_sequence(_checkpoint(schedule_sequence=8))
+
+    with pytest.raises(ValueError, match="cannot move backwards"):
+        await store.save(_checkpoint(schedule_sequence=5))
+
+
+async def test_a_mark_cannot_rewrite_the_workflow_an_execution_runs(
+    store: CheckpointStore,
+) -> None:
+    """Cheaper to write does not mean exempt from the bounds ``save`` enforces."""
+    await store.save(_checkpoint(schedule_sequence=1))
+
+    with pytest.raises(ValueError, match="workflow identity is immutable"):
+        await store.mark_sequence(_checkpoint(schedule_sequence=2, workflow_id=WorkflowId(uuid4())))
+
+    with pytest.raises(ValueError, match="workflow version is immutable"):
+        await store.mark_sequence(_checkpoint(schedule_sequence=2, workflow_version=2))
+
+    assert await store.ordering_floor(_EXECUTION) == 1

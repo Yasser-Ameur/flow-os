@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import or_, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from flowforge.domain.checkpoint import deserialize_checkpoint, serialize_checkpoint
@@ -159,6 +159,45 @@ class SqlCheckpointStore:
                 )
             await session.commit()
 
+    async def mark_sequence(self, checkpoint: ExecutionCheckpoint) -> None:
+        """Move the row's ordering mark without rewriting its envelope.
+
+        This runs once per published event, where the mark is the only field
+        that has changed. Every bound ``_update`` states as a predicate is
+        stated here too, so the guard is still evaluated against the row as it
+        is at write time rather than as this worker last saw it.
+
+        Matching nothing means one of two things, and a rowcount cannot tell
+        them apart: the row does not exist yet -- the first event of a run is
+        published before any frontier has been written -- or a bound refused
+        the write. ``save`` is what distinguishes them, inserting in the first
+        case and naming the bound that failed in the second, so the fallback
+        is to let it.
+        """
+        async with self._session_factory() as session:
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    update(ExecutionRow)
+                    .where(
+                        ExecutionRow.execution_id == checkpoint.state.execution_id,
+                        ExecutionRow.schedule_sequence <= checkpoint.state.schedule_sequence,
+                        ExecutionRow.workflow_id == checkpoint.state.workflow_id,
+                        or_(
+                            ExecutionRow.workflow_version.is_(None),
+                            ExecutionRow.workflow_version == checkpoint.state.workflow_version,
+                        ),
+                    )
+                    .values(schedule_sequence=checkpoint.state.schedule_sequence)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            if result.rowcount:
+                await session.commit()
+                return
+            await session.rollback()
+        await self.save(checkpoint)
+
     async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
         """Return the latest checkpoint for ``execution_id``.
 
@@ -172,6 +211,20 @@ class SqlCheckpointStore:
         if row is None or row.checkpoint is None:
             raise KeyError(f"execution {execution_id} has no checkpoint")
         return deserialize_checkpoint(cast("Mapping[str, object]", row.checkpoint))
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        """Return the ordering mark on the execution's row, or zero.
+
+        The mark has its own column, which is what lets this read skip
+        deserializing -- and skip requiring the existence of -- an envelope.
+        """
+        async with self._session_factory() as session:
+            mark = await session.scalar(
+                select(ExecutionRow.schedule_sequence).where(
+                    ExecutionRow.execution_id == execution_id
+                )
+            )
+        return mark if mark is not None else 0
 
 
 def _refuse_incompatible(
