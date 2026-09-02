@@ -319,8 +319,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # The API started below keeps running until the job ends, so the
+      # post-step cache prune finds the uv cache in use and fails the job
+      # after every test has passed. The other jobs prune as usual.
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+        with:
+          prune-cache: false
 
       - name: Set up Node
         uses: actions/setup-node@v4
