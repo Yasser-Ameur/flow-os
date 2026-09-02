@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 
-import type { CredentialSummary, NodeManifestRead } from '../../api/types'
+import type { CredentialSummary, NodeManifestRead, WorkflowSummary } from '../../api/types'
 import {
   coerceFieldValue,
   displayValue,
@@ -8,7 +8,11 @@ import {
   validateField,
   type SchemaField,
 } from '../../lib/schema'
-import { Input, Select } from '../ui'
+import { emptyWaitFormField, parseWaitForm, serializeWaitForm, WAIT_FORM_FIELD_TYPES } from '../../lib/waitForm'
+import { Button, Input, Select } from '../ui'
+
+const SUB_WORKFLOW_NODE_TYPE = 'core.workflow.call'
+const WAIT_NODE_TYPE = 'core.wait'
 
 /**
  * The `config["credential"]` convention: a node names the stored credential
@@ -21,6 +25,8 @@ interface NodeConfigFormProps {
   manifest: NodeManifestRead
   config: Record<string, unknown>
   credentials: CredentialSummary[]
+  /** Other workflows this one may call; only consulted for core.workflow.call's workflow_id field. */
+  workflows?: WorkflowSummary[]
   readOnly: boolean
   onChange: (config: Record<string, unknown>) => void
 }
@@ -35,11 +41,14 @@ export function NodeConfigForm({
   manifest,
   config,
   credentials,
+  workflows = [],
   readOnly,
   onChange,
 }: NodeConfigFormProps) {
   const schema = useMemo(() => parseConfigSchema(manifest.config_schema), [manifest.config_schema])
   const requirements = manifest.required_credentials
+  const isSubWorkflow = manifest.node_type === SUB_WORKFLOW_NODE_TYPE
+  const isWait = manifest.node_type === WAIT_NODE_TYPE
 
   function setValue(name: string, value: unknown) {
     const next = { ...config }
@@ -71,15 +80,193 @@ export function NodeConfigForm({
           onChange={(value) => setValue(CREDENTIAL_KEY, value)}
         />
       )}
-      {schema.fields.map((field) => (
-        <FieldControl
-          key={field.name}
-          field={field}
-          value={config[field.name]}
-          readOnly={readOnly}
-          onChange={(value) => setValue(field.name, value)}
-        />
+      {schema.fields.map((field) => {
+        if (isSubWorkflow && field.name === 'workflow_id') {
+          return (
+            <WorkflowIdSelect
+              key={field.name}
+              workflows={workflows}
+              value={typeof config.workflow_id === 'string' ? config.workflow_id : ''}
+              required={field.required}
+              readOnly={readOnly}
+              onChange={(value) => setValue('workflow_id', value)}
+            />
+          )
+        }
+        if (isWait && field.name === 'form') {
+          return (
+            <WaitFormFieldsEditor
+              key={field.name}
+              value={config.form}
+              readOnly={readOnly}
+              onChange={(value) => setValue('form', value)}
+            />
+          )
+        }
+        return (
+          <FieldControl
+            key={field.name}
+            field={field}
+            value={config[field.name]}
+            readOnly={readOnly}
+            onChange={(value) => setValue(field.name, value)}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
+interface WorkflowIdSelectProps {
+  workflows: WorkflowSummary[]
+  value: string
+  required: boolean
+  readOnly: boolean
+  onChange: (value: string | undefined) => void
+}
+
+/** For core.workflow.call only: workflow_id as a select of the other workflows, not a free-text id. */
+function WorkflowIdSelect({ workflows, value, required, readOnly, onChange }: WorkflowIdSelectProps) {
+  return (
+    <Select
+      label={required ? 'Workflow *' : 'Workflow'}
+      value={value}
+      disabled={readOnly}
+      onChange={(event) => onChange(event.target.value === '' ? undefined : event.target.value)}
+    >
+      <option value="">Select a workflow…</option>
+      {workflows.map((workflow) => (
+        <option key={workflow.id} value={workflow.id}>{workflow.name}</option>
       ))}
+    </Select>
+  )
+}
+
+interface WaitFormFieldsEditorProps {
+  value: unknown
+  readOnly: boolean
+  onChange: (value: Record<string, unknown> | null) => void
+}
+
+/** For core.wait only: a small fields table for `config.form`, writing the same JSON shape the raw JSON tab does. */
+function WaitFormFieldsEditor({ value, readOnly, onChange }: WaitFormFieldsEditorProps) {
+  const form = parseWaitForm(value)
+
+  if (form === null) {
+    return (
+      <div className="rounded-md border border-slate-800 bg-slate-950/40 p-3">
+        <p className="mb-2 text-xs text-slate-400">
+          No form configured — the paused run shows a bare Continue button.
+        </p>
+        <Button
+          variant="secondary"
+          disabled={readOnly}
+          onClick={() => onChange(serializeWaitForm({ title: '', fields: [] }))}
+        >
+          Add a form
+        </Button>
+      </div>
+    )
+  }
+
+  function update(next: NonNullable<typeof form> | null) {
+    onChange(next === null ? null : serializeWaitForm(next))
+  }
+
+  return (
+    <div className="rounded-md border border-slate-800 bg-slate-950/40 p-3">
+      <div className="mb-3 flex items-end justify-between gap-2">
+        <Input
+          label="Form title"
+          value={form.title}
+          disabled={readOnly}
+          onChange={(event) => update({ ...form, title: event.target.value })}
+        />
+        <Button variant="ghost" disabled={readOnly} onClick={() => update(null)}>
+          Remove form
+        </Button>
+      </div>
+      <div className="flex flex-col gap-3">
+        {form.fields.map((field, index) => (
+          <div key={index} className="rounded-md border border-slate-800 bg-slate-950/60 p-2">
+            <div className="grid grid-cols-2 gap-2">
+              <Input
+                label="Key"
+                value={field.key}
+                disabled={readOnly}
+                onChange={(event) => update({
+                  ...form,
+                  fields: form.fields.map((f, i) => (i === index ? { ...f, key: event.target.value } : f)),
+                })}
+              />
+              <Input
+                label="Label"
+                value={field.label}
+                disabled={readOnly}
+                onChange={(event) => update({
+                  ...form,
+                  fields: form.fields.map((f, i) => (i === index ? { ...f, label: event.target.value } : f)),
+                })}
+              />
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <Select
+                label="Type"
+                value={field.type}
+                disabled={readOnly}
+                onChange={(event) => update({
+                  ...form,
+                  fields: form.fields.map((f, i) => (i === index
+                    ? { ...f, type: event.target.value as (typeof WAIT_FORM_FIELD_TYPES)[number] }
+                    : f)),
+                })}
+              >
+                {WAIT_FORM_FIELD_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
+              </Select>
+              <label className="flex items-center gap-2 pb-1.5">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-900"
+                  checked={field.required}
+                  disabled={readOnly}
+                  onChange={(event) => update({
+                    ...form,
+                    fields: form.fields.map((f, i) => (i === index ? { ...f, required: event.target.checked } : f)),
+                  })}
+                />
+                <span className="text-xs font-medium text-slate-400">Required</span>
+              </label>
+            </div>
+            {field.type === 'select' && (
+              <Input
+                label="Options (comma separated)"
+                value={field.options.join(', ')}
+                disabled={readOnly}
+                onChange={(event) => update({
+                  ...form,
+                  fields: form.fields.map((f, i) => (i === index
+                    ? { ...f, options: event.target.value.split(',').map((option) => option.trim()).filter((option) => option !== '') }
+                    : f)),
+                })}
+              />
+            )}
+            <Button
+              variant="danger"
+              disabled={readOnly}
+              onClick={() => update({ ...form, fields: form.fields.filter((_, i) => i !== index) })}
+            >
+              Remove field
+            </Button>
+          </div>
+        ))}
+      </div>
+      <Button
+        variant="secondary"
+        disabled={readOnly}
+        onClick={() => update({ ...form, fields: [...form.fields, emptyWaitFormField(form.fields.length)] })}
+      >
+        Add field
+      </Button>
     </div>
   )
 }

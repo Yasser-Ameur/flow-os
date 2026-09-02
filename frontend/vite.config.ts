@@ -25,6 +25,7 @@ export default defineConfig({
       '/workflows': { target: proxyTarget, bypass: spaBypass },
       '/executions': { target: proxyTarget, bypass: spaBypass },
       '/credentials': { target: proxyTarget, bypass: spaBypass },
+      '/oauth2': proxyTarget,
       '/nodes': proxyTarget,
       '/audit': proxyTarget,
       '/webhooks': proxyTarget,

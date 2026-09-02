@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { getAvailableActions, triggerKindLabel } from './executionActions'
+import { getAvailableActions, isCancelRequested, triggerKindLabel } from './executionActions'
 
 describe('available actions by execution status', () => {
   it('A running execution can be cancelled', () => {
@@ -44,5 +44,30 @@ describe('trigger kind display mapping', () => {
   it('Renders a placeholder when the kind is absent', () => {
     expect(triggerKindLabel(null)).toBe('—')
     expect(triggerKindLabel(undefined)).toBe('—')
+  })
+
+  it('Labels a sub-workflow trigger', () => {
+    expect(triggerKindLabel('workflow')).toBe('Sub-workflow')
+  })
+})
+
+describe('cancel-requested derivation', () => {
+  it('Is true once a cancel is durably recorded on a running execution', () => {
+    expect(isCancelRequested('running', '2024-01-01T00:00:00Z')).toBe(true)
+  })
+
+  it('Is true for a still-queued execution with a cancel recorded', () => {
+    expect(isCancelRequested('queued', '2024-01-01T00:00:00Z')).toBe(true)
+  })
+
+  it('Is false once the execution reaches a terminal state', () => {
+    expect(isCancelRequested('cancelled', '2024-01-01T00:00:00Z')).toBe(false)
+    expect(isCancelRequested('succeeded', '2024-01-01T00:00:00Z')).toBe(false)
+    expect(isCancelRequested('failed', '2024-01-01T00:00:00Z')).toBe(false)
+  })
+
+  it('Is false when no cancel was recorded', () => {
+    expect(isCancelRequested('running', null)).toBe(false)
+    expect(isCancelRequested('running', undefined)).toBe(false)
   })
 })

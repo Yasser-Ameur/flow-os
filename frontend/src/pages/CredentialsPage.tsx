@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 
-import { ApiError } from '../api/client'
+import { api, ApiError } from '../api/client'
 import type { CredentialSummary } from '../api/types'
 import {
   Badge,
@@ -18,8 +19,11 @@ import {
 } from '../components/ui'
 import { Icon } from '../components/icons'
 import { CREDENTIAL_TYPES, buildCredentialPayload } from '../lib/credentialFields'
+import { parseOAuth2Query } from '../lib/oauth2Query'
 import { useAuth } from '../store/auth'
 import { useCredentials } from '../store/credentials'
+
+const OAUTH2_AUTHORIZATION_CODE = 'oauth2_authorization_code'
 
 function CreateCredentialDialog({ onClose }: { onClose: () => void }) {
   const create = useCredentials((state) => state.create)
@@ -104,22 +108,49 @@ function CreateCredentialDialog({ onClose }: { onClose: () => void }) {
 
 export function CredentialsPage() {
   const credentials = useCredentials((state) => state.credentials)
+  const connected = useCredentials((state) => state.connected)
   const loading = useCredentials((state) => state.loading)
   const error = useCredentials((state) => state.error)
   const load = useCredentials((state) => state.load)
   const remove = useCredentials((state) => state.remove)
   const hasPermission = useAuth((state) => state.hasPermission)
+  const location = useLocation()
+  const navigate = useNavigate()
   const [showCreate, setShowCreate] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<CredentialSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [query, setQuery] = useState('')
+  const [notice, setNotice] = useState<{ kind: 'connected' | 'error'; message: string } | null>(null)
+  const [connectBusyId, setConnectBusyId] = useState<string | null>(null)
 
   useEffect(() => {
     void load()
   }, [load])
 
+  useEffect(() => {
+    const result = parseOAuth2Query(location.search)
+    if (result === null) return
+    setNotice({ kind: result.kind, message: result.message })
+    void load()
+    navigate('/credentials', { replace: true })
+    // Deliberately scoped to location.search: this fires once per landing
+    // with a query parameter, and navigate() clears it immediately after.
+  }, [load, location.search, navigate])
+
   const canWrite = hasPermission('credential.write')
+
+  async function onConnect(credential: CredentialSummary) {
+    setConnectBusyId(credential.credential_id)
+    setActionError(null)
+    try {
+      const { authorization_url } = await api.oauth2Authorize(credential.credential_id)
+      window.location.assign(authorization_url)
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : 'failed to start the OAuth2 connection')
+      setConnectBusyId(null)
+    }
+  }
   const visibleCredentials = useMemo(() => {
     const normalized = query.trim().toLowerCase()
     return normalized === '' ? credentials : credentials.filter((credential) => `${credential.name} ${credential.credential_type}`.toLowerCase().includes(normalized))
@@ -156,6 +187,18 @@ export function CredentialsPage() {
         <div className="metric-item"><span className="metric-label">Storage</span><span className="metric-value">Server-side</span></div>
       </div>
 
+      {notice !== null && (
+        <div className="mb-4">
+          {notice.kind === 'error' ? (
+            <ErrorBanner message={notice.message} />
+          ) : (
+            <div className="flex items-center gap-2" role="status">
+              <Badge color="green">Connected</Badge>
+              <span className="metric-note">{notice.message}</span>
+            </div>
+          )}
+        </div>
+      )}
       {actionError !== null && (
         <div className="mb-4">
           <ErrorBanner message={actionError} />
@@ -191,14 +234,32 @@ export function CredentialsPage() {
                 <tr key={credential.credential_id} className="border-b border-slate-800/60 last:border-0">
                   <td className="px-4 py-3" data-label="Credential"><span className="table-primary">{credential.name}</span><span className="table-secondary mono">{credential.credential_id.slice(0, 8)}</span></td>
                   <td className="px-4 py-3" data-label="Type">
-                    <Badge>{credential.credential_type}</Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge>{credential.credential_type}</Badge>
+                      {credential.credential_type === OAUTH2_AUTHORIZATION_CODE && (
+                        <Badge color={connected[credential.credential_id] === true ? 'green' : 'slate'}>
+                          {connected[credential.credential_id] === true ? 'Connected' : 'Not connected'}
+                        </Badge>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-3" data-label="Actions">
-                    {canWrite && (
-                      <Button className="ml-auto" variant="danger" onClick={() => setDeleteTarget(credential)}>
-                        Delete
-                      </Button>
-                    )}
+                    <div className="flex justify-end gap-2">
+                      {credential.credential_type === OAUTH2_AUTHORIZATION_CODE && canWrite && (
+                        <Button
+                          variant="secondary"
+                          onClick={() => void onConnect(credential)}
+                          disabled={connectBusyId === credential.credential_id}
+                        >
+                          {connected[credential.credential_id] === true ? 'Reconnect' : 'Connect'}
+                        </Button>
+                      )}
+                      {canWrite && (
+                        <Button variant="danger" onClick={() => setDeleteTarget(credential)}>
+                          Delete
+                        </Button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

@@ -5,6 +5,7 @@ import type {
   CredentialSummary,
   ExecutionRead,
   NodeManifestRead,
+  OAuth2AuthorizeRead,
   OAuth2TokenRead,
   Plugin,
   RunRead,
@@ -179,8 +180,13 @@ export const api = {
       body: JSON.stringify({ payload, ...(options?.resume_from !== undefined ? { resume_from: options.resume_from } : {}) }),
     }),
 
-  listExecutions: (workflowId?: string) =>
-    request<ExecutionRead[]>(`/executions${workflowId === undefined ? '' : `?workflow_id=${encodeURIComponent(workflowId)}`}`),
+  listExecutions: (workflowId?: string, parentExecutionId?: string) => {
+    const params = new URLSearchParams()
+    if (workflowId !== undefined) params.set('workflow_id', workflowId)
+    if (parentExecutionId !== undefined) params.set('parent_execution_id', parentExecutionId)
+    const query = params.toString()
+    return request<ExecutionRead[]>(`/executions${query === '' ? '' : `?${query}`}`)
+  },
 
   getExecution: (executionId: string) => request<ExecutionRead>(`/executions/${executionId}`),
 
@@ -218,6 +224,9 @@ export const api = {
 
   deleteCredential: (credentialId: string) =>
     request<void>(`/credentials/${credentialId}`, { method: 'DELETE' }),
+
+  oauth2Authorize: (credentialId: string) =>
+    request<OAuth2AuthorizeRead>(`/credentials/${credentialId}/oauth2/authorize`, { method: 'POST' }),
 
   listNodes: () => request<NodeManifestRead[]>('/nodes'),
 

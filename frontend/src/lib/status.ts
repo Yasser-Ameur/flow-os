@@ -35,6 +35,13 @@ export function statusLabel(status: string): string {
   }
 }
 
+const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled'])
+
+/** True once an execution has reached a status it will not leave on its own. */
+export function isTerminalStatus(status: string): boolean {
+  return TERMINAL_STATUSES.has(status)
+}
+
 export function formatTimestamp(value: string | null): string {
   if (value === null) {
     return '—'

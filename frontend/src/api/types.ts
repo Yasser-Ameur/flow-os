@@ -116,6 +116,12 @@ export interface ExecutionRead {
   resume_url?: string | null
   /** UTC deadline past which the wait times out, when the waiting node set timeout_seconds. */
   resume_deadline?: string | null
+  /** GET target rendering a self-contained HTML resume form, present under the same conditions as resume_url. */
+  resume_form_url?: string | null
+  /** UTC instant a cancel was durably recorded; set even when no worker on this replica owns the run. */
+  cancel_requested_at?: string | null
+  /** The execution that started this one via a core.workflow.call node, or null/absent for a top-level run. */
+  parent_execution_id?: string | null
 }
 
 export interface RunRead {
@@ -213,6 +219,12 @@ export interface CredentialRead {
   payload: Record<string, string>
   created_at: string
   updated_at: string
+  /** Meaningful only for oauth2_authorization_code: whether the browser OAuth2 dance completed. Null for other types. */
+  connected?: boolean | null
+}
+
+export interface OAuth2AuthorizeRead {
+  authorization_url: string
 }
 
 export interface CredentialRequirementRead {

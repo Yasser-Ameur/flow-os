@@ -23,7 +23,7 @@ import { Badge, Button, Card, ErrorBanner, PageHeader, Spinner } from '../compon
 import { ResumeExecutionDialog } from '../components/executions/ResumeExecutionDialog'
 import { appendRuntimeEvent, buildRuntimeNodeSummaries, MAX_RUNTIME_EVENTS, normalizeDroppedCount, primaryRuntimeNode } from '../lib/executionRuntime'
 import type { RuntimeNodeState, RuntimeNodeSummary } from '../lib/executionRuntime'
-import { getAvailableActions } from '../lib/executionActions'
+import { getAvailableActions, isCancelRequested } from '../lib/executionActions'
 import { layoutWorkflow } from '../lib/layout'
 import { buildResumeCurl, maskResumeToken, resumeDeadlineLocal } from '../lib/resumeAccess'
 import { analyzeGraph } from '../lib/graphTopology'
@@ -113,6 +113,7 @@ export function ExecutionViewerPage() {
   const [resumeOpen, setResumeOpen] = useState(false)
   const [tokenRevealed, setTokenRevealed] = useState(false)
   const [copiedField, setCopiedField] = useState<'url' | 'token' | 'curl' | null>(null)
+  const [childExecutions, setChildExecutions] = useState<ExecutionRead[]>([])
   const logRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -150,6 +151,15 @@ export function ExecutionViewerPage() {
       }
     }
     void load()
+    return () => { cancelled = true }
+  }, [executionId])
+
+  useEffect(() => {
+    if (executionId === undefined) return
+    let cancelled = false
+    api.listExecutions(undefined, executionId)
+      .then((children) => { if (!cancelled) setChildExecutions(children) })
+      .catch(() => { if (!cancelled) setChildExecutions([]) })
     return () => { cancelled = true }
   }, [executionId])
 
@@ -351,6 +361,7 @@ export function ExecutionViewerPage() {
 
   const status = snapshot?.status ?? execution?.status ?? 'unknown'
   const availableActions = getAvailableActions(status)
+  const cancelRequested = isCancelRequested(status, execution?.cancel_requested_at)
   const terminal = ['succeeded', 'failed', 'cancelled'].includes(snapshot?.status ?? '')
   const currentError = snapshot !== null ? snapshot.error : execution?.error ?? null
   const hiddenEventCount = Math.max(0, receivedEventCount - log.length)
@@ -408,7 +419,11 @@ export function ExecutionViewerPage() {
         description={executionId === undefined ? 'Execution unavailable' : `Inspecting ${executionId.slice(0, 8)} · ${workflowSource === 'snapshot' ? 'persisted run definition' : workflowSource === 'legacy-current' ? 'legacy current-definition fallback' : 'loading definition'}`}
         actions={execution !== null && availableActions.length > 0 ? (
           <>
-            {availableActions.includes('cancel') && <Button variant="danger" onClick={() => void onCancel()} disabled={actionBusy}>Cancel</Button>}
+            {availableActions.includes('cancel') && (
+              <Button variant="danger" onClick={() => void onCancel()} disabled={actionBusy || cancelRequested}>
+                {cancelRequested ? 'Cancel requested' : 'Cancel'}
+              </Button>
+            )}
             {availableActions.includes('retry') && <Button variant="secondary" onClick={() => void onRetry()} disabled={actionBusy}>Retry from checkpoint</Button>}
             {availableActions.includes('resume') && <Button onClick={() => setResumeOpen(true)} disabled={actionBusy}>Resume</Button>}
           </>
@@ -422,10 +437,16 @@ export function ExecutionViewerPage() {
         <div className="execution-content">
           <div className="execution-identity">
             <Badge color={statusColor(status)}>{statusLabel(status)}</Badge>
+            {cancelRequested && <Badge color="amber">Cancel requested</Badge>}
             <span className="mono">{execution.execution_id}</span>
             <Link to={`/workflows/${execution.workflow_id}`} className="table-link mono">{workflow.name} · v{executionWorkflowVersion ?? workflow.version}</Link>
             <Badge color={workflowSource === 'snapshot' ? 'green' : 'amber'}>{workflowSource === 'snapshot' ? 'execution snapshot' : 'current fallback'}</Badge>
             <Badge color={connection === 'connected' && !terminal ? 'amber' : 'slate'}>{connection === 'connected' && !terminal ? 'live' : connection}</Badge>
+            {execution.parent_execution_id != null && (
+              <Link to={`/executions/${execution.parent_execution_id}`} className="table-link mono">
+                Started by {execution.parent_execution_id.slice(0, 8)}
+              </Link>
+            )}
           </div>
 
           <div className="metric-strip">
@@ -473,12 +494,31 @@ export function ExecutionViewerPage() {
                   >
                     {copiedField === 'curl' ? 'Copied' : 'Copy'}
                   </Button>
+                  {execution.resume_form_url != null && (
+                    <a href={execution.resume_form_url} target="_blank" rel="noreferrer" className="table-link">
+                      Open the form
+                    </a>
+                  )}
                 </div>
                 <p className="field-hint">
                   Resuming without a platform login presents this token in the <span className="mono">X-FlowOS-Resume-Token</span> header;
                   it is single-use and stops working the moment this run leaves paused.
                 </p>
               </div>
+            </Card>
+          )}
+
+          {childExecutions.length > 0 && (
+            <Card>
+              <div className="section-heading"><h2>Child runs</h2><Badge>{childExecutions.length}</Badge></div>
+              <ul className="flex flex-col gap-2">
+                {childExecutions.map((child) => (
+                  <li key={child.execution_id} className="flex items-center gap-2">
+                    <Badge color={statusColor(child.status)}>{statusLabel(child.status)}</Badge>
+                    <Link to={`/executions/${child.execution_id}`} className="table-link mono">{child.execution_id.slice(0, 8)}</Link>
+                  </li>
+                ))}
+              </ul>
             </Card>
           )}
 

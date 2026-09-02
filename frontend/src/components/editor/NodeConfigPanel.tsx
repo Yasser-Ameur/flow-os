@@ -1,7 +1,7 @@
 import Editor from '@monaco-editor/react'
 import { useEffect, useState } from 'react'
 
-import type { CredentialSummary, NodeManifestRead } from '../../api/types'
+import type { CredentialSummary, NodeManifestRead, WorkflowSummary } from '../../api/types'
 import { Button, ErrorBanner, Input, Select } from '../ui'
 import { NodeConfigForm } from './NodeConfigForm'
 import type { JoinPolicy, WorkflowEdgeData } from './WorkflowNode'
@@ -13,6 +13,8 @@ interface NodeConfigPanelProps {
   /** The node's manifest, when the registry knows this node type. */
   manifest?: NodeManifestRead
   credentials: CredentialSummary[]
+  /** Other workflows this one may call; forwarded to core.workflow.call's workflow_id selector. */
+  workflows?: WorkflowSummary[]
   readOnly: boolean
   inboundCount: number
   joinPolicy: JoinPolicy
@@ -38,6 +40,7 @@ export function NodeConfigPanel({
   config,
   manifest,
   credentials,
+  workflows,
   readOnly,
   inboundCount,
   joinPolicy,
@@ -156,6 +159,7 @@ export function NodeConfigPanel({
           manifest={manifest}
           config={config}
           credentials={credentials}
+          workflows={workflows}
           readOnly={readOnly}
           onChange={onConfigChange}
         />

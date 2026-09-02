@@ -69,3 +69,29 @@ describe('buildCredentialPayload', () => {
     }
   })
 })
+
+describe('oauth2_authorization_code credential type', () => {
+  const authCode = CREDENTIAL_TYPES.find((type) => type.value === 'oauth2_authorization_code')!
+
+  it('carries the "Connect after saving" hint', () => {
+    expect(authCode.hint).toBe('Connect after saving')
+  })
+
+  it('builds the payload from its authorization_url, token_url, and client fields', () => {
+    const result = buildCredentialPayload(authCode.fields, {
+      authorization_url: 'https://auth.example.com/authorize',
+      token_url: 'https://auth.example.com/token',
+      client_id: 'id123',
+      client_secret: 'sh#-secret',
+    })
+    expect(result).toEqual({
+      ok: true,
+      payload: {
+        authorization_url: 'https://auth.example.com/authorize',
+        token_url: 'https://auth.example.com/token',
+        client_id: 'id123',
+        client_secret: 'sh#-secret',
+      },
+    })
+  })
+})

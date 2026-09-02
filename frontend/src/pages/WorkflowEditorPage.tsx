@@ -203,6 +203,10 @@ function WorkflowEditor() {
   const allWorkflows = useWorkflows((state) => state.workflows)
   const loadWorkflows = useWorkflows((state) => state.load)
 
+  useEffect(() => {
+    void loadWorkflows()
+  }, [loadWorkflows])
+
   const [workflow, setWorkflow] = useState<WorkflowRead | null>(null)
   const [manifests, setManifests] = useState<NodeManifestRead[]>([])
   // Loaded so the inspector can offer a credential selector for nodes that
@@ -898,6 +902,7 @@ function WorkflowEditor() {
                   (manifest) => manifest.node_type === selectedNode.data.nodeType,
                 )}
                 credentials={credentials}
+                workflows={workflow === null ? allWorkflows : allWorkflows.filter((option) => option.id !== workflow.id)}
                 readOnly={!canWrite}
                 inboundCount={topology.inboundCount.get(selectedNode.id) ?? 0}
                 joinPolicy={selectedNode.data.joinPolicy ?? 'all'}

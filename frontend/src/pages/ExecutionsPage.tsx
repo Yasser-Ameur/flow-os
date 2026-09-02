@@ -5,7 +5,7 @@ import { api, ApiError } from '../api/client'
 import { Badge, Button, Card, EmptyState, ErrorBanner, PageHeader, Select, Spinner } from '../components/ui'
 import { ResumeExecutionDialog } from '../components/executions/ResumeExecutionDialog'
 import { Icon } from '../components/icons'
-import { getAvailableActions, triggerKindLabel } from '../lib/executionActions'
+import { getAvailableActions, isCancelRequested, triggerKindLabel } from '../lib/executionActions'
 import { formatTimestamp, statusColor, statusLabel } from '../lib/status'
 import { useExecutions } from '../store/executions'
 import { useWorkflows } from '../store/workflows'
@@ -130,10 +130,14 @@ export function ExecutionsPage() {
               {visibleExecutions.map((execution) => {
                 const actions = getAvailableActions(execution.status)
                 const busy = busyExecutionId === execution.execution_id
+                const cancelRequested = isCancelRequested(execution.status, execution.cancel_requested_at)
                 return (
                   <tr key={execution.execution_id} className="border-b border-slate-800/60 last:border-0">
                     <td className="px-4 py-3" data-label="Status">
-                      <Badge color={statusColor(execution.status)}>{statusLabel(execution.status)}</Badge>
+                      <div className="flex items-center gap-2">
+                        <Badge color={statusColor(execution.status)}>{statusLabel(execution.status)}</Badge>
+                        {cancelRequested && <Badge color="amber">Cancel requested</Badge>}
+                      </div>
                     </td>
                     <td className="px-4 py-3" data-label="Execution">
                       <Link
@@ -154,7 +158,11 @@ export function ExecutionsPage() {
                     </td>
                     <td className="px-4 py-3" data-label="Actions">
                       <div className="flex gap-2">
-                        {actions.includes('cancel') && <Button variant="danger" onClick={() => void onCancel(execution.execution_id)} disabled={busy}>Cancel</Button>}
+                        {actions.includes('cancel') && (
+                          <Button variant="danger" onClick={() => void onCancel(execution.execution_id)} disabled={busy || cancelRequested}>
+                            {cancelRequested ? 'Cancel requested' : 'Cancel'}
+                          </Button>
+                        )}
                         {actions.includes('retry') && <Button variant="secondary" onClick={() => void onRetry(execution.execution_id, execution.workflow_id)} disabled={busy}>Retry</Button>}
                         {actions.includes('resume') && <Button onClick={() => setResumeTargetId(execution.execution_id)} disabled={busy}>Resume</Button>}
                       </div>

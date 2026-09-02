@@ -33,8 +33,21 @@ export const CREDENTIAL_TYPES: CredentialTypeOption[] = [
   {
     value: 'oauth2_client_credentials',
     label: 'OAuth2 client credentials',
-    hint: 'Implements the client-credentials grant only — the authorization-code flow is not supported yet.',
+    hint: 'Implements the client-credentials grant — a service-to-service flow with no browser step.',
     fields: [
+      { key: 'token_url', label: 'Token URL' },
+      { key: 'client_id', label: 'Client ID' },
+      { key: 'client_secret', label: 'Client secret', secret: true },
+      { key: 'scope', label: 'Scope (space separated)', required: false },
+      { key: 'audience', label: 'Audience', required: false },
+    ],
+  },
+  {
+    value: 'oauth2_authorization_code',
+    label: 'OAuth2 authorization code',
+    hint: 'Connect after saving',
+    fields: [
+      { key: 'authorization_url', label: 'Authorization URL' },
       { key: 'token_url', label: 'Token URL' },
       { key: 'client_id', label: 'Client ID' },
       { key: 'client_secret', label: 'Client secret', secret: true },
