@@ -154,10 +154,12 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Wait node form mode (0.3.0)
 - [x] Real PostgreSQL and Redis in CI (0.3.0)
 - [x] First connectors: SMTP email, Set, credentials on HTTP request (0.3.0)
-- [ ] Integrations catalogue beyond the bundled and example nodes
-- [ ] Time-based resume modes on the wait node beyond the deadline
+- [x] Declarative connectors: Slack, Discord, Telegram, GitHub, GitLab, SendGrid, Stripe (0.4.0)
+- [x] Wait node modes: webhook, form, interval, at (0.4.0)
+- [x] Browser end-to-end suite and fault injection in CI (0.4.0)
+- [x] SSRF guard pins resolved addresses (0.4.0)
 
-**Status:** ⏳ 0.2.0 and 0.3.0 shipped all but the last two.
+**Status:** ✅ Done across 0.2.0, 0.3.0 and 0.4.0.
 
 ## Milestones
 
@@ -166,6 +168,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 | v0.1.0    | 2026-08-08 | 0–7        |
 | v0.2.0    | 2026-09-02 | 8          |
 | v0.3.0    | 2026-09-02 | 8          |
+| v0.4.0    | 2026-09-02 | 8          |
 
 ## Contributing to the roadmap
 

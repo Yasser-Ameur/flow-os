@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-09-02
+
+### Added
+
+- **Declarative connectors.** A connector is a JSON file under
+  `backend/src/flowforge/connectors/` describing a base URL, an auth scheme
+  and HTTP operations with templated paths, queries, headers and bodies; the
+  loader validates it at import and registers one node per operation. Shipped:
+  Slack (`send_message`, `conversations_list`), Discord webhook, Telegram
+  `send_message`, GitHub (`create_issue`, `create_issue_comment`,
+  `get_repository`), GitLab `create_issue`, SendGrid `mail_send`, Stripe
+  (`retrieve_customer`, `create_customer`). See `docs/connectors.md`.
+- **Wait node modes.** `core.wait` declares `mode`: `webhook`, `form`,
+  `interval` (resume after `timeout_seconds`) or `at` (resume at `resume_at`),
+  the four modes n8n offers, on the one deadline mechanism; the inspector
+  shows only the fields that apply and a paused run says when it resumes.
+- **Browser end-to-end suite.** Five Playwright specs drive the real editor
+  against the real API: sign in, settings and schedules, run and inspect,
+  wait and resume, credentials. `npm run e2e`, and an `e2e` job in CI.
+- **Fault injection in CI.** The integration job runs PostgreSQL and Redis as
+  docker containers it can kill; the Jepsen nemesis gained a
+  `docker:<container>` controller, so the crash suites run on every push
+  instead of skipping.
+- `GET /workflows` and `GET /executions` take `limit` and `offset`.
+
+### Security
+
+- The SSRF guard now resolves hostnames and pins every outbound connection
+  (HTTP request node, connectors, OAuth2 exchanges, SMTP) to the validated
+  address, closing the DNS-rebinding path to internal and metadata hosts.
+
+### Removed
+
+- The unused `SecretStore` port.
+
 ## [0.3.0] - 2026-09-02
 
 The list 0.2.0 left open, closed the same way: a builder per track, a

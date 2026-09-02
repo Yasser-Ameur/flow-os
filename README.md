@@ -36,7 +36,9 @@ maintainability, extensibility, performance, correctness, and testability.
   `core.condition`, `core.fail`, `core.noop`, `core.set`, `core.email.smtp`,
   `core.workflow.call`, and `core.wait`, which pauses a run until a person or a
   system resumes it, enough to build and run a real workflow from the editor
-  immediately.
+  immediately. Ten more nodes ship as declarative connectors (data, not code —
+  see `docs/connectors.md`): Slack, Discord, Telegram, GitHub, GitLab,
+  SendGrid, and Stripe.
 - **Runs on its own.** Cron schedules with a per-schedule timezone, error
   workflows that start when a run fails, execution retention, and a worker
   service that scales separately from the API.
