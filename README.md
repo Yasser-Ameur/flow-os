@@ -1,198 +1,162 @@
 # FlowOS
 
-[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org)
-[![Ruff](https://img.shields.io/badge/ruff-ok-brightgreen)](https://docs.astral.sh/ruff)
-[![mypy](https://img.shields.io/badge/mypy-strict-brightgreen)](https://mypy-lang.org)
-[![coverage](https://img.shields.io/badge/coverage-98%25-brightgreen)](https://coverage.readthedocs.io)
-[![CI](https://github.com/Yasser-Ameur-Dev/flow-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-Ameur-Dev/flow-os/actions/workflows/ci.yml)
+Workflow automation that compiles the graph you draw into the plan that runs, checkpoints every step, and resumes a run after the worker dies. Self-hosted, open source, Python.
+
+[![CI](https://github.com/Yasser-Ameur/flow-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-Ameur/flow-os/actions/workflows/ci.yml)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](backend/pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-> A production-grade, event-driven workflow automation platform — inspired by n8n,
-> rebuilt from scratch with clean architecture, a compiled execution engine, and a
-> first-class plugin SDK.
+<img alt="The FlowOS editor with the Order gate example open: a node palette on the left, six connected nodes on the canvas with true and false routes out of the gate, and the inspector on the right." src="docs/assets/hero-dark.png" width="960">
 
-FlowOS lets you build and run automation workflows as visual DAGs: trigger nodes,
-conditional branches, loops, and parallel execution — orchestrated by an asyncio engine
-that compiles each workflow once and executes a validated plan, never raw JSON.
+Captured from a development instance signed in as the demo account `ops@flowos.example`, which [docs/assets/capture.mjs](docs/assets/capture.mjs) seeds; nothing in the frame is a real person or a real deployment.
 
-**This is not a clone of n8n.** The concepts are reimplemented with a focus on
-maintainability, extensibility, performance, correctness, and testability.
+## Try it
 
-## Why FlowOS
-
-- **Clean Architecture, strictly enforced.** `domain/` is pure Python (stdlib only) —
-  no framework imports. Business logic never depends on FastAPI, SQLAlchemy, Redis,
-  or Pydantic. Dependencies point inward.
-- **Event-driven engine.** The executor only publishes events to an internal event bus.
-  Audit logs, WebSocket streams, metrics, and tracing are all decoupled subscribers.
-- **Compiled execution.** A workflow is compiled once into a `CompiledExecutionPlan`
-  (validated graph, topological order, parallel batches, resolved node types). The
-  engine executes the plan — it never interprets raw workflow JSON at runtime.
-- **First-class plugin SDK.** Every node is a plugin. The FlowOS SDK exposes
-  `BaseNode`, `NodeContext`, and a full `NodeManifest`; plugins are discovered via
-  Python entry points — third-party plugins require zero core modifications.
-- **Bundled core nodes.** The default deployment ships `core.constant`,
-  `core.delay`, `core.http.request` (with an SSRF guard), `core.template`,
-  `core.condition`, `core.fail`, `core.noop`, `core.set`, `core.email.smtp`,
-  `core.workflow.call`, and `core.wait`, which pauses a run until a person or a
-  system resumes it, enough to build and run a real workflow from the editor
-  immediately. Ten more nodes ship as declarative connectors (data, not code —
-  see `docs/connectors.md`): Slack, Discord, Telegram, GitHub, GitLab,
-  SendGrid, and Stripe.
-- **Runs on its own.** Cron schedules with a per-schedule timezone, error
-  workflows that start when a run fails, execution retention, and a worker
-  service that scales separately from the API.
-- **Decoupled queueing.** The engine depends only on a `JobQueue` port, backed by an
-  in-memory queue for development and tests and an ARQ-backed queue on Redis in production.
-- **Resilience built in.** Durable execution checkpoints let a run resume from its
-  latest frontier after a worker crash or transient failure, alongside retry
-  policies, timeouts, and cancellation.
-
-## Architecture
-
-FlowOS is built as a layered system with strict dependency rules: the domain layer
-has no framework imports, the application layer speaks only to ports, and every
-adapter is swappable.
-
-```
-┌────────────────────────────────────────────────────────────────────┐
-│                          Presentation                             │
-│        REST API · WebSockets · Webhooks · Management UI            │
-└───────────────────────────────┬────────────────────────────────────┘
-                                │
-┌───────────────────────────────▼────────────────────────────────────┐
-│                          Application                               │
-│        workflow orchestration · plugin lifecycle · auth · RBAC      │
-└───────────────────────┬───────────────────────┬────────────────────┘
-                        │                       │
-          ┌─────────────▼───────────┐  ┌────────▼─────────────────┐
-          │         Domain          │  │         Ports             │
-          │  workflow · nodes ·     │  │  JobQueue · Credentials · │
-          │  graph · policies ·     │  │  PluginHost · Stores      │
-          │  capabilities · RBAC    │  │                            │
-          └─────────────▲───────────┘  └────────▲─────────────────┘
-                        │                       │
-┌───────────────────────▼───────────────────────▼────────────────────┐
-│                        Infrastructure                               │
-│   SQLAlchemy · Redis/ARQ · protocol transport · plugin hosts ·       │
-│   discovery · rate limiting · security                              │
-└────────────────────────────────────────────────────────────────────┘
-```
-
-## Tech stack
-
-| Layer       | Technology                                                                 |
-| ----------- | -------------------------------------------------------------------------- |
-| Backend     | Python 3.13+ · FastAPI · asyncio · Pydantic v2                             |
-| Queue       | ARQ-backed `JobQueue` on Redis (production); in-memory fallback (development) |
-| Storage     | SQLAlchemy 2 + Alembic on PostgreSQL (production); SQLite/in-memory (development) |
-| Auth        | JWT (PyJWT) · OAuth2 password flow · Argon2id hashing · Fernet secret encryption · RBAC |
-| Observability | structlog (console/JSON) · Prometheus `/metrics` · OpenTelemetry (OTLP/HTTP) |
-| Frontend    | React 19 · TypeScript · Vite · TailwindCSS · React Router · Zustand · React Flow graph editor · Monaco node configuration |
-| Tooling     | uv · Ruff · mypy (strict) · pytest (95%+ coverage) · GitHub Actions         |
-
-> Entries marked *planned* land in the phases tracked on [ROADMAP.md](ROADMAP.md);
-> the current codebase is intentionally stdlib-first in the domain layer.
-
-## Repository layout
-
-```
-flowos/
-├── backend/        # Python service — domain, application, infrastructure, presentation
-├── sdk/            # FlowOS SDK — plugin authoring package (zero core deps)
-├── contracts/      # Language-neutral wire contracts for the plugin protocol
-├── frontend/       # React + TypeScript graph editor and management UI
-├── docs/           # architecture, database, SDK, engine, API, deployment, developer
-├── examples/       # sample workflows, a reference plugin, and MiniGoogle/NotiFly/Pulse nodes
-├── services/       # vendored services as git submodules (MiniGoogle search engine)
-├── .github/        # GitHub Actions CI/CD
-└── docker-compose.yml
-```
-
-## Implementation status
-
-| Phase | Scope                                           | Status |
-| ----- | ----------------------------------------------- | ------ |
-| 0     | Repository, documentation, license, CI skeleton | ✅ Done |
-| 1     | Tooling, lint, typing, testing, Docker          | ✅ Done |
-| 2     | Domain: workflow, nodes, graph, policies, RBAC  | ✅ Done |
-| 3     | Compiler, engine, expressions, scheduler, SDK   | ✅ Done |
-| 4     | Persistence, queue, auth, observability         | ✅ Done |
-| 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
-| 6     | Frontend                                        | ✅ Done |
-| 7     | Docs, examples, release                         | ✅ Done |
-| 8     | Production hardening: schedules, wait and resume, error workflows, retention, OAuth2, worker service, durable cancel, sub-workflows, connectors | ✅ Done (0.2.0, 0.3.0) |
-
-Tracked live in [ROADMAP.md](ROADMAP.md).
-
-## Quick start
-
-> Prerequisites: Python 3.13+, uv, Node.js 20+.
+Python 3.13, [uv](https://docs.astral.sh/uv) and Node 22 are the only prerequisites. Development mode runs on in-memory adapters, so there is no database to install; data is lost on restart.
 
 ```bash
-# 1. Clone and install backend + SDK
-git clone --recurse-submodules https://github.com/Yasser-Ameur-Dev/flow-os.git
+git clone --recurse-submodules https://github.com/Yasser-Ameur/flow-os.git
 cd flow-os
 uv sync --all-packages
+uv run --package flowforge uvicorn flowforge.presentation.main:app --port 8000
+```
 
-# 2. Install and start the frontend (http://localhost:5173)
+The API answers on `http://localhost:8000`, with the OpenAPI reference at `/docs`, liveness at `/health/live` and readiness at `/health/ready`. In a second terminal:
+
+```bash
 cd frontend
 npm install
 npm run dev
-
-# 3. In a second terminal, start the API (http://localhost:8000)
-make dev-api
 ```
 
-The API is served at `http://localhost:8000` with interactive docs at
-`http://localhost:8000/docs`. The API runs on in-memory adapters by default;
-set `FLOWOS_ENV`, `FLOWOS_DATABASE_URL`, `FLOWOS_REDIS_URL`, and
-`FLOWOS_SECRET_ENCRYPTION_KEY` (see
-`.env.example`) or use `docker compose up --build` for the full PostgreSQL,
-Redis, and production-infrastructure stack.
+Open `http://localhost:5173`, create the first administrator, and open a workflow. Run sends a payload, and the execution page streams every event as it happens.
 
-## Roadmap
+<img alt="Five scenes of one task: the workflow list, the Order gate open in the editor, the run dialog, the execution detail showing the run succeeded with its events, and the executions list with a paused release gate." src="docs/assets/demo.gif" width="960">
 
-The project is organized into phases that each land a coherent slice of the
-platform — from repository skeleton through engine, persistence, API, and a
-management UI. See [ROADMAP.md](ROADMAP.md) for the full plan and the current
-implementation status table above.
+The scenes: the workflow list, the Order gate in the editor, the run dialog, the finished execution with its graph and events, and the executions list where a release gate waits on an operator.
 
-## Documentation
+## What runs
 
-Guides for the architecture, database schema, plugin SDK, execution engine,
-API reference, deployment, and developer onboarding live under [`docs/`](docs/).
-Start with [`docs/plugins.md`](docs/plugins.md) for the plugin architecture
-(discovery, isolation, supervision, permissions, resource limits, credentials,
-packaging), [`docs/failure-semantics.md`](docs/failure-semantics.md) for what
-happens when things go wrong — retries, lost outcomes, and node effects — and
-[`docs/observability.md`](docs/observability.md) for the identifier convention,
-tracing, and metrics.
+Saving a workflow compiles it once into a `CompiledExecutionPlan`: a validated graph, every node type resolved against the registry, and batches in topological order ([compiler.py](backend/src/flowforge/application/compiler.py)). The executor walks the batches ([executor.py](backend/src/flowforge/application/executor.py)) and never reads the workflow JSON again.
 
-Writing a plugin:
+Every step writes a checkpoint carrying a dense sequence number. A job whose worker died is redelivered and resumes from the last checkpoint; a stale worker's late write is refused by that ordering mark. Jobs go through a `JobQueue` port ([ports.py](backend/src/flowforge/application/ports.py)) with an in-memory adapter for development and an ARQ adapter on Redis for production, and each claim carries its own lease so an acknowledgment from the wrong owner is ignored.
+
+## Guarantees, and the test that keeps each
+
+| Promise | Test |
+| --- | --- |
+| A run resumes from its last checkpoint after the worker crashes | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_resume_continues_after_worker_crash` |
+| A crash before the acknowledgment redelivers the job; a crash after it does not | [test_worker_restart.py](backend/tests/application/test_worker_restart.py) `test_a_crash_before_the_acknowledgment_redelivers_the_job`, `test_a_crash_after_the_acknowledgment_does_not_redeliver` |
+| A resumed run never reuses a sequence number | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_repeated_resume_never_reuses_schedule_sequence` |
+| Two workers cannot disagree about a workflow version on one execution | [jepsen/test_checkpoint_monotonicity.py](backend/tests/jepsen/test_checkpoint_monotonicity.py) `test_concurrent_checkpoints_cannot_disagree_about_the_workflow_version` |
+| No acknowledged enqueue is lost when Redis fsyncs and is then killed | [jepsen/test_queue_durability.py](backend/tests/jepsen/test_queue_durability.py) `test_no_acknowledged_enqueue_is_lost_when_redis_fsyncs` |
+| A failed run starts its error workflow once, with the documented payload | [test_error_workflows.py](backend/tests/application/test_error_workflows.py) `test_failure_submits_the_error_workflow_with_documented_payload`, `test_a_failed_error_run_does_not_trigger_again` |
+| Concurrent OAuth2 refreshes agree on one winner | [test_oauth2.py](backend/tests/application/test_oauth2.py) `test_authorization_code_concurrent_refresh_agree_on_one_winner` |
+| Outbound requests refuse private, loopback and link-local targets | [test_ssrf_guard.py](backend/tests/infrastructure/test_ssrf_guard.py) |
+
+[docs/failure-semantics.md](docs/failure-semantics.md) says what is and is not promised, including the gaps: rate limiting is per replica, and PostgreSQL concurrency is measured for the checkpoint table only.
+
+## What ships
+
+- Eleven core nodes: `core.constant`, `core.delay`, `core.http.request`, `core.template`, `core.condition`, `core.fail`, `core.noop`, `core.set`, `core.email.smtp`, `core.workflow.call` and `core.wait` ([pyproject.toml](backend/pyproject.toml)).
+- Eleven connector operations across seven services, each a JSON file rather than code: Slack, Discord, Telegram, GitHub, GitLab, SendGrid and Stripe ([connectors/](backend/src/flowforge/connectors), [docs/connectors.md](docs/connectors.md)).
+- `core.wait` pauses a run in one of four modes, `webhook`, `form`, `interval` or `at` ([wait.py](backend/src/flowforge/infrastructure/nodes/wait.py)); a paused execution holds a single-use resume token ([execution.py](backend/src/flowforge/domain/execution.py)).
+- Cron schedules with a timezone per schedule ([schedule.py](backend/src/flowforge/domain/schedule.py)), error workflows, execution retention by age and by count ([test_retention.py](backend/tests/application/test_retention.py)), and sub-workflows through `core.workflow.call`.
+- OAuth2 client credentials, and authorization code with PKCE ([test_oauth2_endpoints.py](backend/tests/presentation/test_oauth2_endpoints.py) `test_authorize_returns_pkce_authorization_url`).
+- A worker that scales apart from the API: `uv run --package flowforge flowforge worker` ([worker.py](backend/src/flowforge/cli/worker.py)), with `FLOWOS_START_WORKER=false` on the API process ([config.py](backend/src/flowforge/config.py)).
+- Readiness probe, Prometheus `/metrics`, OpenTelemetry traces, an audit log, login rate limiting, and RBAC with `viewer`, `operator` and `admin` roles ([identity.py](backend/src/flowforge/domain/identity.py)).
+
+## How it is built
+
+Four packages with dependencies pointing inward, under [backend/src/flowforge](backend/src/flowforge):
+
+| Package | Holds | Depends on |
+| --- | --- | --- |
+| `domain/` | workflow, graph, nodes, policies, execution, schedule, credentials, identity | the standard library, and `croniter` for cron parsing |
+| `application/` | compiler, executor, scheduler, event bus, OAuth2, ports | `domain/` |
+| `infrastructure/` | SQLAlchemy repositories, the ARQ queue, plugin hosts, connectors, the HTTP client with the SSRF guard | `application/` ports |
+| `presentation/` | the FastAPI composition root and routers | everything above |
+
+The domain package imports nothing from FastAPI, SQLAlchemy or Pydantic. The SDK under [sdk/](sdk) has no dependency on the engine, and [contracts/](contracts) holds the language-neutral wire format plugins speak over. The editor under [frontend/](frontend) is React 19 with TypeScript, Vite, an XYFlow canvas and a Monaco configuration editor ([package.json](frontend/package.json)).
+
+The API mounts routers for auth, workflows, runs, executions, schedules, credentials, OAuth2, nodes, plugins, webhooks, audit, health, metrics and the websocket stream at `/ws` ([main.py](backend/src/flowforge/presentation/main.py)). The full reference is served at `/docs` while the API runs, and [docs/api.md](docs/api.md) walks it.
+
+## Extend it
+
+Every node is a plugin: a Python package publishing `flowforge.nodes` entry points against an SDK with no dependency on the engine. A plugin can run in its own process, so one bad node cannot take the API down. The reference plugin under [examples/reference_plugin](examples/reference_plugin) shows the whole pattern in one file.
 
 ```bash
-flowforge plugin init ./my-plugin --namespace acme
+uv run --package flowforge python -m flowforge.cli.plugin init ./my-plugin --namespace acme
 cd my-plugin && pytest
 ```
-Sample workflows, a reference plugin, and the MiniGoogle, NotiFly, and Pulse
-integration nodes live under [`examples/`](examples/); see
-[`docs/minigoogle.md`](docs/minigoogle.md),
-[`docs/notifly.md`](docs/notifly.md), and
-[`docs/pulse.md`](docs/pulse.md) for the integration guides. The live API
-reference is served at `/docs` when the API is running.
 
-## Contributing
+The same command is installed as the `flowforge` console script; the module form above is the one that also runs where a policy blocks console-script executables.
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull
-request. All contributors are expected to follow the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+[docs/plugins.md](docs/plugins.md) describes discovery, isolation, supervision, permissions and packaging; [docs/sdk.md](docs/sdk.md) the node API. Sample workflows and the MiniGoogle, NotiFly and Pulse integration nodes live under [examples/](examples).
 
-## Security
+## Use the API
 
-Found a vulnerability? See [SECURITY.md](SECURITY.md) for our responsible
-disclosure process. Do **not** open a public issue.
+Everything the editor does goes through the same API. Sign in for a bearer token, create a workflow from one of the [examples](examples/workflows), run it with a payload, and read the execution back:
 
-## License
+```bash
+curl -s -X POST http://localhost:8000/auth/login -H 'content-type: application/json' \
+  -d '{"email":"ops@flowos.example","password":"frontier tick checkpoint 4"}'
+# {"token":"...","token_type":"bearer","user":{...}}
 
-Released under the [MIT License](LICENSE).
+curl -s -X POST http://localhost:8000/workflows -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d @examples/workflows/hello.json
+# {"id":"04c06060-...","name":"Hello template","version":1,...}
+
+curl -s -X POST http://localhost:8000/workflows/$WORKFLOW_ID/runs -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"payload":{"user":"Grace"}}'
+# {"job_id":"...","workflow_id":"...","execution_id":"e264323c-...","status":"queued"}
+
+curl -s http://localhost:8000/executions/$EXECUTION_ID -H "authorization: Bearer $TOKEN"
+# {"execution_id":"e264323c-...","status":"succeeded","started_at":"...","finished_at":"...",...}
+```
+
+A run is accepted with `202` and queued; the execution moves through `running` to `succeeded`, `failed`, `paused` or `cancelled`, and `GET /executions/{id}` shows the trigger, the payload and, for a paused run, the resume URL. Webhooks at `/webhooks/{id}` trigger a workflow from outside, and `PUT /workflows/{id}` requires the version you edited, so a stale edit gets `409` instead of overwriting someone's work.
+
+## Configure it
+
+Settings are read from `FLOWOS_*` environment variables ([config.py](backend/src/flowforge/config.py)); [.env.example](.env.example) is a starting point and [docs/deployment.md](docs/deployment.md) the full guide.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FLOWOS_ENV` | `development` | Anything else selects the SQL and Redis adapters |
+| `FLOWOS_DATABASE_URL` | unset | Async SQLAlchemy URL, `postgresql+asyncpg://...` in production |
+| `FLOWOS_REDIS_URL` | unset | Redis backing the ARQ job queue |
+| `FLOWOS_TOKEN_SECRET` | a development default | Signs bearer tokens; set a strong value in production |
+| `FLOWOS_SECRET_ENCRYPTION_KEY` | unset | Fernet key for credentials at rest; required outside development |
+| `FLOWOS_START_WORKER` | `true` | Whether the API process also runs the job worker |
+| `FLOWOS_EXECUTION_RETENTION_DAYS` | `30` | Terminal executions older than this are pruned; `0` disables |
+| `FLOWOS_EXECUTION_RETENTION_MAX` | `10000` | Terminal executions beyond this count are pruned, oldest first |
+| `FLOWOS_PLUGIN_DIRECTORIES` | unset | Restricts plugin discovery to these directories |
+| `FLOWOS_OTEL_ENDPOINT` | unset | OTLP/HTTP collector; unset means tracing is a no-op |
+| `FLOWOS_LOG_FORMAT` | `console` | `console` or `json` |
+| `FLOWOS_PUBLIC_URL` | `http://localhost:5173` | The editor's address, used in OAuth2 redirects |
+
+[docker-compose.yml](docker-compose.yml) builds the API, the worker, PostgreSQL 17 and Redis 7 from this checkout. It was not run on the machine this README was written on.
+
+## Operate it
+
+`/health/live` says the process is up; `/health/ready` runs every probe against the configured stores. Prometheus scrapes `/metrics`, traces go to the OTLP endpoint when one is set, and every sensitive action lands in the audit log at `/audit`. A worker that dies mid-run loses nothing: the job is redelivered and resumes from its last checkpoint, which is the first row of the guarantees table.
+
+The crash suites under [backend/tests/jepsen](backend/tests/jepsen) drop tables and kill servers, so they run only when `FLOWOS_TEST_POSTGRES_DSN` or `FLOWOS_TEST_REDIS_URL` and `FLOWOS_TEST_DESTRUCTIVE=1` point them at a disposable database. In CI the `integration` job in [ci.yml](.github/workflows/ci.yml) runs them against PostgreSQL and Redis containers the suite kills itself.
+
+## Develop
+
+```bash
+uv run --package flowforge ruff check .
+uv run --package flowforge ruff format --check .
+uv run --package flowforge mypy
+uv run --package flowforge pytest -q
+```
+
+The backend suite is 2188 tests passing and 25 skipped (each skip needs a live MiniGoogle, NotiFly or Pulse, or a real Redis or PostgreSQL). CI fails the build under 95 percent coverage (`coverage report --fail-under=95` in [ci.yml](.github/workflows/ci.yml)). The editor runs `npm run lint`, `npm test` (155 vitest cases) and `npm run build`, and `npm run e2e` drives five Playwright specs against a running API. On Windows, start the API without `--reload` when process plugins are enabled ([docs/developer.md](docs/developer.md)).
+
+[docs/](docs) holds the architecture, engine, database, API, observability and deployment guides. The screenshots above are produced by [docs/assets/capture.mjs](docs/assets/capture.mjs) and [docs/assets/gif.py](docs/assets/gif.py); the visual identity is in [DESIGN.md](DESIGN.md), and [CHANGELOG.md](CHANGELOG.md) records each release.
+
+## Contributing and security
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or a pull request, and the [Code of Conduct](CODE_OF_CONDUCT.md). Vulnerabilities go through [SECURITY.md](SECURITY.md), not a public issue. Released under the [MIT License](LICENSE).
