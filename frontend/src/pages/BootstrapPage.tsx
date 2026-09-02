@@ -46,9 +46,9 @@ export function BootstrapPage() {
 
   return (
     <div className="auth-shell">
-      <ParticleReveal className="auth-story-effect" radius={300} softness={0.65} size={3} scatter={28} drift={0.18} aberration={1.5} bend={4} fade={0.34} background="#0b0f0e">
+      <ParticleReveal className="auth-story-effect" radius={300} softness={0.65} size={3} scatter={28} drift={0.18} aberration={1.5} bend={4} fade={0.34} background="#0C0C0B">
         <section className="auth-story" aria-label="Deployment setup introduction">
-          <div className="auth-brand"><span className="brand-mark"><Icon name="bolt" size={18} /></span> FlowOS</div>
+          <div className="auth-brand"><span className="brand-mark"><Icon name="frontier" size={18} /></span> FlowOS</div>
           <div className="auth-message">
             <p className="eyebrow">First-run configuration</p>
             <h2>Own the runtime from <em>day one.</em></h2>

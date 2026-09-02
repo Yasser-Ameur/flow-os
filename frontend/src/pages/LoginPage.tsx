@@ -39,15 +39,15 @@ export function LoginPage() {
 
   return (
     <div className="auth-shell">
-      <ParticleReveal className="auth-story-effect" radius={300} softness={0.65} size={3} scatter={28} drift={0.18} aberration={1.5} bend={4} fade={0.34} background="#0b0f0e">
+      <ParticleReveal className="auth-story-effect" radius={300} softness={0.65} size={3} scatter={28} drift={0.18} aberration={1.5} bend={4} fade={0.34} background="#0C0C0B">
         <section className="auth-story" aria-label="FlowOS introduction">
-          <div className="auth-brand"><span className="brand-mark"><Icon name="bolt" size={18} /></span> FlowOS</div>
+          <div className="auth-brand"><span className="brand-mark"><Icon name="frontier" size={18} /></span> FlowOS</div>
           <div className="auth-message">
-            <p className="eyebrow">Deterministic workflow infrastructure</p>
-            <h2>Build and operate with <em>certainty.</em></h2>
-            <p>Compose, run, and inspect production workflows on infrastructure you control.</p>
+            <p className="eyebrow">Compiled workflow engine</p>
+            <h2>The workflow you draw is the plan that <em>runs.</em></h2>
+            <p>Compiled once, checkpointed at every step, resumed after a crash, on infrastructure you control.</p>
           </div>
-          <div className="auth-proof"><span><Icon name="shield" size={13} /> Self-hosted</span><span><Icon name="activity" size={13} /> Live execution events</span></div>
+          <div className="auth-proof"><span><Icon name="shield" size={13} /> Self-hosted</span><span><Icon name="activity" size={13} /> Live execution stream</span></div>
         </section>
       </ParticleReveal>
       <section className="auth-form-side">

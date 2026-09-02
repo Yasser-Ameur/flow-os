@@ -29,7 +29,7 @@ export function AppLayout() {
     <div className="app-shell">
       <aside className="app-sidebar">
         <div className="brand-block">
-          <span className="brand-mark"><Icon name="bolt" size={18} /></span>
+          <span className="brand-mark"><Icon name="frontier" size={18} /></span>
           <span className="brand-copy"><strong>FlowOS</strong><span>Control plane</span></span>
         </div>
 

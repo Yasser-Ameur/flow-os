@@ -12,6 +12,7 @@ export type IconName =
   | 'credentials'
   | 'database'
   | 'executions'
+  | 'frontier'
   | 'globe'
   | 'grid'
   | 'help'
@@ -40,6 +41,7 @@ const paths: Record<IconName, React.ReactNode> = {
   credentials: <><circle cx="7.5" cy="15.5" r="3.5" /><path d="m10 13 9-9 2 2-2 2 2 2-3 3-2-2-3.5 3.5" /></>,
   database: <><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></>,
   executions: <><path d="M5 3v18M19 3v18" /><path d="M9 7h6M9 12h6M9 17h6" /></>,
+  frontier: <><path d="M3 12h8M13 6.5v11" /><path d="M17 12h.5M21 12h.5" /></>,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" /></>,
   grid: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>,
   help: <><circle cx="12" cy="12" r="9" /><path d="M9.8 9a2.4 2.4 0 1 1 3.3 2.2c-.8.4-1.1.9-1.1 1.8M12 17h.01" /></>,

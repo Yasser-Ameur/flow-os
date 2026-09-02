@@ -879,7 +879,7 @@ function WorkflowEditor() {
             colorMode="dark"
             className="workflow-canvas"
           >
-            <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#20302b" />
+            <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#242422" />
             <Controls />
           </ReactFlow>
         </div>

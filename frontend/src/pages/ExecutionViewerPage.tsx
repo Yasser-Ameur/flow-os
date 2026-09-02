@@ -565,7 +565,7 @@ export function ExecutionViewerPage() {
                   colorMode="dark"
                   proOptions={{ hideAttribution: true }}
                 >
-                  <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#20302b" />
+                  <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#242422" />
                   <Controls showInteractive={false} />
                 </ReactFlow>
               </div>
