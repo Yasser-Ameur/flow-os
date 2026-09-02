@@ -26,6 +26,7 @@ import type { RuntimeNodeState, RuntimeNodeSummary } from '../lib/executionRunti
 import { getAvailableActions, isCancelRequested } from '../lib/executionActions'
 import { layoutWorkflow } from '../lib/layout'
 import { buildResumeCurl, maskResumeToken, resumeDeadlineLocal } from '../lib/resumeAccess'
+import { autoResumeMessage, readWaitMode } from '../lib/waitMode'
 import { analyzeGraph } from '../lib/graphTopology'
 import { safeSerialize } from '../lib/safeSerialize'
 import { resolveExecutionWorkflow } from '../lib/executionWorkflow'
@@ -203,6 +204,16 @@ export function ExecutionViewerPage() {
     [log, snapshot?.error, workflow?.nodes],
   )
   const primary = useMemo(() => primaryRuntimeNode(summaries), [summaries])
+  // The waiting node's own config decides whether the paused panel below
+  // shows a self-resume message: only 'interval'/'at' resume on their own.
+  const waitingNodeConfig = useMemo(() => {
+    if (workflow === null || primary === undefined) return null
+    return workflow.nodes.find((node) => node.id === primary.nodeId)?.config ?? null
+  }, [workflow, primary])
+  const waitAutoResumeMessage = useMemo(() => {
+    if (waitingNodeConfig === null) return null
+    return autoResumeMessage(readWaitMode(waitingNodeConfig), execution?.resume_deadline ?? null)
+  }, [waitingNodeConfig, execution?.resume_deadline])
 
   useEffect(() => {
     if (primary === undefined) return
@@ -474,6 +485,7 @@ export function ExecutionViewerPage() {
           {status === 'paused' && execution.resume_url != null && execution.resume_token != null && (
             <Card className="resume-access-card">
               <div className="section-heading"><h2>Waiting for a decision</h2><Badge color="indigo">Deadline: {resumeDeadlineLocal(execution.resume_deadline)}</Badge></div>
+              {waitAutoResumeMessage !== null && <p className="field-hint">{waitAutoResumeMessage}</p>}
               <div className="flex flex-col gap-3">
                 <div className="flex items-center gap-2">
                   <span className="mono text-xs text-slate-400">{execution.resume_url}</span>

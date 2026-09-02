@@ -9,6 +9,13 @@ import {
   type SchemaField,
 } from '../../lib/schema'
 import { emptyWaitFormField, parseWaitForm, serializeWaitForm, WAIT_FORM_FIELD_TYPES } from '../../lib/waitForm'
+import {
+  localInputToResumeAt,
+  readWaitMode,
+  resumeAtToLocalInput,
+  visibleWaitFields,
+  waitTimeoutLabel,
+} from '../../lib/waitMode'
 import { Button, Input, Select } from '../ui'
 
 const SUB_WORKFLOW_NODE_TYPE = 'core.workflow.call'
@@ -49,6 +56,8 @@ export function NodeConfigForm({
   const requirements = manifest.required_credentials
   const isSubWorkflow = manifest.node_type === SUB_WORKFLOW_NODE_TYPE
   const isWait = manifest.node_type === WAIT_NODE_TYPE
+  const waitMode = isWait ? readWaitMode(config) : null
+  const waitVisible = waitMode === null ? null : new Set(['mode', ...visibleWaitFields(waitMode)])
 
   function setValue(name: string, value: unknown) {
     const next = { ...config }
@@ -93,6 +102,23 @@ export function NodeConfigForm({
             />
           )
         }
+        if (waitVisible !== null && !waitVisible.has(field.name)) {
+          return null
+        }
+        if (isWait && field.name === 'resume_at') {
+          return (
+            <label key={field.name} className="block">
+              <span className="mb-1 block text-xs font-medium text-slate-400">Resume at</span>
+              <input
+                type="datetime-local"
+                className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+                value={resumeAtToLocalInput(config.resume_at)}
+                disabled={readOnly}
+                onChange={(event) => setValue('resume_at', localInputToResumeAt(event.target.value))}
+              />
+            </label>
+          )
+        }
         if (isWait && field.name === 'form') {
           return (
             <WaitFormFieldsEditor
@@ -107,6 +133,9 @@ export function NodeConfigForm({
           <FieldControl
             key={field.name}
             field={field}
+            label={isWait && field.name === 'timeout_seconds' && waitMode !== null
+              ? waitTimeoutLabel(waitMode)
+              : undefined}
             value={config[field.name]}
             readOnly={readOnly}
             onChange={(value) => setValue(field.name, value)}
@@ -332,15 +361,18 @@ function CredentialSelector({
 
 interface FieldControlProps {
   field: SchemaField
+  /** Overrides the label the field's own name would otherwise produce (e.g. core.wait's timeout_seconds in interval mode). */
+  label?: string
   value: unknown
   readOnly: boolean
   onChange: (value: unknown) => void
 }
 
-function FieldControl({ field, value, readOnly, onChange }: FieldControlProps) {
+function FieldControl({ field, label: labelOverride, value, readOnly, onChange }: FieldControlProps) {
   const effective = value === undefined ? field.defaultValue : value
   const error = validateField(field, value)
-  const label = field.required ? `${field.name} *` : field.name
+  const baseLabel = labelOverride ?? field.name
+  const label = field.required ? `${baseLabel} *` : baseLabel
 
   return (
     <div>

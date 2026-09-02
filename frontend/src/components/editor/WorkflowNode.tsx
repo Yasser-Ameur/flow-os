@@ -55,7 +55,11 @@ export function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
   const joinPolicy = data.joinPolicy ?? 'all'
 
   return (
-    <div className={`workflow-node node-tone-${tone} node-status-${statusKind} node-state-${state}${selected ? ' selected' : ''}`} data-state={state}>
+    <div
+      className={`workflow-node node-tone-${tone} node-status-${statusKind} node-state-${state}${selected ? ' selected' : ''}`}
+      data-state={state}
+      data-testid={`workflow-node-${data.nodeType}`}
+    >
       <div className="workflow-node-top">
         <span className="workflow-node-icon"><Icon name={visual.icon} size={15} /></span>
         <span className="workflow-node-copy"><strong>{data.label}</strong><span>{data.nodeType}</span></span>
@@ -67,7 +71,7 @@ export function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
         <div className="workflow-port-column workflow-port-inputs" aria-label="Input ports">
           {inputPorts.map((port) => (
             <div className={`workflow-port-row${invalidInputs.has(port) ? ' is-invalid' : ''}`} key={port}>
-              <Handle className="workflow-port-handle" id={portHandle('input', port)} type="target" position={Position.Left} aria-label={`Input ${port}`} />
+              <Handle className="workflow-port-handle" id={portHandle('input', port)} type="target" position={Position.Left} aria-label={`Input ${port}`} data-testid={`handle-input-${port}`} />
               <span title={port}>{port}</span>
               {invalidInputs.has(port) && <em>invalid</em>}
             </div>
@@ -78,7 +82,7 @@ export function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
             <div className={`workflow-port-row${invalidOutputs.has(port) ? ' is-invalid' : ''}`} key={port}>
               {invalidOutputs.has(port) && <em>invalid</em>}
               <span title={port}>{port}</span>
-              <Handle className="workflow-port-handle" id={portHandle('output', port)} type="source" position={Position.Right} aria-label={`Output ${port}`} />
+              <Handle className="workflow-port-handle" id={portHandle('output', port)} type="source" position={Position.Right} aria-label={`Output ${port}`} data-testid={`handle-output-${port}`} />
             </div>
           ))}
         </div>
