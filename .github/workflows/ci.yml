@@ -70,37 +70,24 @@ jobs:
     name: Integration (PostgreSQL + Redis)
     runs-on: ubuntu-latest
     needs: quality-gates
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: flowos
-          POSTGRES_PASSWORD: flowos
-          POSTGRES_DB: flowos
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U flowos -d flowos"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    # PostgreSQL and Redis run as plain `docker run` containers, not GitHub
+    # Actions `services:` containers: a `services:` container is a sidecar
+    # the job cannot reach with `docker kill`, which is exactly what the
+    # jepsen fault-injection suites need to do to it. Standing them up by
+    # hand trades the `services:` health-check block for the readiness steps
+    # below, and gives the docker Nemesis backend (backend/tests/jepsen/nemesis.py)
+    # a named container to address.
     env:
       FLOWOS_TEST_POSTGRES_DSN: postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
       FLOWOS_TEST_REDIS_URL: redis://localhost:6379/0
       FLOWOS_TEST_DESTRUCTIVE: "1"
-      # No systemd unit controls the service containers above: fault
-      # injection (SIGKILL/SIGSTOP via systemctl) has nothing to address here,
-      # so this is explicit rather than an absent wsl binary failing loud.
+      # Each suite resolves its own controller first, falling back to this
+      # shared value -- see resolve_controller() in nemesis.py. There is no
+      # single systemd unit to fall back to here, so the fallback is also
+      # explicit "none" rather than an absent wsl binary failing loud.
       FLOWOS_TEST_SYSTEMCTL: none
+      FLOWOS_TEST_POSTGRES_CONTROLLER: docker:flowos-ci-postgres
+      FLOWOS_TEST_REDIS_CONTROLLER: docker:flowos-ci-redis
       FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
     steps:
       - name: Check out repository
@@ -112,6 +99,52 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-packages
 
+      - name: Start PostgreSQL container
+        run: |
+          docker run -d --name flowos-ci-postgres \
+            -e POSTGRES_USER=flowos \
+            -e POSTGRES_PASSWORD=flowos \
+            -e POSTGRES_DB=flowos \
+            -p 5432:5432 \
+            postgres:17-alpine
+
+      - name: Start Redis container
+        run: |
+          # The durability suite decides AOF for itself per test, not here:
+          # test_no_acknowledged_enqueue_is_lost_when_redis_fsyncs turns
+          # --appendonly on at runtime (durable_redis fixture) and
+          # test_at_least_once_is_only_as_durable_as_the_store_beneath_it
+          # needs it to start OFF, to prove the loss an unsynced store
+          # permits. So the container starts without it. What the container
+          # does need is a real config file: the durable_redis fixture calls
+          # `CONFIG REWRITE` to make the change survive the crash-and-restart
+          # this suite performs, and that call fails outright ("the server is
+          # running without a config file") against a plain
+          # `redis-server --flags` invocation with no file backing it.
+          printf '' > /tmp/flowos-ci-redis.conf
+          docker run -d --name flowos-ci-redis \
+            -p 6379:6379 \
+            -v /tmp/flowos-ci-redis.conf:/usr/local/etc/redis/redis.conf \
+            redis:7-alpine redis-server /usr/local/etc/redis/redis.conf --appendonly no
+
+      - name: Wait for PostgreSQL to accept connections
+        run: |
+          for _ in $(seq 1 30); do
+            docker exec flowos-ci-postgres pg_isready -U flowos -d flowos && exit 0
+            sleep 2
+          done
+          echo "postgres did not become ready in time" >&2
+          exit 1
+
+      - name: Wait for Redis to accept connections
+        run: |
+          for _ in $(seq 1 30); do
+            docker exec flowos-ci-redis redis-cli ping | grep -q PONG && exit 0
+            sleep 2
+          done
+          echo "redis did not become ready in time" >&2
+          exit 1
+
       - name: Migrate the integration database
         run: uv run --package flowforge alembic -c backend/alembic.ini upgrade head
 
@@ -121,6 +154,10 @@ jobs:
             backend/tests/infrastructure/test_arq_job_queue_integration.py \
             backend/tests/infrastructure \
             -p no:cacheprovider
+
+      - name: Stop and remove PostgreSQL and Redis containers
+        if: always()
+        run: docker rm -f flowos-ci-postgres flowos-ci-redis
 
   plugin-packaging:
     name: Plugin packaging
@@ -246,3 +283,77 @@ jobs:
 
       - name: Run integration suites
         run: uv run --package flowforge pytest examples -q
+
+  e2e:
+    name: End-to-end (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dependencies
+        run: uv sync --all-packages
+
+      # The dev-mode API only supports one webhook/frontend workflow at a time
+      # (in-memory stores, single admin bootstrap for the run) and Playwright's
+      # `webServer` option cannot portably shell out to `uv run` across the
+      # machines/runners this suite targets (see frontend/e2e/playwright.config.ts's
+      # comment) — so it is started here, once, in the background, ahead of the
+      # frontend dev server and the test run.
+      - name: Start the API in the background
+        run: |
+          nohup uv run --package flowforge uvicorn flowforge.presentation.main:app \
+            --host 127.0.0.1 --port 8000 > api.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8000/health && exit 0
+            sleep 1
+          done
+          echo "API did not become ready in time" >&2
+          cat api.log
+          exit 1
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright's chromium browser
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Start the frontend dev server in the background
+        working-directory: frontend
+        run: |
+          nohup npm run dev -- --host 127.0.0.1 --port 5173 > vite.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:5173 && exit 0
+            sleep 1
+          done
+          echo "frontend dev server did not become ready in time" >&2
+          cat vite.log
+          exit 1
+
+      - name: Run the e2e suite
+        working-directory: frontend
+        run: npm run e2e
+        env:
+          E2E_BASE_URL: http://127.0.0.1:5173
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+          retention-days: 7
