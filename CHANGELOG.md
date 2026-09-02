@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `DESIGN.md` at the repository root: the visual identity every surface
+  reads, with measured contrast for both themes.
+- A landing page under `site/`, one static file with both themes, its claims
+  traced in `site/trace.md`.
+- `docs/assets/capture.mjs` and `docs/assets/gif.py`, which seed a demo
+  deployment and produce the README hero, the landing page screenshot and the
+  walkthrough GIF.
+
+### Changed
+
+- The editor's identity: amber (the running state) replaces mint as the
+  accent, Archivo with its width axis replaces Manrope, the Vite template
+  favicon and page title are replaced by the frontier mark and "FlowOS",
+  selection is ink rather than the running colour, and node category tones
+  no longer overlap the state colours. `frontend/DESIGN.md` moved to the root.
+- The README: rewritten from a claim trace (`docs/readme-trace.md`), with a
+  try-it command proven from a fresh clone, a guarantees table that names
+  the test behind each promise, and the corrected repository URL.
+
 ## [0.4.0] - 2026-09-02
 
 ### Added

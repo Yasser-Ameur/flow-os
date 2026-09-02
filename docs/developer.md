@@ -9,7 +9,7 @@ FlowOS monorepo.
 flowos/
 ├── backend/        # Python service
 │   ├── src/flowforge/
-│   │   ├── domain/          # pure Python (stdlib only)
+│   │   ├── domain/          # pure Python, no framework imports
 │   │   ├── application/     # compiler, executor, scheduler, events, services
 │   │   ├── infrastructure/  # repositories, queues, plugins, security
 │   │   ├── observability/   # logging, metrics, tracing
@@ -21,8 +21,10 @@ flowos/
 │   └── tests/
 ├── contracts/      # flowforge-contracts — plugin protocol wire contracts
 ├── frontend/       # React + TypeScript management UI
-├── docs/           # this documentation set
+├── docs/           # this documentation set, and the README's screenshot producer under assets/
 ├── examples/       # sample workflows and a reference plugin
+├── site/           # the landing page, one static file in the identity DESIGN.md defines
+├── DESIGN.md       # the visual identity every surface reads
 └── docker-compose.yml
 ```
 
