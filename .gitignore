@@ -91,3 +91,8 @@ tmp/
 
 # Local SQLite databases (development default and reproducer runs)
 *.db
+
+# Playwright state and reports
+frontend/e2e/.auth/
+frontend/playwright-report/
+frontend/test-results/
