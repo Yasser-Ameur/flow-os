@@ -52,7 +52,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    environment:
+    environment: &api-env
       FLOWOS_ENV: production
       FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@postgres:5432/flowos
       FLOWOS_REDIS_URL: redis://redis:6379/0
@@ -60,8 +60,31 @@ services:
       #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
       FLOWOS_SECRET_ENCRYPTION_KEY: ${FLOWOS_SECRET_ENCRYPTION_KEY:-4zRaDQdNzbGm8MCLEkQ0Qvq1GDA3GkXloi4p-EMvQ7M=}
       MINIGOOGLE_URL: http://minigoogle:8080
+      # The worker service polls the queue instead; the API process would
+      # otherwise also run an in-process worker, duplicating dispatch.
+      FLOWOS_START_WORKER: "false"
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minigoogle:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["flowforge", "worker"]
+    environment: *api-env
     depends_on:
       postgres:
         condition: service_healthy
