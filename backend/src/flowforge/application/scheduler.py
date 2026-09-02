@@ -753,16 +753,24 @@ class Scheduler:
         if waiting_node_id is None:
             return state
         node = workflow.nodes.get(waiting_node_id)
-        timeout_seconds: float | None = None
+        deadline: datetime | None = None
         if node is not None:
-            raw = node.config.get("timeout_seconds")
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                timeout_seconds = float(raw)
-        deadline = (
-            datetime.now(UTC) + timedelta(seconds=timeout_seconds)
-            if timeout_seconds is not None
-            else None
-        )
+            mode = node.config.get("mode", "webhook")
+            if mode == "at":
+                # The node's own run() already refused to suspend unless
+                # resume_at was a well-formed, future ISO 8601 instant (see
+                # validate_mode in infrastructure/nodes/wait.py) -- the
+                # deadline here *is* that instant, not now + a duration.
+                raw_at = node.config.get("resume_at")
+                if isinstance(raw_at, str):
+                    try:
+                        deadline = datetime.fromisoformat(raw_at)
+                    except ValueError:
+                        deadline = None
+            else:
+                raw = node.config.get("timeout_seconds")
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    deadline = datetime.now(UTC) + timedelta(seconds=float(raw))
         return replace(state, resume_deadline=deadline, resume_token=secrets.token_urlsafe(32))
 
     async def _cancel_children(self, execution_id: ExecutionId) -> None:

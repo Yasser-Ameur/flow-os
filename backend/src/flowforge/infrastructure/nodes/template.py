@@ -77,14 +77,27 @@ def render_template(template: str, context: Mapping[str, object]) -> str:
             return "$"
         raw_path = match.group("path")
         assert raw_path is not None
-        current: object = context
-        for part in raw_path.split("."):
-            if not isinstance(current, Mapping) or part not in current:
-                raise ValueError(f"unknown template variable ${raw_path}")
-            current = current[part]
-        return _stringify(current)
+        return _stringify(resolve_variable_path(raw_path, context))
 
     return _VARIABLE.sub(replace, template)
+
+
+def resolve_variable_path(path: str, context: Mapping[str, object]) -> object:
+    """Walk a dotted ``path`` (as matched by :data:`_VARIABLE`) through *context*.
+
+    Shared by :func:`render_template` and the connector template renderer
+    (:mod:`flowforge.infrastructure.connectors`), so both resolve ``$name`` /
+    ``$path.to.value`` variables identically.
+
+    Raises:
+        ValueError: If any path segment is missing from *context*.
+    """
+    current: object = context
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            raise ValueError(f"unknown template variable ${path}")
+        current = current[part]
+    return current
 
 
 def _stringify(value: object) -> str:

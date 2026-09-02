@@ -161,6 +161,17 @@ async def test_workflow_list_returns_insertion_order() -> None:
     assert await repo.list() == (first, second)
 
 
+async def test_workflow_list_pages_with_limit_and_offset() -> None:
+    repo = InMemoryWorkflowRepository()
+    workflows = [_workflow() for _ in range(3)]
+    for workflow in workflows:
+        await repo.save(workflow)
+
+    assert await repo.list(limit=2) == (workflows[0], workflows[1])
+    assert await repo.list(limit=2, offset=2) == (workflows[2],)
+    assert await repo.list() == tuple(workflows)
+
+
 async def test_workflow_delete_removes_and_missing_raises() -> None:
     repo = InMemoryWorkflowRepository()
     workflow = _workflow()
@@ -410,6 +421,19 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+async def test_execution_list_pages_after_newest_first_ordering() -> None:
+    repo = InMemoryExecutionRepository()
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    states = [_state(started_at=base + timedelta(seconds=i)) for i in range(3)]
+    for state in states:
+        await repo.save(state)
+    newest_first = tuple(reversed(states))
+
+    assert await repo.list(limit=2) == newest_first[:2]
+    assert await repo.list(limit=2, offset=2) == newest_first[2:]
+    assert await repo.list() == newest_first
 
 
 async def test_set_parent_execution_id_stamps_the_field() -> None:

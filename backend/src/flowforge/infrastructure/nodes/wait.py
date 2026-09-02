@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
 from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
@@ -43,6 +44,45 @@ FORM_FIELD_TYPES: frozenset[str] = frozenset({"text", "textarea", "number", "boo
 #: other identifier in this codebase rather than to arbitrary JSON-string
 #: rules.
 _KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: n8n's Wait node offers four resume modes; FlowOS exposes the same four
+#: without a new mechanism -- ``interval`` and ``at`` are just a deadline with
+#: ``on_timeout: "continue"`` forced (see ``Scheduler._prepare_pause`` and
+#: ``WaitDeadlineSweeper``).
+WAIT_MODES: frozenset[str] = frozenset({"webhook", "form", "interval", "at"})
+
+
+def validate_mode(config: Mapping[str, object]) -> str | None:
+    """Return an error message if ``config``'s mode-dependent fields disagree, else ``None``.
+
+    The manifest's ``config_schema`` only checks each field's own type, not
+    the cross-field requirements a mode implies -- the same reason
+    :func:`validate_form` exists below. Checked again here, at run time, so a
+    workflow with a mismatched ``core.wait`` config fails the node outright
+    instead of pausing behind a wait nothing can ever resolve as configured.
+    """
+    mode = config.get("mode", "webhook")
+    if mode not in WAIT_MODES:
+        return f"mode must be one of {sorted(WAIT_MODES)}"
+    if mode == "interval":
+        timeout_seconds = config.get("timeout_seconds")
+        if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool):
+            return "mode 'interval' requires timeout_seconds"
+        if timeout_seconds <= 0:
+            return "mode 'interval' requires a positive timeout_seconds"
+    elif mode == "at":
+        resume_at = config.get("resume_at")
+        if not isinstance(resume_at, str) or resume_at == "":
+            return "mode 'at' requires resume_at"
+        try:
+            parsed = datetime.fromisoformat(resume_at)
+        except ValueError:
+            return "resume_at must be an ISO 8601 datetime with an offset"
+        if parsed.tzinfo is None:
+            return "resume_at must include a UTC offset"
+        if parsed <= datetime.now(UTC):
+            return "resume_at must be in the future"
+    return None
 
 
 def validate_form(form: object) -> str | None:
@@ -86,13 +126,35 @@ class WaitNode(BaseNode):
         node_type="core.wait",
         display_name="Wait",
         description=(
-            "Pauses the run here until a caller resumes it with "
-            "POST /executions/{execution_id}/resume."
+            "Pauses the run here until it is resumed, in one of four modes: "
+            "'webhook' (POST /executions/{execution_id}/resume with a JSON "
+            "payload), 'form' (a human fills in GET .../resume's rendered "
+            "form), 'interval' (resumes on its own after timeout_seconds), "
+            "or 'at' (resumes on its own at resume_at)."
         ),
         category="core",
         icon="wait",
         version="1.0.0",
         config_schema={
+            "mode": {
+                "type": "string",
+                "enum": sorted(WAIT_MODES),
+                "description": (
+                    "'webhook' (default): resumed by a caller posting a payload. "
+                    "'form': resumed by a human filling in the rendered form. "
+                    "'interval': resumes on its own after timeout_seconds elapses. "
+                    "'at': resumes on its own at resume_at."
+                ),
+                "default": "webhook",
+            },
+            "resume_at": {
+                "type": ["string", "null"],
+                "description": (
+                    "Mode 'at' only: the ISO 8601 instant (with a UTC offset) this "
+                    "wait resumes at. Must be in the future when the run pauses."
+                ),
+                "default": None,
+            },
             "reason": {
                 "type": "string",
                 "description": "Optional note explaining what the run is waiting for.",
@@ -101,7 +163,8 @@ class WaitNode(BaseNode):
                 "type": ["number", "null"],
                 "description": (
                     "Seconds to wait for a resume before the deadline sweeper acts on "
-                    "on_timeout. null (the default) waits indefinitely."
+                    "on_timeout. null (the default) waits indefinitely. Required, and "
+                    "must be positive, for mode 'interval'."
                 ),
                 "default": None,
             },
@@ -163,6 +226,9 @@ class WaitNode(BaseNode):
     )
 
     async def run(self, context: NodeContext) -> NodeResult:
+        mode_error = validate_mode(context.config)
+        if mode_error is not None:
+            return NodeResult.failure(f"invalid wait config: {mode_error}")
         form_error = validate_form(context.config.get("form"))
         if form_error is not None:
             return NodeResult.failure(f"invalid form config: {form_error}")

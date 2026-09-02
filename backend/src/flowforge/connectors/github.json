@@ -1,0 +1,112 @@
+{
+  "id": "github",
+  "display_name": "GitHub",
+  "base_url": "https://api.github.com",
+  "auth": {"type": "bearer"},
+  "docs_url": "https://docs.github.com/en/rest",
+  "operations": {
+    "create_issue": {
+      "display_name": "Create Issue",
+      "description": "Create an issue in a repository.",
+      "method": "POST",
+      "path": "/repos/$config.owner/$config.repo/issues",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "title": "Owner",
+            "description": "Repository owner (user or organization)."
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "Repository name."
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "description": "The issue title."
+          },
+          "body": {
+            "type": "string",
+            "title": "Body",
+            "description": "The issue body (Markdown)."
+          }
+        },
+        "required": ["owner", "repo", "title"]
+      },
+      "request": {
+        "json": {
+          "title": "$config.title",
+          "body": "$config.body"
+        }
+      },
+      "output": {"path": "/number"}
+    },
+    "create_issue_comment": {
+      "display_name": "Create Issue Comment",
+      "description": "Add a comment to an existing issue.",
+      "method": "POST",
+      "path": "/repos/$config.owner/$config.repo/issues/$config.issue_number/comments",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "title": "Owner",
+            "description": "Repository owner (user or organization)."
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "Repository name."
+          },
+          "issue_number": {
+            "type": "number",
+            "title": "Issue Number",
+            "description": "The number of the issue to comment on."
+          },
+          "body": {
+            "type": "string",
+            "title": "Body",
+            "description": "The comment body (Markdown)."
+          }
+        },
+        "required": ["owner", "repo", "issue_number", "body"]
+      },
+      "request": {
+        "json": {
+          "body": "$config.body"
+        }
+      },
+      "output": {"path": "/id"}
+    },
+    "get_repository": {
+      "display_name": "Get Repository",
+      "description": "Fetch a repository's details.",
+      "method": "GET",
+      "path": "/repos/$config.owner/$config.repo",
+      "effect": "read_only",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "title": "Owner",
+            "description": "Repository owner (user or organization)."
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "Repository name."
+          }
+        },
+        "required": ["owner", "repo"]
+      },
+      "output": {"path": "/full_name"}
+    }
+  }
+}

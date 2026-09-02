@@ -88,6 +88,36 @@ async def test_list_workflows_returns_created(
     assert response.json() == [{"id": created["id"], "name": "demo", "version": 1}]
 
 
+async def test_list_workflows_paginates_with_limit_and_offset(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    created = []
+    for i in range(3):
+        response = await client.post(
+            "/workflows", json=_workflow_body(f"wf-{i}"), headers=auth_headers
+        )
+        created.append(response.json())
+
+    first_page = await client.get("/workflows?limit=2", headers=auth_headers)
+    assert first_page.status_code == 200
+    assert [item["id"] for item in first_page.json()] == [created[0]["id"], created[1]["id"]]
+
+    second_page = await client.get("/workflows?limit=2&offset=2", headers=auth_headers)
+    assert second_page.status_code == 200
+    assert [item["id"] for item in second_page.json()] == [created[2]["id"]]
+
+
+async def test_list_workflows_rejects_limit_over_max(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    response = await client.get("/workflows?limit=501", headers=auth_headers)
+    assert response.status_code == 422
+
+
 async def test_get_workflow_returns_full_definition(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],

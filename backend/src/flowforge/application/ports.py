@@ -16,7 +16,6 @@ infrastructure implements:
 * :class:`PluginDiscovery` — finding plugin entry points on disk.
 * :class:`PluginHost` — starting, stopping, and communicating with plugins.
 * :class:`CredentialProvider` — resolving scoped credentials for a node.
-* :class:`SecretStore` — storing and retrieving secret material.
 * :class:`WorkflowInvoker` — submitting and observing a sub-workflow run,
   consumed by ``core.workflow.call``.
 
@@ -223,8 +222,14 @@ class WorkflowRepository(WorkflowProvider, Protocol):
         """
         ...
 
-    async def list(self) -> Sequence[Workflow]:
-        """Return every stored workflow, in insertion order."""
+    async def list(self, *, limit: int | None = None, offset: int = 0) -> Sequence[Workflow]:
+        """Return stored workflows, in insertion order.
+
+        ``limit``/``offset`` page the result (offset applied first); ``limit``
+        of ``None`` (the default) returns every workflow, unpaged, which is
+        what callers that need the whole set (reference checks, sub-workflow
+        lookups) still get without naming a limit.
+        """
         ...
 
     async def delete(self, workflow_id: WorkflowId) -> None:
@@ -260,8 +265,16 @@ class ExecutionRepository(Protocol):
         *,
         workflow_id: WorkflowId | None = None,
         parent_execution_id: ExecutionId | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> Sequence[ExecutionState]:
-        """Return snapshots, newest first, optionally filtered by workflow or parent."""
+        """Return snapshots, newest first, optionally filtered by workflow or parent.
+
+        ``limit``/``offset`` page the (already newest-first) result; ``limit``
+        of ``None`` (the default) returns every matching snapshot, unpaged,
+        which is what callers that need the whole set (the scheduler's own
+        child lookups) still get without naming a limit.
+        """
         ...
 
     async def set_parent_execution_id(
@@ -760,39 +773,6 @@ class NodeTracer(Protocol):
         attempt: int,
     ) -> AbstractContextManager[str | None]:
         """Return a context manager yielding the active trace id, if any."""
-        ...
-
-
-class SecretStore(Protocol):
-    """Stores and retrieves secret material (API keys, tokens, passwords).
-
-    Adapters must encrypt secrets at rest and never log or expose payload
-    values. The application layer accesses secrets only through this port;
-    it has no knowledge of the underlying storage mechanism.
-    """
-
-    async def put(self, key: str, value: bytes) -> None:
-        """Store *value* under *key*, encrypting at rest."""
-        ...
-
-    async def get(self, key: str) -> bytes:
-        """Retrieve the secret stored under *key*.
-
-        Raises:
-            KeyError: If no secret is stored under *key*.
-        """
-        ...
-
-    async def delete(self, key: str) -> None:
-        """Remove the secret stored under *key*.
-
-        Raises:
-            KeyError: If no secret is stored under *key*.
-        """
-        ...
-
-    async def list_keys(self) -> Sequence[str]:
-        """Return every stored key, in a stable order."""
         ...
 
 

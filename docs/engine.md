@@ -99,7 +99,9 @@ engine-level pass for its `fields` values: it renders them itself, recursing
 into nested objects/arrays, reusing `core.template`'s `$name` /
 `$path.to.value` syntax against the merged upstream inputs plus the workflow
 payload. See the [SDK guide](sdk.md) for the full bundled node list, including
-`core.set` and `core.email.smtp`.
+`core.set` and `core.email.smtp`. Integration nodes described as data rather
+than code (Slack, GitHub, Stripe, etc.) are documented separately in
+[connectors.md](connectors.md).
 
 ### Retries
 
@@ -308,6 +310,40 @@ supplied it. A required field left blank re-renders the form with `422`
 instead of resuming; success renders a plain HTML page instead of the JSON
 body. See [the API reference](api.md#resuming-with-a-form) for the full wire
 contract.
+
+### The four resume modes
+
+n8n's Wait node offers four resume modes: time interval, specific time,
+webhook, and form. `core.wait` exposes the same four through `config.mode`
+(`"webhook" | "form" | "interval" | "at"`, default `"webhook"`) — without a
+new mechanism, since two of the four are just the deadline machinery above
+with `on_timeout` forced to `"continue"`:
+
+* **`"webhook"`** (default) and **`"form"`** are exactly the two modes
+  described above: resumed by a caller's `POST .../resume` or by a human
+  filling in the rendered form. `timeout_seconds`/`on_timeout` still apply as
+  written — a caller can still set a deadline and choose whether it fails or
+  continues.
+* **`"interval"`** requires `timeout_seconds` (a positive number); the wait
+  always resumes on its own once it elapses, with output `{}`, exactly as
+  `on_timeout: "continue"` — `on_timeout` is ignored for this mode. Nothing
+  stops a caller from resuming it earlier by token, same as any other pause.
+* **`"at"`** requires `resume_at` (an ISO 8601 datetime string with a UTC
+  offset) instead of `timeout_seconds`; the deadline the scheduler stamps
+  *is* `resume_at`, not `now + timeout_seconds`, and the wait resumes on its
+  own at that instant with output `{}`, again as if `on_timeout: "continue"`.
+  `resume_at` must be in the future at the moment the run pauses — `core.wait`
+  fails the node with a configuration error otherwise, so a workflow with a
+  stale `resume_at` never actually pauses.
+
+Both `mode` and the mode's required field are validated in `run()`
+(`infrastructure.nodes.wait.validate_mode`), the same place `validate_form`
+lives and for the same reason: the manifest's `config_schema` can check a
+field's own type but not a cross-field requirement like "`interval` needs
+`timeout_seconds`". `ExecutionRead.resume_deadline` exposes the resulting
+deadline the same way for all four modes; the editor reads `mode` to decide
+whether to show a manual resume affordance or "resumes automatically at
+`<time>`".
 
 ## The event stream
 

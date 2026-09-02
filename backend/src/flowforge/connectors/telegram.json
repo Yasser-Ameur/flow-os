@@ -1,0 +1,39 @@
+{
+  "id": "telegram",
+  "display_name": "Telegram",
+  "base_url": "https://api.telegram.org",
+  "auth": {"type": "api_key"},
+  "docs_url": "https://core.telegram.org/bots/api#sendmessage",
+  "operations": {
+    "send_message": {
+      "display_name": "Send Message",
+      "description": "Send a text message through a Telegram bot.",
+      "method": "POST",
+      "path": "/bot$credential.value/sendMessage",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "chat_id": {
+            "type": "string",
+            "title": "Chat ID",
+            "description": "Unique identifier for the target chat."
+          },
+          "text": {
+            "type": "string",
+            "title": "Text",
+            "description": "The message text to send."
+          }
+        },
+        "required": ["chat_id", "text"]
+      },
+      "request": {
+        "json": {
+          "chat_id": "$config.chat_id",
+          "text": "$config.text"
+        }
+      },
+      "output": {"path": "/result/message_id"}
+    }
+  }
+}

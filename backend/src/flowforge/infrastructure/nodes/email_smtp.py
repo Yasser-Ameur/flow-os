@@ -8,9 +8,16 @@ stored ``basic`` credential (see ``config["credential"]`` in
 and password; it is required, there is no plaintext fallback.
 
 The send runs the stdlib ``smtplib`` in a worker thread (``asyncio.to_thread``)
-with a 30 second timeout. ``host`` passes the same SSRF guard as
-``core.http.request``: loopback, link-local, private, reserved, and multicast
-addresses are refused unless declared in ``FLOWOS_SMTP_ALLOWED_HOSTS``.
+with a 30 second timeout. ``host`` passes the same layered SSRF guard as
+``core.http.request``: a literal loopback/link-local/private/reserved/
+multicast address is refused outright (unless declared in
+``FLOWOS_SMTP_ALLOWED_HOSTS``), and a hostname is additionally resolved via
+DNS before connecting, with every resolved address checked the same way — the
+guard against a hostname that only *becomes* one of those addresses after
+this check runs (DNS rebinding). ``smtplib`` then connects to the resolved,
+validated address directly; the original hostname is restored onto the
+client immediately afterward so STARTTLS still verifies the certificate
+against the hostname, not the IP.
 
 This node declares ``effect=NodeEffect.UNSAFE``, so a per-attempt timeout or a
 cancelled run that reaches the executor while the send is in flight ends the
@@ -34,6 +41,7 @@ from email.message import EmailMessage
 from email.utils import make_msgid
 from ipaddress import ip_address
 
+from flowforge.infrastructure.ssrf_guard import resolve_pinned_address
 from flowforge_sdk import (
     BaseNode,
     CredentialRequirementSpec,
@@ -133,6 +141,14 @@ class SmtpEmailNode(BaseNode):
         except ValueError as exc:
             return NodeResult.failure(str(exc))
 
+        normalized_host = spec.host.rstrip(".").lower()
+        try:
+            pinned_ip = await resolve_pinned_address(
+                normalized_host, spec.port, allow_private=normalized_host in _ALLOWED_HOSTS
+            )
+        except ValueError as exc:
+            return NodeResult.failure(str(exc))
+
         # The send runs in a real OS thread: cancelling the asyncio task this
         # coroutine is awaited from (a per-attempt timeout, or the run being
         # cancelled) unblocks `await` immediately, but a thread cannot be
@@ -154,7 +170,7 @@ class SmtpEmailNode(BaseNode):
         cancel_flag = threading.Event()
         try:
             accepted, refused = await asyncio.to_thread(
-                _send, spec, self._smtp_factory, cancel_flag
+                _send, spec, pinned_ip, self._smtp_factory, cancel_flag
             )
         except asyncio.CancelledError:
             cancel_flag.set()
@@ -180,10 +196,19 @@ class _SendAbortedError(Exception):
 
 def _send(
     spec: _EmailSpec,
+    pinned_ip: str,
     factory: Callable[..., smtplib.SMTP],
     cancel_flag: threading.Event,
 ) -> tuple[list[str], list[str]]:
-    server = factory(spec.host, spec.port, timeout=_TIMEOUT_SECONDS)
+    # Connect to the pre-resolved, validated address directly (the SSRF pin),
+    # then restore the original hostname onto the client before STARTTLS: a
+    # real smtplib.SMTP records the address it connected to as `_host` and
+    # hands that to `ssl.SSLContext.wrap_socket(server_hostname=...)`, so
+    # leaving it as the IP would make certificate verification check the
+    # wrong name (or fail outright) instead of checking the hostname the
+    # operator actually configured.
+    server = factory(pinned_ip, spec.port, timeout=_TIMEOUT_SECONDS)
+    setattr(server, "_host", spec.host)  # noqa: B010
     try:
         if spec.use_tls:
             server.starttls()

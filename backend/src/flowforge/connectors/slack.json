@@ -1,0 +1,68 @@
+{
+  "id": "slack",
+  "display_name": "Slack",
+  "base_url": "https://slack.com/api",
+  "auth": {"type": "bearer"},
+  "docs_url": "https://api.slack.com/methods",
+  "operations": {
+    "send_message": {
+      "display_name": "Send Message",
+      "description": "Post a message to a Slack channel.",
+      "method": "POST",
+      "path": "/chat.postMessage",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string",
+            "title": "Channel",
+            "description": "Channel ID or name to post the message to."
+          },
+          "text": {
+            "type": "string",
+            "title": "Text",
+            "description": "The message text to send."
+          }
+        },
+        "required": ["channel", "text"]
+      },
+      "request": {
+        "json": {
+          "channel": "$config.channel",
+          "text": "$config.text"
+        }
+      },
+      "output": {"path": "/ok"}
+    },
+    "conversations_list": {
+      "display_name": "List Conversations",
+      "description": "List the conversations (channels) visible to the token.",
+      "method": "GET",
+      "path": "/conversations.list",
+      "effect": "read_only",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "number",
+            "title": "Limit",
+            "description": "Maximum number of conversations to return per page."
+          },
+          "cursor": {
+            "type": "string",
+            "title": "Cursor",
+            "description": "Pagination cursor from a previous call's response."
+          }
+        }
+      },
+      "request": {
+        "query": {
+          "limit": "$config.limit",
+          "cursor": "$config.cursor"
+        }
+      },
+      "output": {"path": "/channels"}
+    }
+  }
+}

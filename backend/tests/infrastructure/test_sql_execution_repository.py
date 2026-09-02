@@ -388,6 +388,21 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow(
     assert filtered == (recent, old)
 
 
+async def test_execution_list_pages_after_newest_first_ordering(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    states = [_state(started_at=base + timedelta(seconds=i)) for i in range(3)]
+    for state in states:
+        await repo.save(state)
+    newest_first = tuple(reversed(states))
+
+    assert await repo.list(limit=2) == newest_first[:2]
+    assert await repo.list(limit=2, offset=2) == newest_first[2:]
+    assert await repo.list() == newest_first
+
+
 async def test_set_parent_execution_id_stamps_the_column(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

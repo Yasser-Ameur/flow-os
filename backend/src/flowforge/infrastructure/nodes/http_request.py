@@ -21,14 +21,18 @@ credential it names. Whichever one resolves builds the request's
 
 from __future__ import annotations
 
-import base64
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
 
+from flowforge.infrastructure.http_client import (
+    auth_headers_for_credentials,
+    filter_response_headers,
+    parse_response_body,
+    send_request,
+)
 from flowforge.infrastructure.ssrf_guard import assert_safe_url
 from flowforge_sdk import (
     BaseNode,
@@ -78,18 +82,6 @@ _CREDENTIAL_REQUIREMENTS = (
         purpose="OAuth2 access token sent as the Authorization header",
         optional=True,
     ),
-)
-_HEADER_NAMES_TO_DROP = frozenset(
-    {
-        "transfer-encoding",
-        "content-length",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "upgrade",
-    }
 )
 
 
@@ -169,28 +161,23 @@ class HttpRequestNode(BaseNode):
             return NodeResult.failure(str(exc))
 
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport, timeout=httpx.Timeout(request.timeout)
-            ) as client:
-                response = await client.request(
-                    request.method,
-                    url,
-                    headers=request.headers or None,
-                    content=request.content,
-                    json=request.json_body,
-                )
+            response = await send_request(
+                method=request.method,
+                url=url,
+                headers=request.headers or None,
+                content=request.content,
+                json_body=request.json_body,
+                timeout_seconds=request.timeout,
+                transport=self._transport,
+            )
         except (httpx.HTTPError, ValueError) as exc:
             return NodeResult.failure(f"http request failed: {exc}")
 
         return NodeResult.success(
             {
                 "status": response.status_code,
-                "headers": {
-                    name: value
-                    for name, value in response.headers.items()
-                    if name.lower() not in _HEADER_NAMES_TO_DROP
-                },
-                "body": _parse_body(response),
+                "headers": filter_response_headers(response.headers),
+                "body": parse_response_body(response),
             }
         )
 
@@ -208,7 +195,7 @@ class HttpRequestNode(BaseNode):
         if isinstance(raw_headers, Mapping):
             headers = {str(key): _header_value(value) for key, value in raw_headers.items()}
         api_key_header = _validated_api_key_header(config)
-        headers.update(_auth_headers(config, credentials, api_key_header=api_key_header))
+        headers.update(auth_headers_for_credentials(credentials, api_key_header=api_key_header))
 
         raw_body = config.get("body")
         content: str | None = None
@@ -256,62 +243,9 @@ def _validated_api_key_header(config: Mapping[str, object]) -> str:
     return name
 
 
-def _auth_headers(
-    config: Mapping[str, object], credentials: Mapping[str, object], *, api_key_header: str
-) -> dict[str, str]:
-    """Build the authentication header from whichever credential resolved.
-
-    At most one of the node's optional requirements resolves for a given
-    ``config["credential"]`` reference, because the stored credential's own
-    type gates which requirement's ``credential_type`` matches (see
-    :mod:`flowforge.application.credentials`). Absent any resolved credential,
-    no header is added and behaviour is unchanged.
-    """
-    api_key = credentials.get("api_key")
-    if isinstance(api_key, Mapping):
-        value = api_key.get("value")
-        if isinstance(value, str) and value:
-            return {api_key_header: value}
-
-    bearer = credentials.get("bearer")
-    if isinstance(bearer, Mapping):
-        value = bearer.get("value")
-        if isinstance(value, str) and value:
-            return {"Authorization": f"Bearer {value}"}
-
-    basic = credentials.get("basic")
-    if isinstance(basic, Mapping):
-        username = basic.get("username")
-        password = basic.get("password")
-        if isinstance(username, str) and isinstance(password, str):
-            token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-            return {"Authorization": f"Basic {token}"}
-
-    oauth2 = credentials.get("oauth2_client_credentials")
-    if isinstance(oauth2, Mapping):
-        access_token = oauth2.get("access_token")
-        if isinstance(access_token, str) and access_token:
-            raw_token_type = oauth2.get("token_type")
-            token_type = (
-                raw_token_type
-                if isinstance(raw_token_type, str) and raw_token_type.strip()
-                else "Bearer"
-            )
-            return {"Authorization": f"{token_type} {access_token}"}
-
-    return {}
-
-
 def _header_value(value: object) -> str:
     if isinstance(value, (str, int, float)) and not isinstance(value, bool):
         return str(value)
     if value is None:
         return ""
     raise ValueError(f"invalid header value: {value!r}")
-
-
-def _parse_body(response: httpx.Response) -> object:
-    try:
-        return json.loads(response.text)
-    except (json.JSONDecodeError, ValueError):
-        return response.text

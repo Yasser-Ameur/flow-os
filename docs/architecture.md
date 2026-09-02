@@ -202,9 +202,11 @@ separately scaled `flowforge worker` process (same composition root, no HTTP)
 is how a self-hoster scales dispatch independently of request traffic; see
 `docs/deployment.md`.
 
-`Job` carries a `trigger` classification — `manual`, `cron`, or `webhook`.
-Today only `manual` and `webhook` triggers are submitted; recurring *cron*
-enqueueing is declared in the model but not yet wired to a scheduler backend.
+`Job` carries a `trigger` classification — `manual`, `cron`, `webhook`,
+`resume`, or `workflow` (the last for a sub-workflow submitted by
+`core.workflow.call`). `ScheduleDispatcher` (`application/schedules.py`) polls
+the schedule repository and submits a `trigger="cron"` job for every schedule
+it claims whose next fire time has passed — see the [Schedules API](api.md#schedules).
 
 ## Auth, RBAC, and secrets
 
@@ -277,14 +279,12 @@ the backend.
 
 These are honest gaps relative to the roadmap and are tracked as future work:
 
-- **Cron scheduling** — `trigger="cron"` is modeled in `Job` but no recurring
-  enqueue backend exists yet (manual and webhook triggers only).
-- **Loops** — conditional branches exist; loop constructs remain planned.
 - **Frontend tests** — vitest covers 88 cases of pure functions (no
   React-renderer/Playwright suite yet). CI runs lint, test, and build gates.
-- **Pagination** — `/workflows`, `/executions`, and `/credentials` return
-  unbounded lists; `/nodes` is inherently small (registered node types); `/audit`
-  is bounded (`limit`, default 100, max 500).
+- **Pagination** — `/workflows` and `/executions` are paginated (`limit`,
+  default 100, max 500; `offset`); `/credentials` still returns an unbounded
+  list; `/nodes` is inherently small (registered node types); `/audit` is
+  bounded (`limit`, default 100, max 500).
 - **Production stack in CI** — the PostgreSQL/Redis path is covered by
   integration tests marked `integration` (Docker) but not exercised in the
   default CI run.

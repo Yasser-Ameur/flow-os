@@ -38,13 +38,24 @@ _DEFAULT_ON_TIMEOUT = "fail"
 _VALID_ON_TIMEOUT = frozenset({"fail", "continue"})
 
 
+#: Modes that are, by definition, a deadline meant to resume the run rather
+#: than fail it -- n8n's "time interval" and "specific time" Wait modes.
+#: ``core.wait`` (infrastructure/nodes/wait.py) forces this at run time by
+#: refusing to pause with a mismatched on_timeout, but the sweeper enforces
+#: it again here from the persisted snapshot, independently of what that
+#: snapshot's ``on_timeout`` field happens to say.
+_AUTO_CONTINUE_MODES = frozenset({"interval", "at"})
+
+
 def _on_timeout_policy(state: ExecutionState) -> str:
-    """Return the waiting node's ``on_timeout`` config, defaulting to ``"fail"``.
+    """Return the waiting node's effective ``on_timeout`` policy, defaulting to ``"fail"``.
 
     Read from the execution's own ``workflow_snapshot`` -- the exact
     definition this run executed against, persisted on the executions row
     itself (not only on the checkpoint) -- rather than re-fetching the
-    (possibly since-edited) live workflow definition.
+    (possibly since-edited) live workflow definition. A wait in mode
+    ``"interval"`` or ``"at"`` always resolves as ``"continue"``: those modes
+    are themselves just a deadline meant to let the run proceed.
     """
     waiting_node_id = state.waiting_node_id
     if waiting_node_id is None:
@@ -57,6 +68,8 @@ def _on_timeout_policy(state: ExecutionState) -> str:
             continue
         config = node.get("config")
         if isinstance(config, Mapping):
+            if config.get("mode") in _AUTO_CONTINUE_MODES:
+                return "continue"
             value = config.get("on_timeout")
             if isinstance(value, str) and value in _VALID_ON_TIMEOUT:
                 return value

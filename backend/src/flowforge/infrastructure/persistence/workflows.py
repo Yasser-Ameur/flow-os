@@ -279,10 +279,15 @@ class SqlWorkflowRepository:
             raise KeyError(f"workflow {workflow_id} not found")
         return _deserialize_workflow(row)
 
-    async def list(self) -> Sequence[Workflow]:
-        """Return every stored workflow, in insertion order."""
+    async def list(self, *, limit: int | None = None, offset: int = 0) -> Sequence[Workflow]:
+        """Return stored workflows, in insertion order, optionally paged."""
+        query = select(WorkflowRow).order_by(WorkflowRow.seq)
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
         async with self._session_factory() as session:
-            rows = (await session.execute(select(WorkflowRow).order_by(WorkflowRow.seq))).scalars()
+            rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_workflow(row) for row in rows)
 
     async def delete(self, workflow_id: WorkflowId) -> None:

@@ -68,9 +68,12 @@ class InMemoryWorkflowRepository:
         """Return the workflow with the given id, or raise ``KeyError``."""
         return self._workflows[workflow_id]
 
-    async def list(self) -> Sequence[Workflow]:
-        """Return every stored workflow, in insertion order."""
-        return tuple(self._workflows.values())
+    async def list(self, *, limit: int | None = None, offset: int = 0) -> Sequence[Workflow]:
+        """Return stored workflows, in insertion order, optionally paged."""
+        workflows = tuple(self._workflows.values())
+        if limit is None:
+            return workflows
+        return workflows[offset : offset + limit]
 
     async def delete(self, workflow_id: WorkflowId) -> None:
         """Remove the workflow with the given id, or raise ``KeyError``."""
@@ -155,6 +158,8 @@ class InMemoryExecutionRepository:
         *,
         workflow_id: WorkflowId | None = None,
         parent_execution_id: ExecutionId | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> Sequence[ExecutionState]:
         """Return snapshots, newest first, optionally filtered by workflow or parent."""
         states: Iterable[ExecutionState] = self._states.values()
@@ -162,7 +167,10 @@ class InMemoryExecutionRepository:
             states = (state for state in states if state.workflow_id == workflow_id)
         if parent_execution_id is not None:
             states = (state for state in states if state.parent_execution_id == parent_execution_id)
-        return tuple(sorted(states, key=lambda state: state.started_at, reverse=True))
+        ordered = tuple(sorted(states, key=lambda state: state.started_at, reverse=True))
+        if limit is None:
+            return ordered
+        return ordered[offset : offset + limit]
 
     async def set_parent_execution_id(
         self, execution_id: ExecutionId, parent_execution_id: ExecutionId

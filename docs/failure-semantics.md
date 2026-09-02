@@ -615,3 +615,66 @@ allowing the request. Login and webhook ingestion are exactly the endpoints
 where an unbounded flood on top of a broken dependency is worse than an
 outage that visibly denies requests, so the failure mode here is the loud
 one, not the silent one.
+
+## 12. Outbound network security (SSRF)
+
+Every outbound request a workflow can trigger — `core.http.request`, the
+declarative connectors, OAuth2 client-credentials/authorization-code token
+exchange, and `core.email.smtp` — targets a URL or host that came from
+workflow or credential configuration, so all of them are candidates for
+server-side request forgery: tricking the runtime into reaching a service it
+should never see (a cloud metadata endpoint, an internal admin panel, the
+database's own port on loopback).
+
+**The guarantee.** A literal address in the URL/host is checked immediately
+(`infrastructure/ssrf_guard.assert_safe_url`): loopback, link-local, private,
+reserved, multicast, and unspecified addresses are refused, as is an obvious
+`localhost` spelling. That alone is not the guard against the interesting
+attack, DNS rebinding: a hostname that resolves to a public address at
+validation time and a private one a few milliseconds later, when the HTTP
+client re-resolves it to actually connect. `infrastructure/ssrf_guard.resolve_pinned_address`
+closes that gap by doing the one resolution that matters — `getaddrinfo` over
+both address families, with *every* returned address checked, not just the
+one used — and `infrastructure/http_client.HostPinningTransport` (wired in by
+`http_client.resolve_transport`/`send_request`, and by
+`application/oauth2.py`'s token exchange) rewrites the outgoing request's
+target to that validated address directly, so nothing downstream gets a
+second chance to resolve the hostname to something else. The `Host` header
+and the TLS `sni_hostname` extension still carry the original hostname, so
+virtual hosting and certificate verification are unaffected — only the
+socket's destination is pinned. `core.email.smtp` applies the same
+resolve-then-pin step itself (smtplib has no transport seam to hook), passing
+`smtplib.SMTP` the resolved address while restoring the original hostname
+onto the client before STARTTLS, for the same certificate-verification
+reason. An operator-configured allowlist (`FLOWOS_SMTP_ALLOWED_HOSTS`, a
+connector's own `host_allowlist`) exempts a named host from the
+private-range refusal without exempting it from resolution and pinning —
+an allowlisted internal host is reachable, but still only at the address
+that was actually checked.
+
+**Residual gaps**, named rather than silently accepted:
+
+* **TOCTOU within the pin's own lifetime is not zero, only much narrower.**
+  The resolved address is valid *as of the resolution call*; a DNS record
+  with a very short TTL could in principle change between resolution and the
+  TCP handshake a few milliseconds later. This is the same residual window
+  every "resolve, then connect to that address" mitigation has (short of the
+  OS itself supporting a resolve-and-connect-atomically primitive), and it is
+  a few milliseconds of race instead of an attacker-controlled window with no
+  time pressure at all.
+* **A redirect response is never followed for a pinned request** (`httpx`'s
+  default, `follow_redirects=False`, which nothing here overrides) — so a
+  3xx from an otherwise-allowed host cannot be used to hop to a second,
+  unvalidated one. A caller that *wants* redirects therefore does not get
+  them; this trades a feature for closing that hop cleanly rather than
+  re-validating and re-pinning a second target.
+* **A hostname that resolves to a public address the operator still
+  considers sensitive is not refused.** The guard's notion of "non-public"
+  is RFC 1918/loopback/link-local/multicast/reserved space, not an
+  operator's private threat model of "our own public IP range." Anything
+  more specific is what the connector/SMTP allowlists exist to *add*
+  restriction against, not what this guard subtracts from.
+* **A proxy or NAT between FlowOS and the target address is invisible to
+  this guard.** Pinning fixes what FlowOS itself connects to; it says
+  nothing about a network path that silently redirects a public IP to an
+  internal one further downstream.

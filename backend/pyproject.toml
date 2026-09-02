@@ -1,6 +1,6 @@
 [project]
 name = "flowforge"
-version = "0.3.0"
+version = "0.4.0"
 description = "Production-grade workflow automation platform backend."
 requires-python = ">=3.13"
 dependencies = [
@@ -43,6 +43,19 @@ flowforge = "flowforge.cli:main"
 "core.set" = "flowforge.infrastructure.nodes.set:SetNode"
 "core.email.smtp" = "flowforge.infrastructure.nodes.email_smtp:SmtpEmailNode"
 "core.workflow.call" = "flowforge.infrastructure.nodes.workflow_call:WorkflowCallNode"
+# Declarative connectors (see docs/connectors.md): each generated node class
+# lives in the same module, one entry point per (connector, operation) pair.
+"slack.send_message" = "flowforge.infrastructure.connectors:Slack_send_message"
+"slack.conversations_list" = "flowforge.infrastructure.connectors:Slack_conversations_list"
+"discord.execute_webhook" = "flowforge.infrastructure.connectors:Discord_execute_webhook"
+"telegram.send_message" = "flowforge.infrastructure.connectors:Telegram_send_message"
+"github.create_issue" = "flowforge.infrastructure.connectors:Github_create_issue"
+"github.create_issue_comment" = "flowforge.infrastructure.connectors:Github_create_issue_comment"
+"github.get_repository" = "flowforge.infrastructure.connectors:Github_get_repository"
+"gitlab.create_issue" = "flowforge.infrastructure.connectors:Gitlab_create_issue"
+"sendgrid.mail_send" = "flowforge.infrastructure.connectors:Sendgrid_mail_send"
+"stripe.retrieve_customer" = "flowforge.infrastructure.connectors:Stripe_retrieve_customer"
+"stripe.create_customer" = "flowforge.infrastructure.connectors:Stripe_create_customer"
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }

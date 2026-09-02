@@ -1,0 +1,58 @@
+{
+  "id": "stripe",
+  "display_name": "Stripe",
+  "base_url": "https://api.stripe.com/v1",
+  "auth": {"type": "basic"},
+  "docs_url": "https://docs.stripe.com/api/customers",
+  "operations": {
+    "retrieve_customer": {
+      "display_name": "Retrieve Customer",
+      "description": "Fetch a customer by ID.",
+      "method": "GET",
+      "path": "/customers/$config.customer_id",
+      "effect": "read_only",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string",
+            "title": "Customer ID",
+            "description": "The Stripe customer ID to retrieve."
+          }
+        },
+        "required": ["customer_id"]
+      },
+      "output": {"path": "/id"}
+    },
+    "create_customer": {
+      "display_name": "Create Customer",
+      "description": "Create a new customer. NOTE: sent as a JSON body rather than Stripe's real form-encoded convention; see docs/connectors.md.",
+      "method": "POST",
+      "path": "/customers",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "title": "Email",
+            "description": "The customer's email address."
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The customer's full name."
+          }
+        },
+        "required": ["email"]
+      },
+      "request": {
+        "json": {
+          "email": "$config.email",
+          "name": "$config.name"
+        }
+      },
+      "output": {"path": "/id"}
+    }
+  }
+}

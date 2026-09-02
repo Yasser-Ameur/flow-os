@@ -1,9 +1,8 @@
 """Credential resolution service.
 
 The credential service resolves scoped credentials for nodes at execution
-time. It operates exclusively through the :class:`CredentialProvider` and
-:class:`SecretStore` ports — it has no knowledge of how credentials are stored,
-encrypted, or retrieved.
+time. It operates exclusively through the :class:`CredentialProvider` port —
+it has no knowledge of how credentials are stored, encrypted, or retrieved.
 
 The service enforces the principle of least privilege: a node receives only the
 fields listed in its ``CredentialRequirement.scopes``. When scopes are empty,

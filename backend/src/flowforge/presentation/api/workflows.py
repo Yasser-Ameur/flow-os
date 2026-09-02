@@ -2,7 +2,7 @@
 
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from flowforge.application.ports import ExecutionRepository, NodeRegistry, WorkflowRepository
 from flowforge.application.workflow_validation import WorkflowSemanticValidator
@@ -43,11 +43,13 @@ router = APIRouter(prefix="/workflows", tags=["workflows"])
 async def list_workflows(
     _: User = Depends(require_permission(Permission.WORKFLOW_READ)),
     repo: WorkflowRepository = Depends(get_workflow_repository),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[WorkflowSummary]:
-    """List every stored workflow."""
+    """List stored workflows, in insertion order, paged by ``limit``/``offset``."""
     return [
         WorkflowSummary(id=workflow.id, name=workflow.name, version=workflow.version)
-        for workflow in await repo.list()
+        for workflow in await repo.list(limit=limit, offset=offset)
     ]
 
 

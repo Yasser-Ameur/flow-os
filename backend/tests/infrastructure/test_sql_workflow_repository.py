@@ -200,6 +200,19 @@ async def test_workflow_list_returns_insertion_order(
     assert await repo.list() == (first, second)
 
 
+async def test_workflow_list_pages_with_limit_and_offset(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlWorkflowRepository(session_factory)
+    workflows = [_workflow() for _ in range(3)]
+    for workflow in workflows:
+        await repo.save(workflow)
+
+    assert await repo.list(limit=2) == (workflows[0], workflows[1])
+    assert await repo.list(limit=2, offset=2) == (workflows[2],)
+    assert await repo.list() == tuple(workflows)
+
+
 async def test_workflow_delete_removes_and_missing_raises(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

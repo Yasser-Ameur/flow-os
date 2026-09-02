@@ -1,0 +1,38 @@
+{
+  "id": "discord",
+  "display_name": "Discord",
+  "base_url": "",
+  "auth": {"type": "none"},
+  "host_allowlist": ["discord.com"],
+  "docs_url": "https://discord.com/developers/docs/resources/webhook#execute-webhook",
+  "operations": {
+    "execute_webhook": {
+      "display_name": "Execute Webhook",
+      "description": "Post a message through a Discord incoming webhook.",
+      "method": "POST",
+      "path": "",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "webhook_url": {
+            "type": "string",
+            "title": "Webhook URL",
+            "description": "The full Discord webhook URL to post to (must be a discord.com URL)."
+          },
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "description": "The message text to send."
+          }
+        },
+        "required": ["webhook_url", "content"]
+      },
+      "request": {
+        "json": {
+          "content": "$config.content"
+        }
+      }
+    }
+  }
+}

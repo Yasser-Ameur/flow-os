@@ -199,6 +199,18 @@ reachable, none of which the suite above touches:
   server and the extra `postgres`-parametrised cases collect alongside the
   `sqlite` ones; leave it unset and only `sqlite` collects, unchanged.
 
+Standing up disposable containers to point those variables at (a Docker
+Desktop or Linux Docker install, not WSL/systemd):
+
+```bash
+docker run -d --name flowos-ci-postgres \
+  -e POSTGRES_USER=flowos -e POSTGRES_PASSWORD=flowos -e POSTGRES_DB=flowos \
+  -p 5432:5432 postgres:17-alpine
+
+docker run -d --name flowos-ci-redis \
+  -p 6379:6379 redis:7-alpine redis-server --appendonly no
+```
+
 ```bash
 export FLOWOS_TEST_POSTGRES_DSN=postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
 export FLOWOS_TEST_REDIS_URL=redis://localhost:6379/0
@@ -222,30 +234,118 @@ skips instead of failing every dependent fixture with a raw connection error.
 A second, narrower precondition applies only to the tests in
 `test_queue_durability.py` that use the `redis_nemesis` fixture: killing and
 reviving a server needs a controller, not just a reachable one. That
-controller is `systemctl`, optionally reached through a prefix
-(`FLOWOS_TEST_SYSTEMCTL`, default `wsl -u root --`, since these servers run in
-WSL on this workstation). A Docker-run throwaway container or a plain CI
-runner has no such unit to address, so those two tests skip with "fault
-injection needs a controllable server" whenever the first token of that
-prefix does not resolve on `PATH`, or `FLOWOS_TEST_SYSTEMCTL` is set to the
-literal `none` — the explicit opt-out CI uses. `test_checkpoint_monotonicity.py`
-and `test_execution_visibility.py` never touch a nemesis, so a missing
-controller does not affect them either way; they run whenever PostgreSQL is
-reachable.
+controller is one of two things now:
+
+- a systemd unit, reached through a prefix (`FLOWOS_TEST_SYSTEMCTL`, default
+  `wsl -u root --`, since these servers run in WSL on this workstation);
+- the Docker containers started above, addressed as `docker:<container-name>`
+  — `FLOWOS_TEST_REDIS_CONTROLLER=docker:flowos-ci-redis` and
+  `FLOWOS_TEST_POSTGRES_CONTROLLER=docker:flowos-ci-postgres`.
+
+Each service resolves its own controller variable first
+(`resolve_controller()` in `backend/tests/jepsen/nemesis.py`), falling back to
+`FLOWOS_TEST_SYSTEMCTL` when the service-specific one is unset — this is what
+lets CI point Postgres and Redis at their own containers without a systemd
+unit anywhere in the picture. The literal `none` still means what it always
+has: no controller is available, so those two tests skip with "fault
+injection needs a controllable server", whichever form is in play.
+`test_checkpoint_monotonicity.py` and `test_execution_visibility.py` never
+touch a nemesis, so a missing controller does not affect them either way; they
+run whenever PostgreSQL is reachable.
 
 ### What CI runs
 
 The `integration` job in `.github/workflows/ci.yml` runs after `quality-gates`
-against `postgres:17-alpine` and `redis:7-alpine` service containers, with
-`FLOWOS_TEST_SYSTEMCTL=none` set explicitly (there is no systemd unit behind a
-service container for a nemesis to address). It runs `alembic upgrade head`
-against the service Postgres, then the command above (jepsen, the arq Redis
-integration suite, and the full `backend/tests/infrastructure` directory with
-its PostgreSQL-parametrised cases included). Every jepsen and integration test
-that only needs a reachable PostgreSQL or Redis still runs there; only the two
-fault-injection tests in `test_queue_durability.py` skip, on purpose, with a
-reason that says why. The rest of CI (`quality-gates`, `plugin-packaging`,
-`frontend`, `live-integrations`) is unchanged and still runs on substitutes.
+against `postgres:17-alpine` and `redis:7-alpine`, started as plain `docker
+run` containers rather than GitHub Actions `services:` containers:
+
+```bash
+docker run -d --name flowos-ci-postgres \
+  -e POSTGRES_USER=flowos -e POSTGRES_PASSWORD=flowos -e POSTGRES_DB=flowos \
+  -p 5432:5432 postgres:17-alpine
+
+docker run -d --name flowos-ci-redis \
+  -p 6379:6379 redis:7-alpine redis-server --appendonly no
+```
+
+A `services:` container is a sidecar the job cannot reach with `docker kill`,
+which is exactly what fault injection needs to do to it — a plain container
+the job started itself, it can. The job waits for each with a `pg_isready`
+and `redis-cli ping` retry loop before doing anything else, runs `alembic
+upgrade head` against the container Postgres, then the command above (jepsen,
+the arq Redis integration suite, and the full `backend/tests/infrastructure`
+directory with its PostgreSQL-parametrised cases included), and finally an
+`if: always()` step that removes both containers whether the run passed or
+failed.
+
+`FLOWOS_TEST_POSTGRES_CONTROLLER=docker:flowos-ci-postgres` and
+`FLOWOS_TEST_REDIS_CONTROLLER=docker:flowos-ci-redis` point each suite's
+nemesis at the container carrying its name — `resolve_controller()` in
+`backend/tests/jepsen/nemesis.py` reads the service-specific variable first
+and falls back to `FLOWOS_TEST_SYSTEMCTL` (kept at `none` here, since there is
+still no systemd unit for a `wsl -u root --`-style controller to address).
+That means CI now runs real fault injection instead of skipping it: `kill`
+issues `docker kill --signal=KILL <container>`, the real crude SIGKILL this
+whole package is built around, not a graceful `docker stop`. `pause`/`resume`
+use `docker pause`/`docker unpause` (the freezer cgroup, the closest Docker
+analogue to `SIGSTOP`/`SIGCONT`), and revive polls the port until it actually
+answers, not just until the container is running again — a restarted
+container's postgres or redis process is not necessarily accepting
+connections yet.
+
+The two fault-injection tests in `test_queue_durability.py` that use the
+`redis_nemesis` fixture now execute against `flowos-ci-redis` instead of
+skipping (`test_checkpoint_monotonicity.py` and `test_execution_visibility.py`
+never take a nemesis fixture, so they were never affected by this either way —
+they already ran whenever PostgreSQL was reachable, and still do). The rest of
+CI (`quality-gates`, `plugin-packaging`, `frontend`, `live-integrations`) is
+unchanged and still runs on substitutes.
+
+### Running the end-to-end (Playwright) suite
+
+`frontend/e2e` drives the whole editor in a real Chromium browser: bootstrap
+the first admin, create a workflow and configure it, run it and watch it
+succeed, pause it on a `core.wait` node and resume it, and create a
+credential. Nothing in `npm test` (vitest) touches a browser or a running
+API — this suite is the only thing here that does.
+
+It needs a live API and a live frontend dev server, started by hand first
+(Playwright's `webServer` option cannot portably shell out to `uv run` across
+this repo's machines and CI runners, so it is not used here — see
+`frontend/e2e/playwright.config.ts`'s comment):
+
+```bash
+uv run --package flowforge uvicorn flowforge.presentation.main:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+cd frontend
+npm run dev -- --host 127.0.0.1 --port 5173
+```
+
+Then, from `frontend/`:
+
+```bash
+npm run e2e
+```
+
+If 8000/5173 are already taken by another dev stack, start both on 8001/5174
+instead (`VITE_PROXY_TARGET=http://127.0.0.1:8001` for the dev server) and
+point the suite at it: `E2E_BASE_URL=http://127.0.0.1:5174 npm run e2e`.
+
+The dev-mode API allows exactly one `/auth/bootstrap` call for its whole
+process lifetime, so the suite bootstraps its one admin account itself in a
+Playwright `globalSetup` (`frontend/e2e/global-setup.ts`) and saves its
+signed-in `storageState` to `frontend/e2e/.auth/`; every spec file reuses that
+session instead of bootstrapping its own. Restart the API between local runs
+of the suite (or of the same spec twice) so that single bootstrap slot is free
+again.
+
+A failed run leaves an HTML report at `frontend/playwright-report/index.html`
+— open it directly in a browser, or serve it with `npx playwright show-report`
+from `frontend/`, to see each failing step's trace, screenshots, and network
+log. CI uploads the same report (plus `frontend/test-results`) as a build
+artifact whenever the `e2e` job fails.
 
 ## Contribution workflow
 

@@ -115,6 +115,41 @@ async def test_list_executions_filters_by_workflow(
     assert [item["workflow_id"] for item in response.json()] == [str(workflow_id)]
 
 
+async def test_list_executions_paginates_newest_first(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    base = datetime.now(UTC)
+    states = [replace(_state(), started_at=base.replace(microsecond=i * 1000)) for i in range(3)]
+    for state in states:
+        await executions.save(state)
+    newest_first = sorted(states, key=lambda s: s.started_at, reverse=True)
+
+    first_page = await client.get("/executions?limit=2", headers=auth_headers)
+    assert first_page.status_code == 200
+    assert [item["execution_id"] for item in first_page.json()] == [
+        str(newest_first[0].execution_id),
+        str(newest_first[1].execution_id),
+    ]
+
+    second_page = await client.get("/executions?limit=2&offset=2", headers=auth_headers)
+    assert second_page.status_code == 200
+    assert [item["execution_id"] for item in second_page.json()] == [
+        str(newest_first[2].execution_id)
+    ]
+
+
+async def test_list_executions_rejects_limit_over_max(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    response = await client.get("/executions?limit=501", headers=auth_headers)
+    assert response.status_code == 422
+
+
 async def test_get_execution_returns_snapshot(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],

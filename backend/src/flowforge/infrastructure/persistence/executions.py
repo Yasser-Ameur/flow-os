@@ -270,6 +270,8 @@ class SqlExecutionRepository:
         *,
         workflow_id: WorkflowId | None = None,
         parent_execution_id: ExecutionId | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> Sequence[ExecutionState]:
         """Return snapshots, newest first, optionally filtered by workflow or parent."""
         query = select(ExecutionRow).order_by(
@@ -279,6 +281,10 @@ class SqlExecutionRepository:
             query = query.where(ExecutionRow.workflow_id == workflow_id)
         if parent_execution_id is not None:
             query = query.where(ExecutionRow.parent_execution_id == parent_execution_id)
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
         async with self._session_factory() as session:
             rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_state(row) for row in rows)

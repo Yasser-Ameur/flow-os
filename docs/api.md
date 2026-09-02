@@ -48,7 +48,7 @@ Succeeds only while the deployment has no accounts; afterwards answers `409`.
 
 | Method | Path                      | Permission       | Notes |
 | ------ | ------------------------- | ---------------- | ----- |
-| GET    | `/workflows`              | `workflow.read`  | List summaries |
+| GET    | `/workflows`              | `workflow.read`  | List summaries, in insertion order; `?limit=` (`1–500`, default `100`) and `?offset=` page the result |
 | POST   | `/workflows`              | `workflow.write` | Create (201) |
 | GET    | `/workflows/{id}`         | `workflow.read`  | Full definition |
 | PUT    | `/workflows/{id}`         | `workflow.write` | Replace; id preserved, version incremented |
@@ -99,7 +99,7 @@ caller must resend the current value to keep it.
 
 | Method | Path                      | Permission      | Notes |
 | ------ | ------------------------- | --------------- | ----- |
-| GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` and `?parent_execution_id=` filters |
+| GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` and `?parent_execution_id=` filters; `?limit=` (`1–500`, default `100`) and `?offset=` page the (already newest-first) result |
 | GET    | `/executions/{execution_id}` | `execution.read` | Latest snapshot |
 | POST   | `/executions/{execution_id}/cancel` | `workflow.execute` | Durably request cancellation (202) |
 | POST   | `/executions/{execution_id}/resume` | `workflow.execute` | Resume a `paused` run with a decision payload (202) |
@@ -198,6 +198,19 @@ unlimited) bounds how long a pause may sit unanswered; see
 policies and [failure semantics](failure-semantics.md#pause-and-resume) for
 what a timeout resume looks like on the wire (a `job.failed` or
 `job.succeeded` event with `trigger: "timeout"`, same as any other resume).
+
+**Resume modes.** `core.wait`'s config gains `mode`
+(`"webhook" | "form" | "interval" | "at"`, default `"webhook"`), n8n's four
+Wait modes without a new mechanism — see
+[the engine guide](engine.md#the-four-resume-modes) for the full contract.
+`"webhook"` and `"form"` are this section and the next one, unchanged.
+`"interval"` requires `timeout_seconds` and always resumes itself when it
+elapses (`on_timeout` is ignored). `"at"` requires `resume_at` (an ISO 8601
+datetime with a UTC offset, and in the future when the run pauses) instead of
+`timeout_seconds`; `resume_deadline` on the execution snapshot is `resume_at`
+itself. Both auto-resume with an empty payload — `output: {}` — exactly like
+`on_timeout: "continue"`, though a caller holding the resume token may still
+resume either one earlier, same as any other pause.
 
 ### Resuming with a form
 
@@ -427,6 +440,40 @@ optionally layering the result over those inputs) and `core.email.smtp`
 `core.http.request` additionally accepts a
 `config["credential"]` reference (`api_key`, `bearer`, `basic`, or
 `oauth2_client_credentials`) to authenticate the request.
+
+Ten more node types are generated from the declarative connector definitions
+under `backend/src/flowforge/connectors/` (see [connectors.md](connectors.md)
+for the JSON format): `slack.send_message`, `slack.conversations_list`,
+`discord.execute_webhook`, `telegram.send_message`, `github.create_issue`,
+`github.create_issue_comment`, `github.get_repository`,
+`gitlab.create_issue`, `sendgrid.mail_send`, `stripe.retrieve_customer`, and
+`stripe.create_customer`. Each shows up in `GET /nodes` like any other node
+type.
+
+## Plugins
+
+| Method | Path                        | Permission    | Notes |
+| ------ | --------------------------- | ------------- | ----- |
+| GET    | `/plugins`                  | `system.read` | Every discovered plugin, with lifecycle state and capabilities |
+| GET    | `/plugins/{capability_id}`  | `system.read` | One plugin by the capability id it publishes (404 if unknown) |
+
+A plugin entry: `plugin_id`, `capability_id`, `display_name`, `distribution`,
+`version`, `description`, `runtime`, `status` (the plugin's
+`PluginState.status` value), `healthy` (can currently accept work *and* is
+bound to a node type), `bound` (its capability won the node-type registration
+— a `ready` plugin can still be unbound if it lost a conflict), `error`,
+`discovered_at`, `initialized_at`, `ready_at`, `stopped_at`, `finished_at`,
+`active_executions`, `restart_count`, `consecutive_failures`,
+`last_crash_at`, `restart_at`, `permissions` (declared, for operator review —
+only `credentials` is actually enforced), `limits` (each `{ "limit", "value",
+"enforcement", "detail" }`, reported with enforcement status so a recorded
+limit is never mistaken for an applied one), and `nodes` (each `{
+"node_type", "display_name", "description", "category", "version",
+"required_credentials", "effect" }`).
+
+Per-execution counts, failure counts, and latencies are exported as
+Prometheus metrics (`flowos_plugin_executions_total`,
+`flowos_plugin_execution_duration_seconds`) rather than duplicated here.
 
 ## Audit
 

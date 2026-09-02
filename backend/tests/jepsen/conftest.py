@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 import pytest
 from redis.asyncio import Redis
 
-from jepsen.nemesis import Nemesis, controller_available
+from jepsen.nemesis import Nemesis, controller_available, reachability_probe, resolve_controller
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -38,6 +38,13 @@ DESTRUCTIVE = bool(os.environ.get("FLOWOS_TEST_DESTRUCTIVE"))
 
 REDIS_UNIT = os.environ.get("FLOWOS_TEST_REDIS_UNIT", "redis-server")
 POSTGRES_UNIT = os.environ.get("FLOWOS_TEST_POSTGRES_UNIT", "postgresql@16-main")
+
+#: Each service resolves its own controller first (so CI can point Postgres
+#: and Redis at their own Docker containers independently), falling back to
+#: the shared ``FLOWOS_TEST_SYSTEMCTL`` every existing invocation already
+#: sets.
+REDIS_CONTROLLER = resolve_controller("FLOWOS_TEST_REDIS_CONTROLLER")
+POSTGRES_CONTROLLER = resolve_controller("FLOWOS_TEST_POSTGRES_CONTROLLER")
 
 _CONSENT = "set FLOWOS_TEST_DESTRUCTIVE=1 to allow this suite to kill the server it connects to"
 
@@ -99,9 +106,13 @@ def postgres_dsn() -> str:
 @pytest.fixture
 def redis_nemesis() -> Iterator[Nemesis]:
     """Provide a nemesis for the Redis unit, and revive it afterwards."""
-    if not controller_available():
+    if not controller_available(REDIS_CONTROLLER):
         pytest.skip(FAULT_INJECTION_REASON)
-    nemesis = Nemesis(REDIS_UNIT)
+    nemesis = Nemesis(
+        REDIS_UNIT,
+        controller=REDIS_CONTROLLER,
+        reachable=reachability_probe(REDIS_URL, 6379) if REDIS_URL else None,
+    )
     yield nemesis
     _revive(nemesis)
 
@@ -109,9 +120,13 @@ def redis_nemesis() -> Iterator[Nemesis]:
 @pytest.fixture
 def postgres_nemesis() -> Iterator[Nemesis]:
     """Provide a nemesis for the PostgreSQL unit, and revive it afterwards."""
-    if not controller_available():
+    if not controller_available(POSTGRES_CONTROLLER):
         pytest.skip(FAULT_INJECTION_REASON)
-    nemesis = Nemesis(POSTGRES_UNIT)
+    nemesis = Nemesis(
+        POSTGRES_UNIT,
+        controller=POSTGRES_CONTROLLER,
+        reachable=reachability_probe(POSTGRES_DSN, 5432) if POSTGRES_DSN else None,
+    )
     yield nemesis
     _revive(nemesis)
 

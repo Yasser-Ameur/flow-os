@@ -1,0 +1,44 @@
+{
+  "id": "gitlab",
+  "display_name": "GitLab",
+  "base_url": "https://gitlab.com/api/v4",
+  "auth": {"type": "api_key", "header": "PRIVATE-TOKEN"},
+  "docs_url": "https://docs.gitlab.com/ee/api/issues.html#new-issue",
+  "operations": {
+    "create_issue": {
+      "display_name": "Create Issue",
+      "description": "Create an issue in a project.",
+      "method": "POST",
+      "path": "/projects/$config.project_id/issues",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "title": "Project ID",
+            "description": "The ID or URL-encoded path of the project."
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "description": "The issue title."
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "description": "The issue description (Markdown)."
+          }
+        },
+        "required": ["project_id", "title"]
+      },
+      "request": {
+        "json": {
+          "title": "$config.title",
+          "description": "$config.description"
+        }
+      },
+      "output": {"path": "/iid"}
+    }
+  }
+}

@@ -6,12 +6,15 @@ import threading
 from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
 
+import pytest
+
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.executor import WorkflowExecutor
 from flowforge.domain.execution import ErrorKind, NodeStatus
 from flowforge.domain.ids import NodeId, WorkflowId
 from flowforge.domain.policies import NodeEffect, RetryPolicy, TimeoutPolicy
 from flowforge.domain.workflow import Node, Workflow
+from flowforge.infrastructure import ssrf_guard
 from flowforge.infrastructure.nodes.email_smtp import SmtpEmailNode
 from flowforge_contracts.capability import CredentialRequirement
 from flowforge_sdk import NodeContext, NodeManifest
@@ -20,6 +23,26 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from flowforge.application.compiler import CompiledExecutionPlan
+
+
+@pytest.fixture(autouse=True)
+def _stub_dns_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make host resolution an identity function for every test in this file.
+
+    ``core.email.smtp`` now resolves and pins its configured host (see
+    :func:`flowforge.infrastructure.ssrf_guard.resolve_pinned_address`) before
+    connecting, which would otherwise mean a real DNS lookup for hostnames
+    like ``smtp.example.com`` in every test below. Returning the host itself
+    keeps every existing assertion (``instance.host == "smtp.example.com"``,
+    literal-IP rejection/allowlisting) valid without touching the network;
+    ``test_smtp_dns_rebinding_*`` below installs a different resolver to
+    exercise the DNS-rebinding guard itself.
+    """
+
+    async def _identity(host: str, port: int) -> list[str]:
+        return [host]
+
+    monkeypatch.setattr(ssrf_guard, "resolve_addresses", _identity)
 
 
 def _context(**kwargs: object) -> NodeContext:
@@ -256,6 +279,59 @@ async def test_smtp_allows_private_host_when_allowlisted(monkeypatch: object) ->
         )
     )
     assert result.succeeded
+
+
+async def test_smtp_dns_rebinding_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hostname that *resolves* to a private address is refused, not just a literal one."""
+
+    async def _rebind_to_private(host: str, port: int) -> list[str]:
+        return ["10.0.0.5"]
+
+    monkeypatch.setattr(ssrf_guard, "resolve_addresses", _rebind_to_private)
+    node = SmtpEmailNode(smtp_factory=_factory())
+    result = await node.run(
+        _context(
+            config={
+                "host": "smtp.public.example.com",
+                "from": "sender@example.com",
+                "to": "a@example.com",
+                "subject": "Hi",
+                "body_text": "hi",
+            },
+            credentials=_BASIC_CREDENTIAL,
+        )
+    )
+    assert not result.succeeded
+    assert "not allowed" in (result.error or "")
+
+
+async def test_smtp_pins_resolved_address_and_keeps_hostname_for_tls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client connects to the resolved address; the hostname is restored for STARTTLS."""
+
+    async def _resolve_public(host: str, port: int) -> list[str]:
+        return ["8.8.4.4"]
+
+    monkeypatch.setattr(ssrf_guard, "resolve_addresses", _resolve_public)
+    fake_cls = _factory()
+    node = SmtpEmailNode(smtp_factory=fake_cls)
+    result = await node.run(
+        _context(
+            config={
+                "host": "smtp.example.com",
+                "from": "sender@example.com",
+                "to": "a@example.com",
+                "subject": "Hi",
+                "body_text": "hi",
+            },
+            credentials=_BASIC_CREDENTIAL,
+        )
+    )
+    assert result.succeeded
+    (instance,) = fake_cls.instances
+    assert instance.host == "8.8.4.4"
+    assert instance._host == "smtp.example.com"
 
 
 async def test_smtp_rejects_missing_recipient() -> None:

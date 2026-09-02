@@ -37,6 +37,7 @@ import httpx
 
 from flowforge.application.credentials import CredentialResolutionError
 from flowforge.domain.credentials import CredentialType
+from flowforge.infrastructure.http_client import resolve_transport
 from flowforge.infrastructure.ssrf_guard import assert_safe_url
 
 if TYPE_CHECKING:
@@ -181,13 +182,15 @@ async def _post_token_request(
     do with the parsed body afterwards.
 
     Raises:
-        CredentialResolutionError: If ``token_url`` fails the SSRF guard, the
-            request fails at the transport level, the response is not a 2xx,
-            or the body is not JSON. The message names the credential and
-            status but never the secret or any issued token.
+        CredentialResolutionError: If ``token_url`` fails the SSRF guard, its
+            host cannot be resolved to a permitted address, the request fails
+            at the transport level, the response is not a 2xx, or the body is
+            not JSON. The message names the credential and status but never
+            the secret or any issued token.
     """
     try:
         assert_safe_url(token_url)
+        resolved_transport = await resolve_transport(token_url, transport=transport)
     except ValueError as exc:
         raise CredentialResolutionError(
             f"credential {credential_name!r} has an invalid token_url: {exc}"
@@ -195,7 +198,7 @@ async def _post_token_request(
 
     auth_header = _basic_auth_header(client_id, client_secret)
     try:
-        async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
+        async with httpx.AsyncClient(transport=resolved_transport, timeout=10.0) as client:
             response = await client.post(
                 token_url, data=data, headers={"Authorization": auth_header}
             )

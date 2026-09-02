@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel, Field, ValidationError
@@ -87,9 +87,19 @@ async def list_executions(
     parent_execution_id: ExecutionId | None = None,
     user: User = Depends(require_permission(Permission.EXECUTION_READ)),
     repo: ExecutionRepository = Depends(get_execution_repository),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[ExecutionRead]:
-    """List execution snapshots, optionally filtered by workflow or parent execution."""
-    states = await repo.list(workflow_id=workflow_id, parent_execution_id=parent_execution_id)
+    """List execution snapshots, newest first, optionally filtered by workflow or parent execution.
+
+    Paged by ``limit``/``offset``, applied after the newest-first ordering.
+    """
+    states = await repo.list(
+        workflow_id=workflow_id,
+        parent_execution_id=parent_execution_id,
+        limit=limit,
+        offset=offset,
+    )
     return [_read(state, request=request, user=user) for state in states]
 
 

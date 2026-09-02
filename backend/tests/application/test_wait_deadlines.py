@@ -11,6 +11,7 @@ output, and ``on_timeout: "fail"`` ends the run failed with
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -76,6 +77,18 @@ def _workflow(*, timeout_seconds: float | None, on_timeout: str = "fail") -> Wor
     return Workflow.create(
         workflow_id=WorkflowId(uuid4()),
         name="pausable",
+        nodes=[
+            Node(id=NodeId("wait"), node_type="wait", name="wait", config=config),
+            Node(id=NodeId("after"), node_type="echo", name="after"),
+        ],
+        edges=[Edge(id=EdgeId("wait-after"), source=NodeId("wait"), target=NodeId("after"))],
+    )
+
+
+def _mode_workflow(config: dict[str, object]) -> Workflow:
+    return Workflow.create(
+        workflow_id=WorkflowId(uuid4()),
+        name="pausable-mode",
         nodes=[
             Node(id=NodeId("wait"), node_type="wait", name="wait", config=config),
             Node(id=NodeId("after"), node_type="echo", name="after"),
@@ -371,3 +384,78 @@ async def test_timeout_cancels_a_three_level_sub_workflow_chain() -> None:
     assert b_checkpoint.state.nodes[NodeId("b_wait")].status is NodeStatus.CANCELLED
 
     assert (await executions.get(c_id)).cancel_requested_at is not None
+
+
+async def test_interval_mode_deadline_is_stamped_from_timeout_seconds() -> None:
+    queue = MemoryJobQueue()
+    workflow = _mode_workflow({"mode": "interval", "timeout_seconds": 30})
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+
+    before = datetime.now(UTC)
+    await _pause(scheduler, workflow, execution_id)
+    after = datetime.now(UTC)
+
+    stored = await executions.get(execution_id)
+    assert stored.resume_deadline is not None
+    assert before + timedelta(seconds=30) <= stored.resume_deadline <= after + timedelta(seconds=30)
+
+
+async def test_interval_mode_forces_continue_on_expiry_even_with_on_timeout_fail() -> None:
+    """``on_timeout: "fail"`` is ignored for mode 'interval': it always resumes."""
+    queue = MemoryJobQueue()
+    workflow = _mode_workflow({"mode": "interval", "timeout_seconds": 0, "on_timeout": "fail"})
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    sweeper = WaitDeadlineSweeper(executions, scheduler)
+    assert await sweeper.tick() == 1
+    assert await scheduler.run_one() is True
+
+    final = await executions.get(execution_id)
+    assert final.status is ExecutionStatus.SUCCEEDED
+    assert final.trigger == "timeout"
+
+
+async def test_at_mode_deadline_is_the_configured_instant() -> None:
+    resume_at = datetime.now(UTC) + timedelta(seconds=30)
+    queue = MemoryJobQueue()
+    workflow = _mode_workflow({"mode": "at", "resume_at": resume_at.isoformat()})
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+
+    await _pause(scheduler, workflow, execution_id)
+
+    stored = await executions.get(execution_id)
+    assert stored.resume_deadline == resume_at
+
+
+async def test_at_mode_forces_continue_on_expiry() -> None:
+    queue = MemoryJobQueue()
+    workflow = _mode_workflow(
+        {"mode": "at", "resume_at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat()}
+    )
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    sweeper = WaitDeadlineSweeper(executions, scheduler)
+    # Force the deadline into the past without waiting for real time to pass.
+    stored = await executions.get(execution_id)
+    await executions.save(replace(stored, resume_deadline=datetime.now(UTC) - timedelta(seconds=1)))
+
+    assert await sweeper.tick() == 1
+    assert await scheduler.run_one() is True
+
+    final = await executions.get(execution_id)
+    assert final.status is ExecutionStatus.SUCCEEDED
+    assert final.trigger == "timeout"

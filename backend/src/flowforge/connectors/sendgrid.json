@@ -1,0 +1,54 @@
+{
+  "id": "sendgrid",
+  "display_name": "SendGrid",
+  "base_url": "https://api.sendgrid.com/v3",
+  "auth": {"type": "bearer"},
+  "docs_url": "https://www.twilio.com/docs/sendgrid/api-reference/mail-send/mail-send",
+  "operations": {
+    "mail_send": {
+      "display_name": "Send Email",
+      "description": "Send an email through the SendGrid v3 Mail Send API.",
+      "method": "POST",
+      "path": "/mail/send",
+      "effect": "unsafe",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "title": "To",
+            "description": "Recipient email address."
+          },
+          "from": {
+            "type": "string",
+            "title": "From",
+            "description": "Sender email address."
+          },
+          "subject": {
+            "type": "string",
+            "title": "Subject",
+            "description": "Email subject line."
+          },
+          "body": {
+            "type": "string",
+            "title": "Body",
+            "description": "Plain-text email body."
+          }
+        },
+        "required": ["to", "from", "subject", "body"]
+      },
+      "request": {
+        "json": {
+          "personalizations": [
+            {"to": [{"email": "$config.to"}]}
+          ],
+          "from": {"email": "$config.from"},
+          "subject": "$config.subject",
+          "content": [
+            {"type": "text/plain", "value": "$config.body"}
+          ]
+        }
+      }
+    }
+  }
+}
