@@ -315,7 +315,7 @@ jobs:
           nohup uv run --package flowforge uvicorn flowforge.presentation.main:app \
             --host 127.0.0.1 --port 8000 > api.log 2>&1 &
           for _ in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8000/health && exit 0
+            curl -sf http://127.0.0.1:8000/health/live && exit 0
             sleep 1
           done
           echo "API did not become ready in time" >&2
