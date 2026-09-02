@@ -11,7 +11,7 @@ One row per claim on `site/index.html`. Numbers are from commands run on
 | Checkpoints every step; resumes after the worker dies | `backend/tests/application/test_scheduler.py:659` `test_resume_continues_after_worker_crash`; `backend/tests/application/test_worker_restart.py:342`, `:367` |
 | Dense `schedule_sequence`; a resumed run never reuses one | `backend/tests/application/test_scheduler.py:706` `test_repeated_resume_never_reuses_schedule_sequence` |
 | Stale worker's late write refused by the ordering mark | `backend/tests/jepsen/test_checkpoint_monotonicity.py:281`, `:321` |
-| 2,192 backend tests, 155 editor tests | `uv run --package flowforge pytest -q -p no:cacheprovider` this session: `2192 passed, 21 skipped, 11163 warnings in 107.44s`; `npm test`: `Tests 155 passed (155)` |
+| 2,188 backend tests, 155 editor tests | `uv run --package flowforge pytest -q -p no:cacheprovider -rs`, the last run before the commit: `2188 passed, 25 skipped, 11118 warnings in 138.52s`, every skip a missing Redis, PostgreSQL, MiniGoogle, NotiFly or Pulse; `npm test`: `Tests 155 passed (155)` |
 | CI kills its own PostgreSQL and Redis mid-run | `.github/workflows/ci.yml:69-188` `integration` job, `docker run` containers and `FLOWOS_TEST_*_CONTROLLER=docker:...` |
 | Coverage floor 95%, mypy strict | `.github/workflows/ci.yml:67` `coverage report --fail-under=95`; `Makefile:32-33`; mypy in `ci.yml:54-61` |
 | MIT | `LICENSE:1` |
