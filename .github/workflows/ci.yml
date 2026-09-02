@@ -66,6 +66,62 @@ jobs:
       - name: Enforce coverage floor
         run: uv run --package flowforge coverage report --fail-under=95
 
+  integration:
+    name: Integration (PostgreSQL + Redis)
+    runs-on: ubuntu-latest
+    needs: quality-gates
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: flowos
+          POSTGRES_PASSWORD: flowos
+          POSTGRES_DB: flowos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U flowos -d flowos"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      FLOWOS_TEST_POSTGRES_DSN: postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
+      FLOWOS_TEST_REDIS_URL: redis://localhost:6379/0
+      FLOWOS_TEST_DESTRUCTIVE: "1"
+      # No systemd unit controls the service containers above: fault
+      # injection (SIGKILL/SIGSTOP via systemctl) has nothing to address here,
+      # so this is explicit rather than an absent wsl binary failing loud.
+      FLOWOS_TEST_SYSTEMCTL: none
+      FLOWOS_DATABASE_URL: postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --all-packages
+
+      - name: Migrate the integration database
+        run: uv run --package flowforge alembic -c backend/alembic.ini upgrade head
+
+      - name: Run integration suites
+        run: |
+          uv run --package flowforge pytest -q backend/tests/jepsen \
+            backend/tests/infrastructure/test_arq_job_queue_integration.py \
+            backend/tests/infrastructure \
+            -p no:cacheprovider
+
   plugin-packaging:
     name: Plugin packaging
     runs-on: ubuntu-latest
