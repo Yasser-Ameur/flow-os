@@ -127,11 +127,16 @@ jobs:
           # the runner just created -- so the bind-mounted config also needs
           # to be world-writable, or that same CONFIG REWRITE fails with
           # "Permission denied" instead.
-          printf '' > /tmp/flowos-ci-redis.conf
-          chmod 0666 /tmp/flowos-ci-redis.conf
+          # CONFIG REWRITE writes a temp file next to the config and renames
+          # it over the original, so the directory must be writable by the
+          # redis user too, not only the file: mount a directory, not a file.
+          mkdir -p /tmp/flowos-ci-redis
+          printf '' > /tmp/flowos-ci-redis/redis.conf
+          chmod 0777 /tmp/flowos-ci-redis
+          chmod 0666 /tmp/flowos-ci-redis/redis.conf
           docker run -d --name flowos-ci-redis \
             -p 6379:6379 \
-            -v /tmp/flowos-ci-redis.conf:/usr/local/etc/redis/redis.conf \
+            -v /tmp/flowos-ci-redis:/usr/local/etc/redis \
             redis:7-alpine redis-server /usr/local/etc/redis/redis.conf --appendonly no
 
       - name: Wait for PostgreSQL to accept connections
