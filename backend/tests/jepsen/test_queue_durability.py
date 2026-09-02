@@ -112,6 +112,12 @@ async def durable_redis(redis_url: str) -> AsyncIterator[None]:
     the server would come back reading the file, which still says no -- so the
     change is written through with ``CONFIG REWRITE``, exactly as an operator
     making the guarantee true would have to.
+
+    The workload does not start until ``_await_aof_ready`` returns, which
+    matters for the same reason ``CONFIG REWRITE`` does: turning ``appendonly``
+    on is not itself durable. See that function for why -- in short, a kill
+    landing before its background rewrite commits loses everything written in
+    between regardless of ``appendfsync``.
     """
     client: Redis = Redis.from_url(redis_url)
     before = {
@@ -142,19 +148,37 @@ async def durable_redis(redis_url: str) -> AsyncIterator[None]:
 
 
 async def _await_aof_ready(client: Redis, within: float = 30.0) -> None:
-    """Block until the append-only file exists and is no longer being rewritten.
+    """Block until the append-only file is actually committed, not merely enabled.
 
-    Turning AOF on schedules a rewrite; until it finishes there is a window in
-    which the server reports the feature enabled and does not yet have a file
-    that could rebuild the dataset.
+    ``CONFIG SET appendonly yes`` does not write anything durable by itself --
+    Redis 7 opens a new incremental AOF and schedules a background rewrite of
+    the base file, and only once that rewrite finishes does it commit the
+    manifest naming both. Until that commit, what exists on disk is a
+    temporary manifest a restart discards outright: a ``SIGKILL`` inside this
+    window loses everything written since ``appendonly`` was turned on, fsync
+    setting notwithstanding, because there is no manifest yet for the restart
+    to find. This is what made ``test_no_acknowledged_enqueue_is_lost...``
+    fail with 100% loss the first time this suite ran against a real,
+    killable server: the workload started before the rewrite had committed.
+
+    ``aof_rewrite_in_progress`` alone under-covers this: a rewrite Redis has
+    accepted but not yet started (because another rewrite was already
+    running) reports ``aof_rewrite_scheduled`` instead, and is just as
+    uncommitted. All three flags -- enabled, not in progress, not scheduled --
+    have to hold before it is safe to say the AOF a restart would load
+    actually exists.
     """
     deadline = asyncio.get_running_loop().time() + within
     while asyncio.get_running_loop().time() < deadline:
         info = await client.info("persistence")
-        if info["aof_enabled"] == 1 and info["aof_rewrite_in_progress"] == 0:
+        if (
+            info["aof_enabled"] == 1
+            and info["aof_rewrite_in_progress"] == 0
+            and info["aof_rewrite_scheduled"] == 0
+        ):
             return
         await asyncio.sleep(0.05)
-    raise TimeoutError("redis did not finish enabling its append-only file")
+    raise TimeoutError("redis did not finish committing its append-only file")
 
 
 async def _enqueue_share(

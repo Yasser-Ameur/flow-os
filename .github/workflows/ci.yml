@@ -130,8 +130,19 @@ jobs:
           # CONFIG REWRITE writes a temp file next to the config and renames
           # it over the original, so the directory must be writable by the
           # redis user too, not only the file: mount a directory, not a file.
+          #
+          # `dir /data` is explicit rather than left to the image's default
+          # working directory: it's where the official image's Dockerfile
+          # sets WORKDIR and where its own default redis.conf points, so
+          # leaving it unset would happen to land in the same place, but a
+          # config file the durability suite depends on for real persistence
+          # should say where the AOF lives rather than rely on that being
+          # true. /data lives in the container's own writable layer, which
+          # `docker kill` + `docker start` of the *same* container keeps --
+          # only `docker rm` would drop it, and the cleanup step here does
+          # that solely after the suite has finished with the container.
           mkdir -p /tmp/flowos-ci-redis
-          printf '' > /tmp/flowos-ci-redis/redis.conf
+          printf 'dir /data\n' > /tmp/flowos-ci-redis/redis.conf
           chmod 0777 /tmp/flowos-ci-redis
           chmod 0666 /tmp/flowos-ci-redis/redis.conf
           docker run -d --name flowos-ci-redis \
