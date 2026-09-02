@@ -15,14 +15,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
+from flowforge.application.polling import poll_forever
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from flowforge.application.scheduler import Scheduler
     from flowforge.domain.ids import ScheduleId, WorkflowId
     from flowforge.domain.schedule import Schedule
-
-import asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -167,13 +167,8 @@ class ScheduleDispatcher:
         """Tick until cancelled.
 
         Unhandled failures from ``tick`` are logged and the loop keeps
-        polling, mirroring :meth:`~flowforge.application.scheduler.Scheduler.run_forever`
-        so a transient error does not kill the dispatcher -- but, unlike
-        silently suppressing it, does not discard the failure either.
+        polling; see :func:`~flowforge.application.polling.poll_forever`.
         """
-        while True:
-            try:
-                await self.tick()
-            except Exception:
-                logger.error("schedule dispatcher tick failed", exc_info=True)
-            await asyncio.sleep(poll_interval)
+        await poll_forever(
+            self.tick, interval=poll_interval, logger=logger, description="schedule dispatcher tick"
+        )

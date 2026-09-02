@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from flowforge.application.audit import AuditService
 from flowforge.application.ports import CredentialRepository
 from flowforge.domain.audit import AuditAction
-from flowforge.domain.credentials import Credential, mask
+from flowforge.domain.credentials import Credential, CredentialType, mask
 from flowforge.domain.identity import Permission, User
 from flowforge.domain.ids import CredentialId
 from flowforge.presentation.api.dependencies import (
@@ -110,6 +110,9 @@ async def delete_credential(
 
 
 def _read(credential: Credential) -> CredentialRead:
+    connected = None
+    if credential.credential_type is CredentialType.OAUTH2_AUTHORIZATION_CODE:
+        connected = "access_token" in credential.payload
     return CredentialRead(
         credential_id=credential.credential_id,
         name=credential.name,
@@ -117,4 +120,5 @@ def _read(credential: Credential) -> CredentialRead:
         payload=mask(credential.payload),
         created_at=credential.created_at,
         updated_at=credential.updated_at,
+        connected=connected,
     )

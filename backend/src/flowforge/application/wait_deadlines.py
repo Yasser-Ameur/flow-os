@@ -6,21 +6,25 @@ at the moment a run pauses (see ``Scheduler._prepare_pause``). Nothing walks
 paused executions on its own otherwise -- a pause is a row sitting in
 storage until a caller resumes or cancels it -- so :class:`WaitDeadlineSweeper`
 is the poll loop that notices an expired one and acts on the waiting node's
-``on_timeout`` policy (``"continue"``: the node succeeds with empty output;
-``"fail"``: the run ends ``FAILED`` with :attr:`~flowforge.domain.execution.ErrorKind.TIMEOUT`
-on that node), mirroring :class:`~flowforge.application.schedules.ScheduleDispatcher`'s
-poll-and-claim shape.
+``on_timeout`` policy: ``"continue"`` submits a job that resumes the node
+with an empty output, since running whatever comes after it genuinely needs
+the executor; ``"fail"`` is applied directly on the executions row by
+:meth:`~flowforge.application.scheduler.Scheduler.fail_expired_wait` --
+``ErrorKind.TIMEOUT`` on the waiting node, no job, no queue -- so a short
+deadline takes effect on time instead of queuing behind whatever this
+process's worker is already doing. Mirrors
+:class:`~flowforge.application.schedules.ScheduleDispatcher`'s poll-and-claim
+shape either way.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from flowforge.application.scheduler import TIMEOUT_FAIL_REASON
+from flowforge.application.polling import poll_forever
 from flowforge.domain.execution import ExecutionStatus
 
 if TYPE_CHECKING:
@@ -82,7 +86,7 @@ class WaitDeadlineSweeper:
         self._clock = clock
 
     async def tick(self) -> int:
-        """Claim every expired wait and submit one timeout job for each.
+        """Claim every expired wait and resolve each one per its ``on_timeout`` policy.
 
         Claiming is the same compare-and-swap the resume route itself uses
         (``PAUSED`` -> ``PENDING``): it is what lets N sweepers polling the
@@ -91,46 +95,67 @@ class WaitDeadlineSweeper:
         (another sweeper, or an ordinary resume/cancel, got there first)
         simply skips that execution.
 
+        ``on_timeout: "fail"`` is applied directly on the row
+        (:meth:`~flowforge.application.scheduler.Scheduler.fail_expired_wait`),
+        with no job and no queue involved: a job queues behind whatever this
+        process's worker is already doing, which can make a short
+        ``timeout_seconds`` take as long as that worker's current attempt --
+        observed directly, a ``timeout_seconds: 2`` wait behind a 30s
+        ``core.delay`` child failed only after 30s. ``on_timeout: "continue"``
+        still goes through a real job, because it genuinely needs the
+        executor to run whatever comes after the waiting node, which
+        ``fail_expired_wait`` deliberately cannot do.
+
         Returns:
-            The number of timeout jobs actually submitted.
+            The number of expired waits actually resolved (failed directly,
+            or handed to the scheduler as a continue job).
         """
         now = self._clock()
         expired = await self._executions.list_expired_waits(now)
-        submitted = 0
+        resolved = 0
         for state in expired:
             claimed = await self._executions.transition(
                 state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
             )
             if not claimed:
                 continue
-            reason = TIMEOUT_FAIL_REASON if _on_timeout_policy(state) == "fail" else None
-            try:
-                await self._scheduler.submit(
-                    workflow_id=state.workflow_id,
-                    payload={},
-                    trigger="timeout",
-                    resume_from=state.execution_id,
-                    reason=reason,
-                )
-            except Exception:
-                logger.error(
-                    "failed to submit timeout job for execution %s",
-                    state.execution_id,
-                    exc_info=True,
-                )
-                continue
-            submitted += 1
-        return submitted
+            if _on_timeout_policy(state) == "fail":
+                try:
+                    await self._scheduler.fail_expired_wait(state.execution_id, state.workflow_id)
+                except Exception:
+                    logger.error(
+                        "failed to apply wait timeout for execution %s",
+                        state.execution_id,
+                        exc_info=True,
+                    )
+                    continue
+            else:
+                try:
+                    await self._scheduler.submit(
+                        workflow_id=state.workflow_id,
+                        payload={},
+                        trigger="timeout",
+                        resume_from=state.execution_id,
+                    )
+                except Exception:
+                    logger.error(
+                        "failed to submit timeout job for execution %s",
+                        state.execution_id,
+                        exc_info=True,
+                    )
+                    continue
+            resolved += 1
+        return resolved
 
     async def run_forever(self, *, poll_interval: float = 5.0) -> None:
         """Tick until cancelled.
 
         Unhandled failures from ``tick`` are logged and the loop keeps
-        polling, mirroring :meth:`~flowforge.application.schedules.ScheduleDispatcher.run_forever`.
+        polling; see :func:`~flowforge.application.polling.poll_forever`.
         """
-        while True:
-            try:
-                await self.tick()
-            except Exception:
-                logger.error("wait deadline sweeper tick failed", exc_info=True)
-            await asyncio.sleep(poll_interval)
+        await poll_forever(
+            self.tick,
+            interval=poll_interval,
+            logger=logger,
+            description="wait deadline sweeper tick",
+        )

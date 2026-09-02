@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from flowforge.application.events import (
+    KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
     KIND_JOB_FAILED,
     KIND_JOB_STARTED,
@@ -20,7 +21,13 @@ from flowforge.application.events import (
 )
 from flowforge.application.scheduler import Scheduler
 from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
-from flowforge.domain.execution import ErrorKind, ExecutionState, ExecutionStatus, NodeStatus
+from flowforge.domain.execution import (
+    ErrorKind,
+    ExecutionState,
+    ExecutionStatus,
+    NodeExecution,
+    NodeStatus,
+)
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, LoopPolicy, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
@@ -949,6 +956,128 @@ async def test_scheduler_cancels_an_active_execution_and_cleans_registry() -> No
     assert await asyncio.wait_for(worker, timeout=2) is True
     assert (await executions.get(execution_id)).status is ExecutionStatus.CANCELLED
     assert await scheduler.cancel(execution_id) is False
+
+
+async def test_scheduler_acks_and_cancels_a_job_flagged_before_it_was_claimed() -> None:
+    """A cancel that outlives its worker: the flag is set on a job's row
+    before any worker ever claims it, so the claiming worker never compiles
+    or runs the workflow -- it only reports the outcome the flag decided."""
+    executions = InMemoryExecutionRepository()
+    seen: list[dict[str, object]] = []
+    bus = EventBus()
+    recorder = EventRecorder(bus)
+    workflow = _workflow([_node("a")], [])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop(seen)}),
+        executions=executions,
+        bus=bus,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+    assert await executions.request_cancel(execution_id) is True
+
+    assert await scheduler.run_one() is True
+
+    assert seen == []
+    state = await executions.get(execution_id)
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.cancel_requested_at is None
+    kinds = [event.kind for event in recorder.events]
+    assert KIND_EXECUTION_CANCELLED in kinds
+    assert KIND_JOB_FAILED in kinds
+    assert KIND_NODE_STARTED not in kinds
+
+
+async def test_executor_stops_at_the_next_batch_boundary_once_a_durable_cancel_lands() -> None:
+    """A cancel requested against a run *another* replica is executing takes
+    effect within one node attempt: the executor checks the durable flag at
+    batch boundaries, the same places ``max_duration_seconds`` is checked."""
+    executions = InMemoryExecutionRepository()
+    seen: list[str] = []
+
+    async def node_a(context: NodeContext) -> NodeResult:
+        seen.append("a")
+        # Simulates a cancel request reaching the row from an entirely
+        # different process while this node is running.
+        assert await executions.request_cancel(ExecutionId(context.execution_id))
+        return NodeResult.success()
+
+    async def node_b(context: NodeContext) -> NodeResult:
+        seen.append("b")
+        return NodeResult.success()
+
+    workflow = _workflow([_node("a"), _node("b")], [_edge("a", "b")])
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": node_a, "b": node_b}),
+        executions=executions,
+    )
+    execution_id = ExecutionId(uuid4())
+    await scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+
+    assert await scheduler.run_one() is True
+
+    assert seen == ["a"]
+    state = await executions.get(execution_id)
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.cancel_requested_at is None
+
+
+async def test_resume_of_a_cancelled_execution_is_refused() -> None:
+    """A resume job for a row that has already reached ``CANCELLED`` cannot
+    apply its payload: ``_claim_resume``'s compare-and-swap only matches
+    ``PENDING``/``PAUSED``, so a cancelled row loses the race the same way a
+    concurrent resume-vs-resume race does."""
+    executions = InMemoryExecutionRepository()
+    checkpoints = InMemoryCheckpointStore()
+    workflow = _workflow([_node("a")], [])
+    execution_id = ExecutionId(uuid4())
+    now = datetime.now(UTC)
+    await executions.save(
+        ExecutionState(
+            execution_id=execution_id,
+            workflow_id=workflow.id,
+            status=ExecutionStatus.CANCELLED,
+            started_at=now,
+            finished_at=now,
+        )
+    )
+    waiting_node = NodeExecution(NodeId("a")).start(1).suspend()
+    await checkpoints.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            workflow_version=workflow.version,
+            state=ExecutionState(
+                execution_id=execution_id,
+                workflow_id=workflow.id,
+                status=ExecutionStatus.PAUSED,
+                started_at=now,
+                nodes={NodeId("a"): waiting_node},
+            ),
+        )
+    )
+    bus = EventBus()
+    recorder = EventRecorder(bus)
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": _noop([])}),
+        executions=executions,
+        checkpoints=checkpoints,
+        bus=bus,
+    )
+    await scheduler.submit(
+        workflow_id=workflow.id, resume_from=execution_id, payload={"decision": "yes"}
+    )
+
+    assert await scheduler.run_one() is True
+
+    assert (await executions.get(execution_id)).status is ExecutionStatus.CANCELLED
+    kinds = [event.kind for event in recorder.events]
+    assert KIND_JOB_FAILED in kinds
 
 
 async def test_execution_snapshot_excludes_webhook_secret() -> None:

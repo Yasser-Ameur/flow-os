@@ -15,6 +15,7 @@ from flowforge.infrastructure.nodes import (
     FailNode,
     HttpRequestNode,
     NoopNode,
+    SetNode,
     TemplateNode,
 )
 from flowforge.infrastructure.nodes._common import merge_inputs
@@ -223,6 +224,249 @@ def test_http_manifest() -> None:
     manifest = HttpRequestNode.manifest
     assert manifest.node_type == "core.http.request"
     assert manifest.output_keys == ("status", "headers", "body")
+    assert {req.name for req in manifest.required_credentials} == {
+        "api_key",
+        "bearer",
+        "basic",
+        "oauth2_client_credentials",
+    }
+    assert all(req.optional for req in manifest.required_credentials)
+
+
+async def test_http_api_key_credential_sets_default_header() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-api-key") == "secret"
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/"},
+            credentials={"api_key": {"value": "secret"}},
+        )
+    )
+    assert result.succeeded
+
+
+async def test_http_api_key_credential_honors_custom_header() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-custom-key") == "secret"
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/", "api_key_header": "X-Custom-Key"},
+            credentials={"api_key": {"value": "secret"}},
+        )
+    )
+    assert result.succeeded
+
+
+async def test_http_bearer_credential_sets_authorization() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer tok123"
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/"},
+            credentials={"bearer": {"value": "tok123"}},
+        )
+    )
+    assert result.succeeded
+
+
+async def test_http_basic_credential_sets_authorization() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Basic dXNlcjpwYXNz"
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/"},
+            credentials={"basic": {"username": "user", "password": "pass"}},
+        )
+    )
+    assert result.succeeded
+
+
+async def test_http_oauth2_credential_sets_authorization() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer access-tok"
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/"},
+            credentials={
+                "oauth2_client_credentials": {"access_token": "access-tok", "token_type": "Bearer"}
+            },
+        )
+    )
+    assert result.succeeded
+
+
+async def test_http_without_credential_is_unchanged() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in request.headers
+        assert "x-api-key" not in request.headers
+        return httpx.Response(200, text="ok")
+
+    node = HttpRequestNode(transport=_http_transport(handler))
+    result = await node.run(_context(config={"url": "https://example.com/"}))
+    assert result.succeeded
+
+
+@pytest.mark.parametrize(
+    "header_name",
+    ["Host", "host", "Content-Length", "Transfer-Encoding", "Connection", "Authorization"],
+)
+async def test_http_rejects_forbidden_api_key_header_names(header_name: str) -> None:
+    node = HttpRequestNode()
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/", "api_key_header": header_name},
+            credentials={"api_key": {"value": "secret"}},
+        )
+    )
+    assert not result.succeeded
+    assert "api_key_header" in (result.error or "")
+
+
+@pytest.mark.parametrize(
+    "header_name",
+    ["X-API Key", "X-API:Key", "X-API\r\nKey", "X-API\nKey", ""],
+)
+async def test_http_rejects_malformed_api_key_header_names(header_name: str) -> None:
+    node = HttpRequestNode()
+    result = await node.run(
+        _context(
+            config={"url": "https://example.com/", "api_key_header": header_name},
+            credentials={"api_key": {"value": "secret"}},
+        )
+    )
+    assert not result.succeeded
+    assert "api_key_header" in (result.error or "")
+
+
+async def test_http_rejects_forbidden_api_key_header_even_without_credential() -> None:
+    """Bad configuration fails the same way whether or not a credential resolves."""
+    node = HttpRequestNode()
+    result = await node.run(
+        _context(config={"url": "https://example.com/", "api_key_header": "Host"})
+    )
+    assert not result.succeeded
+    assert "api_key_header" in (result.error or "")
+
+
+# --- core.set ----------------------------------------------------------------
+
+
+async def test_set_emits_fields_over_merged_inputs() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"status": "ready"}},
+        inputs={"n1": {"amount": 42}},
+        workflow_inputs={"user": "Bob"},
+    )
+    assert result.succeeded
+    assert result.outputs == {"amount": 42, "user": "Bob", "status": "ready"}
+
+
+async def test_set_fields_override_matching_input_keys() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"amount": 100}},
+        inputs={"n1": {"amount": 42}},
+    )
+    assert result.succeeded
+    assert result.outputs == {"amount": 100}
+
+
+async def test_set_without_keep_inputs_ignores_upstream() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"status": "ready"}, "keep_inputs": False},
+        inputs={"n1": {"amount": 42}},
+    )
+    assert result.succeeded
+    assert result.outputs == {"status": "ready"}
+
+
+async def test_set_supports_nested_field_values() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"order": {"id": 1, "items": ["a", "b"]}}},
+    )
+    assert result.succeeded
+    assert result.outputs == {"order": {"id": 1, "items": ["a", "b"]}}
+
+
+async def test_set_rejects_non_object_fields() -> None:
+    result = await _run(SetNode(), config={"fields": "nope"})
+    assert not result.succeeded
+    assert "fields" in (result.error or "")
+
+
+async def test_set_defaults_to_empty_fields() -> None:
+    result = await _run(SetNode(), config={}, inputs={"n1": {"a": 1}})
+    assert result.succeeded
+    assert result.outputs == {"a": 1}
+
+
+async def test_set_renders_a_top_level_dollar_reference_from_upstream_input() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"greeting": "hi $name"}, "keep_inputs": False},
+        inputs={"n1": {"name": "Ada"}},
+    )
+    assert result.succeeded
+    assert result.outputs == {"greeting": "hi Ada"}
+
+
+async def test_set_renders_a_nested_dollar_reference() -> None:
+    result = await _run(
+        SetNode(),
+        config={
+            "fields": {"order": {"summary": "total $order.total", "tags": ["$name", "static"]}},
+            "keep_inputs": False,
+        },
+        inputs={"n1": {"order": {"total": 9.5}, "name": "Ada"}},
+    )
+    assert result.succeeded
+    assert result.outputs == {"order": {"summary": "total 9.5", "tags": ["Ada", "static"]}}
+
+
+async def test_set_passes_non_string_values_through_unrendered() -> None:
+    result = await _run(
+        SetNode(),
+        config={
+            "fields": {"count": 3, "active": True, "missing": None},
+            "keep_inputs": False,
+        },
+    )
+    assert result.succeeded
+    assert result.outputs == {"count": 3, "active": True, "missing": None}
+
+
+async def test_set_fails_on_unknown_dollar_reference() -> None:
+    result = await _run(
+        SetNode(),
+        config={"fields": {"greeting": "hi $nope"}},
+        inputs={"n1": {"name": "Ada"}},
+    )
+    assert not result.succeeded
+    assert "nope" in (result.error or "")
+
+
+def test_set_manifest() -> None:
+    manifest = SetNode.manifest
+    assert manifest.node_type == "core.set"
+    assert manifest.effect.value == "pure"
 
 
 # --- core.template ----------------------------------------------------------

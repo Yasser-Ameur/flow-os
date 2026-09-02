@@ -11,10 +11,11 @@ periodically deletes old or excess *terminal* executions through
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+
+from flowforge.application.polling import poll_forever
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,21 +59,24 @@ class ExecutionRetention:
         before = self._clock() - self._max_age if self._max_age is not None else None
         return await self._executions.prune(before=before, keep_latest=self._max_count)
 
+    async def _tick(self) -> None:
+        """One pruning pass, logging how much it deleted."""
+        deleted = await self.prune()
+        if deleted:
+            logger.info("execution retention pruned %d execution(s)", deleted)
+
     async def run_forever(self, *, interval_seconds: float = 3600.0) -> None:
         """Prune on an interval until cancelled.
 
-        Unhandled failures are logged and the loop keeps running, mirroring
-        :meth:`~flowforge.application.scheduler.Scheduler.run_forever` so a
-        transient error does not kill the retention loop.
+        Unhandled failures are logged and the loop keeps running; see
+        :func:`~flowforge.application.polling.poll_forever`.
         """
-        while True:
-            try:
-                deleted = await self.prune()
-                if deleted:
-                    logger.info("execution retention pruned %d execution(s)", deleted)
-            except Exception:
-                logger.error("execution retention pass failed", exc_info=True)
-            await asyncio.sleep(interval_seconds)
+        await poll_forever(
+            self._tick,
+            interval=interval_seconds,
+            logger=logger,
+            description="execution retention pass",
+        )
 
 
 __all__ = ["ExecutionRetention"]

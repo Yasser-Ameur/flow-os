@@ -80,6 +80,12 @@ def _deserialize_state(row: ExecutionRow) -> ExecutionState:
             ensure_utc(row.resume_deadline) if row.resume_deadline is not None else None
         ),
         resume_token=row.resume_token,
+        cancel_requested_at=(
+            ensure_utc(row.cancel_requested_at) if row.cancel_requested_at is not None else None
+        ),
+        parent_execution_id=(
+            ExecutionId(row.parent_execution_id) if row.parent_execution_id is not None else None
+        ),
     )
 
 
@@ -159,6 +165,8 @@ class SqlExecutionRepository:
                     inputs=_inputs_json(state) or None,
                     resume_deadline=state.resume_deadline,
                     resume_token=state.resume_token,
+                    cancel_requested_at=state.cancel_requested_at,
+                    parent_execution_id=state.parent_execution_id,
                 )
             )
             try:
@@ -205,6 +213,16 @@ class SqlExecutionRepository:
                 "resume_deadline": state.resume_deadline,
                 "resume_token": state.resume_token,
             }
+            # ``cancel_requested_at`` is store-owned metadata set only by
+            # ``request_cancel``: the domain layer's own computed states
+            # (lifecycle snapshots, the executor's final result) never carry
+            # it, so writing it unconditionally from ``state`` here would
+            # clobber a cancel request that arrived between this caller's
+            # read and now. Reaching a terminal status clears it either way.
+            if state.status.value in _PRUNABLE_STATUSES:
+                values["cancel_requested_at"] = None
+            elif state.cancel_requested_at is not None:
+                values["cancel_requested_at"] = state.cancel_requested_at
             if row.workflow_version is None:
                 values["workflow_version"] = state.workflow_version
             if row.workflow_snapshot is None and snapshot:
@@ -247,16 +265,47 @@ class SqlExecutionRepository:
             raise KeyError(f"execution {execution_id} not found")
         return _deserialize_state(row)
 
-    async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
-        """Return snapshots, newest first, optionally filtered by workflow."""
+    async def list(
+        self,
+        *,
+        workflow_id: WorkflowId | None = None,
+        parent_execution_id: ExecutionId | None = None,
+    ) -> Sequence[ExecutionState]:
+        """Return snapshots, newest first, optionally filtered by workflow or parent."""
         query = select(ExecutionRow).order_by(
             ExecutionRow.started_at.desc(), ExecutionRow.execution_id.desc()
         )
         if workflow_id is not None:
             query = query.where(ExecutionRow.workflow_id == workflow_id)
+        if parent_execution_id is not None:
+            query = query.where(ExecutionRow.parent_execution_id == parent_execution_id)
         async with self._session_factory() as session:
             rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_state(row) for row in rows)
+
+    async def set_parent_execution_id(
+        self, execution_id: ExecutionId, parent_execution_id: ExecutionId
+    ) -> None:
+        """Stamp ``parent_execution_id`` via a single predicated UPDATE.
+
+        A single-column write rather than a read-modify-write of the whole
+        row: by the time
+        :class:`~flowforge.application.workflow_calls.SchedulerWorkflowInvoker`
+        calls this, the child's own executor may already be running and
+        saving progress, and a full-row write built from a snapshot read
+        earlier would race those saves (stale ``schedule_sequence``, stale
+        ``status``). Touching only this column is immune to that.
+        """
+        async with self._session_factory() as session:
+            result = await session.execute(
+                update(ExecutionRow)
+                .where(ExecutionRow.execution_id == execution_id)
+                .values(parent_execution_id=parent_execution_id)
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+            if cast("int", getattr(result, "rowcount", 0)) == 0:
+                raise KeyError(f"execution {execution_id} not found")
 
     async def list_expired_waits(self, now: datetime) -> Sequence[ExecutionState]:
         """Return ``PAUSED`` rows whose ``resume_deadline`` is at or before ``now``."""
@@ -292,6 +341,7 @@ class SqlExecutionRepository:
             "status": to.value,
             "resume_deadline": None,
             "resume_token": None,
+            "cancel_requested_at": None,
         }
         if finished_at is not None:
             values["finished_at"] = finished_at
@@ -308,6 +358,29 @@ class SqlExecutionRepository:
             await session.commit()
             rowcount = cast("int", getattr(result, "rowcount", 0))
             return rowcount > 0
+
+    async def request_cancel(self, execution_id: ExecutionId) -> bool:
+        """Stamp ``cancel_requested_at`` via a single predicated UPDATE.
+
+        See :meth:`~flowforge.application.ports.ExecutionRepository.request_cancel`.
+        Only the status predicate gates this write -- the status column
+        itself is untouched -- so ``rowcount`` alone answers whether the row
+        was still ``PENDING``/``RUNNING`` when this ran.
+        """
+        async with self._session_factory() as session:
+            result = await session.execute(
+                update(ExecutionRow)
+                .where(
+                    ExecutionRow.execution_id == execution_id,
+                    ExecutionRow.status.in_(
+                        (ExecutionStatus.PENDING.value, ExecutionStatus.RUNNING.value)
+                    ),
+                )
+                .values(cancel_requested_at=datetime.now(UTC))
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+            return cast("int", getattr(result, "rowcount", 0)) > 0
 
     async def prune(self, *, before: datetime | None, keep_latest: int | None) -> int:
         """Delete terminal executions past ``before`` or ``keep_latest``.

@@ -18,8 +18,14 @@ from flowforge.application.events import StoredEventRecords
 from flowforge.domain.errors import WorkflowVersionMismatchError
 from flowforge.domain.execution import ExecutionStatus
 
+#: Statuses with nothing left to cancel; a cancel flag never survives a save
+#: that reaches one of them.
+_TERMINAL_EXECUTION_STATUSES = frozenset(
+    {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from flowforge.application.ports import CredentialRepository
     from flowforge.domain.audit import AuditAction, AuditEvent
@@ -85,8 +91,29 @@ class InMemoryExecutionRepository:
         self._event_dropped: dict[ExecutionId, int] = {}
 
     async def save(self, state: ExecutionState) -> None:
-        """Upsert ``state`` as the latest snapshot for its execution."""
+        """Upsert ``state`` as the latest snapshot for its execution.
+
+        ``cancel_requested_at`` is store-owned metadata: it is set only by
+        :meth:`request_cancel`, and the domain layer's own computed states
+        (the scheduler's lifecycle snapshots, the executor's final result)
+        never carry it. A save that came with ``None`` therefore preserves
+        whatever this store already has on file instead of clobbering a
+        cancel request that arrived between when the caller read the row and
+        now; reaching a terminal status clears it either way, since a
+        finished execution has nothing left to cancel.
+        """
         existing = self._states.get(state.execution_id)
+        cancel_requested_at = state.cancel_requested_at
+        if (
+            cancel_requested_at is None
+            and existing is not None
+            and state.status not in _TERMINAL_EXECUTION_STATUSES
+        ):
+            cancel_requested_at = existing.cancel_requested_at
+        if state.status in _TERMINAL_EXECUTION_STATUSES:
+            cancel_requested_at = None
+        if cancel_requested_at != state.cancel_requested_at:
+            state = replace(state, cancel_requested_at=cancel_requested_at)
         if existing is not None:
             if existing.workflow_id != state.workflow_id:
                 raise ValueError(f"execution {state.execution_id} workflow identity is immutable")
@@ -110,25 +137,47 @@ class InMemoryExecutionRepository:
                 state = replace(state, workflow_version=existing.workflow_version)
             if not state.workflow_snapshot and existing.workflow_snapshot:
                 state = replace(state, workflow_snapshot=existing.workflow_snapshot)
+            # Store-owned metadata like `cancel_requested_at` above:
+            # `set_parent_execution_id` is the only writer of this field, and
+            # an ordinary save from the executor or scheduler always carries
+            # the domain default (`None`), so preserve whatever is on file
+            # instead of erasing a parent link that landed between reads.
+            if state.parent_execution_id is None and existing.parent_execution_id is not None:
+                state = replace(state, parent_execution_id=existing.parent_execution_id)
         self._states[state.execution_id] = state
 
     async def get(self, execution_id: ExecutionId) -> ExecutionState:
         """Return the latest snapshot for ``execution_id``, or raise ``KeyError``."""
         return self._states[execution_id]
 
-    async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
-        """Return snapshots, newest first, optionally filtered by workflow."""
+    async def list(
+        self,
+        *,
+        workflow_id: WorkflowId | None = None,
+        parent_execution_id: ExecutionId | None = None,
+    ) -> Sequence[ExecutionState]:
+        """Return snapshots, newest first, optionally filtered by workflow or parent."""
+        states: Iterable[ExecutionState] = self._states.values()
         if workflow_id is not None:
-            return tuple(
-                sorted(
-                    (state for state in self._states.values() if state.workflow_id == workflow_id),
-                    key=lambda state: state.started_at,
-                    reverse=True,
-                )
-            )
-        return tuple(
-            sorted(self._states.values(), key=lambda state: state.started_at, reverse=True)
-        )
+            states = (state for state in states if state.workflow_id == workflow_id)
+        if parent_execution_id is not None:
+            states = (state for state in states if state.parent_execution_id == parent_execution_id)
+        return tuple(sorted(states, key=lambda state: state.started_at, reverse=True))
+
+    async def set_parent_execution_id(
+        self, execution_id: ExecutionId, parent_execution_id: ExecutionId
+    ) -> None:
+        """Stamp ``parent_execution_id`` on an existing snapshot.
+
+        A plain synchronous dict mutation with no ``await`` in between the
+        read and the write, so nothing can interleave a concurrent ``save``
+        between them the way it could on the SQL adapter -- see
+        :meth:`~flowforge.application.ports.ExecutionRepository.set_parent_execution_id`.
+        """
+        existing = self._states.get(execution_id)
+        if existing is None:
+            raise KeyError(f"execution {execution_id} not found")
+        self._states[execution_id] = replace(existing, parent_execution_id=parent_execution_id)
 
     async def transition(
         self, execution_id: ExecutionId, *, expected: ExecutionStatus, to: ExecutionStatus
@@ -157,7 +206,22 @@ class InMemoryExecutionRepository:
             finished_at=finished_at,
             resume_deadline=None,
             resume_token=None,
+            cancel_requested_at=None,
         )
+        return True
+
+    async def request_cancel(self, execution_id: ExecutionId) -> bool:
+        """Stamp ``cancel_requested_at`` while the row is ``PENDING``/``RUNNING``.
+
+        See :meth:`~flowforge.application.ports.ExecutionRepository.request_cancel`.
+        """
+        existing = self._states.get(execution_id)
+        if existing is None or existing.status not in (
+            ExecutionStatus.PENDING,
+            ExecutionStatus.RUNNING,
+        ):
+            return False
+        self._states[execution_id] = replace(existing, cancel_requested_at=datetime.now(UTC))
         return True
 
     async def list_expired_waits(self, now: datetime) -> Sequence[ExecutionState]:
@@ -295,6 +359,26 @@ class InMemoryCredentialRepository:
     async def list(self) -> Sequence[Credential]:
         """Return every stored credential, in insertion order."""
         return tuple(self._credentials.values())
+
+    async def compare_and_swap_payload(
+        self,
+        credential_id: CredentialId,
+        *,
+        expected_access_token: str,
+        payload: Mapping[str, str],
+        updated_at: datetime,
+    ) -> bool:
+        """Replace payload/updated_at only if the stored access_token is unchanged.
+
+        No ``await`` happens between the check and the write, so this method
+        runs as one atomic step from any other coroutine's point of view --
+        asyncio only ever switches tasks at an ``await`` point.
+        """
+        current = self._credentials.get(credential_id)
+        if current is None or current.payload.get("access_token") != expected_access_token:
+            return False
+        self._credentials[credential_id] = replace(current, payload=payload, updated_at=updated_at)
+        return True
 
 
 class StoredCredentialProvider:

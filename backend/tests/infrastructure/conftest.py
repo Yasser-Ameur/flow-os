@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,14 +16,32 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+#: When set, the SQL repository suites also run against a real PostgreSQL
+#: server, in addition to the SQLite path every developer runs by default.
+POSTGRES_DSN = os.environ.get("FLOWOS_TEST_POSTGRES_DSN")
 
-@pytest.fixture
-async def db_engine() -> AsyncIterator[AsyncEngine]:
-    """Provide an in-memory SQLite engine with every table created."""
-    engine = create_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+_ENGINE_KINDS = ["sqlite"] if not POSTGRES_DSN else ["sqlite", "postgres"]
+
+
+@pytest.fixture(params=_ENGINE_KINDS)
+async def db_engine(request: pytest.FixtureRequest) -> AsyncIterator[AsyncEngine]:
+    """Provide an engine with every table created.
+
+    Always parametrised over SQLite, the byte-identical default developers
+    have always run; parametrised over PostgreSQL too when
+    ``FLOWOS_TEST_POSTGRES_DSN`` is set, so the 0.2.0 SQL repositories are
+    proven against the real store this suite targets in production.
+    """
+    if request.param == "postgres":
+        engine = create_engine(POSTGRES_DSN)
+    else:
+        engine = create_engine("sqlite+aiosqlite://", poolclass=StaticPool)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     yield engine
+    if request.param == "postgres":
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
     await engine.dispose()
 
 

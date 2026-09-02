@@ -99,10 +99,11 @@ caller must resend the current value to keep it.
 
 | Method | Path                      | Permission      | Notes |
 | ------ | ------------------------- | --------------- | ----- |
-| GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` filter |
+| GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` and `?parent_execution_id=` filters |
 | GET    | `/executions/{execution_id}` | `execution.read` | Latest snapshot |
-| POST   | `/executions/{execution_id}/cancel` | `workflow.execute` | Ask the owning worker to stop the run (202) |
+| POST   | `/executions/{execution_id}/cancel` | `workflow.execute` | Durably request cancellation (202) |
 | POST   | `/executions/{execution_id}/resume` | `workflow.execute` | Resume a `paused` run with a decision payload (202) |
+| GET    | `/executions/{execution_id}/resume` | none (resume token) | Render an HTML resume form for a caller without a platform login |
 
 A snapshot:
 
@@ -115,7 +116,9 @@ A snapshot:
   "finished_at": "2026-01-01T00:00:05Z",
   "error": null,
   "resume_token": null,
-  "resume_url": null
+  "resume_url": null,
+  "resume_form_url": null,
+  "parent_execution_id": null
 }
 ```
 
@@ -123,29 +126,41 @@ A snapshot:
 cancelled`. `error` is `{ "kind", "message", "node_id", "attempt" }` where
 `kind` is `configuration | timeout | retry_exhausted | runtime | cancelled`.
 
-`resume_token` and `resume_url` are populated only while `status` is `paused`
-*and* the caller holds `workflow.execute` — a read-only `execution.read`
-viewer never sees the token. `resume_token` is the single-use bearer
-credential a caller without a platform login presents to
+`parent_execution_id` is set when this run was started as a sub-workflow by
+another run's `core.workflow.call` node (see [engine
+docs](engine.md#sub-workflows)); `null` for a top-level run.
+`?parent_execution_id=` on `GET /executions` lists a workflow call's children.
+
+`resume_token`, `resume_url`, and `resume_form_url` are populated only while
+`status` is `paused` *and* the caller holds `workflow.execute` — a read-only
+`execution.read` viewer never sees the token. `resume_token` is the
+single-use bearer credential a caller without a platform login presents to
 `POST /executions/{execution_id}/resume` (see below); `resume_url` is that
-same route's absolute URL for convenience. Both go back to `null` the moment
-the run leaves `paused` — resumed, timed out, or cancelled — so a captured
-token cannot be replayed.
+same route's absolute URL for convenience, and `resume_form_url` is the
+`GET` route's URL with the token already attached as a query parameter — the
+one link an operator needs to open the resume form. All three go back to
+`null` the moment the run leaves `paused` — resumed, timed out, or cancelled
+— so a captured token cannot be replayed.
 
 ### Cancelling a run
 
-`POST /executions/{execution_id}/cancel` returns `202` when the request
-reached the worker that currently holds the job's claim; that worker aborts
-its in-flight attempts at the next check. It is an acceptance, not a
-completion: a run that was already finishing may still complete.
+`POST /executions/{execution_id}/cancel` on a `pending` or `running`
+execution returns `202` once the request is durably recorded on the
+execution's own row, whether or not any worker is currently running it: a
+queued job is cancelled the moment it is next claimed, and a job whose worker
+died is cancelled on redelivery instead of running again. A worker that
+happens to be running the job right now is also asked to stop cooperatively
+as a fast path, but the response does not depend on that succeeding. It is an
+acceptance, not a completion: a node already running finishes its current
+attempt, and a run that was already finishing may still complete.
 
-`404` means no such execution. `409` covers three cases that look alike from
-outside — the execution is already finished, the job is still queued and
-nobody owns it, or the request reached a worker that does not hold the claim.
-Cancellation is cooperative and reaches a run through the worker executing it,
-and is not durable: nothing records "cancel requested" for a job that is
-waiting or whose worker has died. See
-[failure semantics §9](failure-semantics.md).
+On a `paused` execution the same route answers `202` directly, with no
+worker involved at all (see [failure semantics](failure-semantics.md#cancelling-a-paused-run-needs-no-worker)).
+
+`404` means no such execution. `409` means the execution has already reached
+a terminal status. See
+[failure semantics: cancelling a run](failure-semantics.md#cancelling-a-run)
+for the exact points the flag is checked and its bound.
 
 ### Resuming a paused run
 
@@ -183,6 +198,49 @@ unlimited) bounds how long a pause may sit unanswered; see
 policies and [failure semantics](failure-semantics.md#pause-and-resume) for
 what a timeout resume looks like on the wire (a `job.failed` or
 `job.succeeded` event with `trigger: "timeout"`, same as any other resume).
+
+### Resuming with a form
+
+`core.wait`'s config gains an optional `form`:
+
+```json
+{
+  "form": {
+    "title": "Approve this run?",
+    "fields": [
+      { "key": "decision", "label": "Decision", "type": "select",
+        "required": true, "options": ["approve", "reject"] },
+      { "key": "notes", "label": "Notes", "type": "textarea", "required": false }
+    ]
+  }
+}
+```
+
+`type` is one of `text | textarea | number | boolean | select`; `key` must be
+a unique identifier among the form's fields — it becomes both the HTML
+field's name and the resume payload's key. `GET
+/executions/{execution_id}/resume?token=<resume token>` renders this as a
+self-contained HTML page — no external assets, the workflow's name, the wait
+node's `reason`, and one input per field — for a caller without a platform
+login to open directly, mirroring n8n's Wait node "form submitted" resume
+mode. A node with no `form` configured renders a bare Continue button
+instead. The token, execution-not-found, and not-paused checks are identical
+to the `POST` token path below, including the shared rate-limit budget; each
+failure renders a plain HTML page rather than a JSON error, since this route
+has no JSON caller.
+
+The rendered form posts back to `POST /executions/{execution_id}/resume` as
+`application/x-www-form-urlencoded`, with `token` carried as a hidden field
+instead of the `X-FlowOS-Resume-Token` header. The route accepts this
+alongside its existing JSON contract — a JSON client's request and response
+are unaffected. Each posted value is coerced per its field's `type` (`number`
+to a float, `boolean` to whether the checkbox's field name was present at
+all in the post, since an unchecked HTML checkbox submits nothing) before
+becoming the resume payload, exactly as if a JSON client had posted it
+directly. A required field left blank, or a `number` field that does not
+parse, re-renders the form with the entered values preserved and a `422`
+instead of resuming. A successful form submission answers a plain HTML
+"thanks" page (`200`) instead of the JSON body.
 
 ## Runs
 
@@ -275,13 +333,15 @@ manual runs.
 { "name": "stripe", "credential_type": "api_key", "payload": { "key": "sk_live_…" } }
 ```
 
-`credential_type` is one of `api_key | bearer | basic | oauth2_client_credentials`.
+`credential_type` is one of
+`api_key | bearer | basic | oauth2_client_credentials | oauth2_authorization_code`.
 Every response returns the payload **masked** (values replaced with `***`);
-plaintext is accepted only on create.
+plaintext is accepted only on create. `CredentialRead` also carries a
+`connected: bool | null` field, meaningful only for
+`oauth2_authorization_code` credentials (`null` for every other type).
 
-`oauth2_client_credentials` implements the RFC 6749 client-credentials grant
-only — the authorization-code grant (browser redirect) is out of scope, since
-FlowOS has no callback endpoint for it. Its payload:
+`oauth2_client_credentials` implements the RFC 6749 client-credentials grant.
+Its payload:
 
 ```json
 {
@@ -303,6 +363,52 @@ and passes the same SSRF guard as `core.http.request`. At resolution time the
 node receives the stored payload minus `client_secret`, plus `access_token`
 and `token_type` obtained by exchanging the client id/secret for a token.
 
+### OAuth2 authorization-code grant
+
+`oauth2_authorization_code` implements the RFC 6749 authorization-code grant
+with PKCE (RFC 7636) — the browser-redirect flow n8n uses by default for
+Google/Slack/Microsoft/GitHub-style integrations. Create it with the
+provider's endpoints and app credentials; no tokens yet:
+
+```json
+{
+  "name": "google-drive",
+  "credential_type": "oauth2_authorization_code",
+  "payload": {
+    "authorization_url": "https://accounts.example.com/o/authorize",
+    "token_url": "https://accounts.example.com/o/token",
+    "client_id": "id123",
+    "client_secret": "sh#-secret",
+    "scope": "drive.readonly"
+  }
+}
+```
+
+| Method | Path                                       | Auth        | Notes |
+| ------ | ------------------------------------------- | ----------- | ----- |
+| POST   | `/credentials/{id}/oauth2/authorize`        | `credential.write` | `{"authorization_url": "..."}` to send the browser to |
+| GET    | `/oauth2/callback?code=&state=`             | none (public) | Provider's redirect target |
+
+Connect flow: the operator calls `POST /credentials/{id}/oauth2/authorize`,
+which mints a one-time `state` and a PKCE `code_verifier`/`code_challenge`
+pair and returns the provider's authorization URL (`response_type=code`,
+`client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`,
+`code_challenge_method=S256`). The browser is sent there, the user logs in
+and approves, and the provider redirects to
+`<FLOWOS_PUBLIC_URL>/oauth2/callback?code=...&state=...`. The callback
+exchanges `code` for `access_token`/`refresh_token`/`expires_in` (the same
+Basic client authentication as the client-credentials grant), stores them on
+the credential, and redirects the browser to
+`<FLOWOS_PUBLIC_URL>/credentials?connected=<credential_id>`. If the provider
+sends `?error=...` instead of a code, the callback redirects to
+`<FLOWOS_PUBLIC_URL>/credentials?error=<error>` rather than failing. The
+pending `state` store is in-process with a 10-minute TTL; a multi-worker
+deployment needs a shared store instead.
+
+At node-resolution time, a connected credential whose `access_token` is at or
+near `expires_at` is refreshed transparently via the stored `refresh_token`;
+one that was never connected raises a resolution error naming the credential.
+
 ## Node registry
 
 | Method | Path                      | Permission  | Notes |
@@ -312,6 +418,15 @@ and `token_type` obtained by exchanging the client id/secret for a token.
 
 A manifest: `node_type`, `display_name`, `description`, `category`, `icon`,
 `version`, `input_keys`, `output_keys`, `config_schema`.
+
+Beyond the reference nodes in the example above, the bundled set includes
+`core.set` (assembles a mapping of fields, rendering `$name`/`$path.to.value`
+references against upstream inputs the same way `core.template` does, and
+optionally layering the result over those inputs) and `core.email.smtp`
+(sends an email over SMTP, authenticated by a stored `basic` credential).
+`core.http.request` additionally accepts a
+`config["credential"]` reference (`api_key`, `bearer`, `basic`, or
+`oauth2_client_credentials`) to authenticate the request.
 
 ## Audit
 

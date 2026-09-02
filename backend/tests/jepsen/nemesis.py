@@ -34,6 +34,7 @@ it -- on this workstation the servers live in WSL, so the default runs
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -45,10 +46,34 @@ DEFAULT_PREFIX = "wsl -u root --"
 # on the condition rather than on a duration.
 POLL_SECONDS = 0.1
 
+#: Opt-out value for ``FLOWOS_TEST_SYSTEMCTL``: no controller is available, so
+#: fault injection cannot run here, however reachable the server itself is.
+NO_CONTROLLER = "none"
+
 
 def systemctl_prefix() -> list[str]:
     """Return the argv prefix that reaches the servers' ``systemctl``."""
     return os.environ.get("FLOWOS_TEST_SYSTEMCTL", DEFAULT_PREFIX).split()
+
+
+def controller_available() -> bool:
+    """Report whether the configured service-manager controller can run at all.
+
+    A nemesis shells out to ``systemctl`` (optionally through a prefix such as
+    ``wsl -u root --``). On a plain CI runner there is no ``wsl`` binary and
+    nothing systemd-managed to address, so that call fails with
+    ``FileNotFoundError`` -- in setup *and* in the revive-on-teardown path --
+    rather than the clean skip a missing precondition should produce. Check
+    for that before constructing a ``Nemesis`` at all: ``FLOWOS_TEST_SYSTEMCTL``
+    set to the literal ``"none"`` opts out explicitly, and otherwise the
+    prefix's first token (``wsl``, or ``systemctl`` itself with no prefix) has
+    to resolve on ``PATH``.
+    """
+    raw = os.environ.get("FLOWOS_TEST_SYSTEMCTL", DEFAULT_PREFIX).strip()
+    if raw.lower() == NO_CONTROLLER:
+        return False
+    prefix = raw.split()
+    return bool(prefix) and shutil.which(prefix[0]) is not None
 
 
 @dataclass(frozen=True, slots=True)

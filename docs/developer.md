@@ -179,6 +179,74 @@ the SQL adapters' concurrent writes are exercised against file-backed SQLite in
 WAL mode with separate connections, which is a real race but not Postgres's
 MVCC.
 
+### Running the PostgreSQL and jepsen suites locally
+
+Three more things become executable once a disposable PostgreSQL is
+reachable, none of which the suite above touches:
+
+- `backend/tests/jepsen` — checkpoint monotonicity and execution visibility
+  proved against a real server, including killing it mid-write
+  (`FLOWOS_TEST_DESTRUCTIVE=1` because these suites `SIGKILL` the process they
+  are talking to; see `backend/tests/jepsen/conftest.py` for the full
+  precondition list). The queue-durability half of that package instead needs
+  Redis and its own systemd unit to kill.
+- `backend/tests/infrastructure/test_arq_job_queue_integration.py` — the
+  queue's ownership fence against a real Redis, not `fakeredis`.
+- The SQL repository suites under `backend/tests/infrastructure`
+  (`test_sql_*.py`, `test_db.py`) — parametrised to also run every case
+  against PostgreSQL when a DSN is configured, in addition to the SQLite path
+  every developer runs by default. Point `FLOWOS_TEST_POSTGRES_DSN` at the
+  server and the extra `postgres`-parametrised cases collect alongside the
+  `sqlite` ones; leave it unset and only `sqlite` collects, unchanged.
+
+```bash
+export FLOWOS_TEST_POSTGRES_DSN=postgresql+asyncpg://flowos:flowos@localhost:5432/flowos
+export FLOWOS_TEST_REDIS_URL=redis://localhost:6379/0
+export FLOWOS_TEST_DESTRUCTIVE=1
+
+# Migrate the target database first — this is the only place the migration
+# chain runs against real PostgreSQL rather than SQLite.
+FLOWOS_DATABASE_URL="$FLOWOS_TEST_POSTGRES_DSN" uv run --package flowforge \
+    alembic -c backend/alembic.ini upgrade head
+
+uv run --package flowforge pytest -q backend/tests/jepsen \
+    backend/tests/infrastructure/test_arq_job_queue_integration.py \
+    backend/tests/infrastructure
+```
+
+`requires_postgres()`/`requires_redis()` (`backend/tests/jepsen/conftest.py`)
+skip a whole module unless the configured DSN or URL is both set *and*
+actually reachable (a short socket probe at collection time) — a bad target
+skips instead of failing every dependent fixture with a raw connection error.
+
+A second, narrower precondition applies only to the tests in
+`test_queue_durability.py` that use the `redis_nemesis` fixture: killing and
+reviving a server needs a controller, not just a reachable one. That
+controller is `systemctl`, optionally reached through a prefix
+(`FLOWOS_TEST_SYSTEMCTL`, default `wsl -u root --`, since these servers run in
+WSL on this workstation). A Docker-run throwaway container or a plain CI
+runner has no such unit to address, so those two tests skip with "fault
+injection needs a controllable server" whenever the first token of that
+prefix does not resolve on `PATH`, or `FLOWOS_TEST_SYSTEMCTL` is set to the
+literal `none` — the explicit opt-out CI uses. `test_checkpoint_monotonicity.py`
+and `test_execution_visibility.py` never touch a nemesis, so a missing
+controller does not affect them either way; they run whenever PostgreSQL is
+reachable.
+
+### What CI runs
+
+The `integration` job in `.github/workflows/ci.yml` runs after `quality-gates`
+against `postgres:17-alpine` and `redis:7-alpine` service containers, with
+`FLOWOS_TEST_SYSTEMCTL=none` set explicitly (there is no systemd unit behind a
+service container for a nemesis to address). It runs `alembic upgrade head`
+against the service Postgres, then the command above (jepsen, the arq Redis
+integration suite, and the full `backend/tests/infrastructure` directory with
+its PostgreSQL-parametrised cases included). Every jepsen and integration test
+that only needs a reachable PostgreSQL or Redis still runs there; only the two
+fault-injection tests in `test_queue_durability.py` skip, on purpose, with a
+reason that says why. The rest of CI (`quality-gates`, `plugin-packaging`,
+`frontend`, `live-integrations`) is unchanged and still runs on substitutes.
+
 ## Contribution workflow
 
 1. Read [CONTRIBUTING.md](../CONTRIBUTING.md) and follow the

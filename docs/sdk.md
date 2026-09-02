@@ -176,6 +176,15 @@ reference implementations for plugin authors.
 | `core.condition`    | Evaluates an expression with the same engine as conditional edges; emits `result` (bool) and `value`. |
 | `core.fail`         | Always fails with a configured `message`.                                                          |
 | `core.wait`         | Pauses the run until a caller posts a decision to `POST /executions/{id}/resume`.                  |
+| `core.set`          | Assembles a mapping of configured `fields`, each string value rendered with `core.template`'s `$name`/`$path.to.value` syntax against merged inputs; optionally layered over them (`keep_inputs`, default true). |
+| `core.email.smtp`   | Sends an email over SMTP (STARTTLS by default); authenticated by a stored `basic` credential. Refuses private/loopback hosts (SSRF guard). |
+
+`core.http.request` also accepts a `config["credential"]` reference naming a
+stored `api_key`, `bearer`, `basic`, or `oauth2_client_credentials` credential;
+whichever type the stored credential is builds the request's authentication
+header (an `api_key` uses a configurable header, default `X-API-Key`; the
+others set `Authorization`). No `credential` configured behaves exactly as
+before.
 
 ### Input conventions
 

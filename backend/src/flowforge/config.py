@@ -53,6 +53,10 @@ class Settings:
         execution_retention_max: How many terminal executions to keep, oldest
             pruned first (``EXECUTION_RETENTION_MAX``, default ``10000``);
             ``0`` disables count-based pruning entirely.
+        public_url: Base URL of the deployed frontend, used to build the
+            OAuth2 authorization-code ``redirect_uri`` and the browser
+            redirect targets after the ``/oauth2/callback`` completes
+            (``PUBLIC_URL``, default ``http://localhost:5173``).
     """
 
     env: str = ENV_DEVELOPMENT
@@ -68,6 +72,7 @@ class Settings:
     start_worker: bool = True
     execution_retention_days: int = 30
     execution_retention_max: int = 10000
+    public_url: str = "http://localhost:5173"
 
     @property
     def use_production_infrastructure(self) -> bool:
@@ -117,6 +122,7 @@ class Settings:
             start_worker=_env_bool("START_WORKER", default=True),
             execution_retention_days=_env_int("EXECUTION_RETENTION_DAYS", default=30),
             execution_retention_max=_env_int("EXECUTION_RETENTION_MAX", default=10000),
+            public_url=env_value("PUBLIC_URL") or "http://localhost:5173",
         )
 
 

@@ -11,6 +11,7 @@ other, so it uses a file-backed engine in WAL mode, the same pattern
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -28,6 +29,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
     from sqlalchemy.ext.asyncio import AsyncEngine
+
+#: See ``conftest.py``: when set, the round trip and concurrency tests here
+#: also run against a real PostgreSQL server, not only file-backed SQLite.
+_POSTGRES_DSN = os.environ.get("FLOWOS_TEST_POSTGRES_DSN")
+_ENGINE_KINDS = ["sqlite"] if not _POSTGRES_DSN else ["sqlite", "postgres"]
 
 
 class RecordingScheduler:
@@ -65,21 +71,32 @@ def _schedule(*, next_run_at: datetime | None = None) -> Schedule:
     )
 
 
-@pytest.fixture
-async def file_engine(tmp_path: Any) -> AsyncIterator[AsyncEngine]:
-    """A file-backed SQLite engine in WAL mode, giving each session its own connection."""
-    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'schedules.db'}")
+@pytest.fixture(params=_ENGINE_KINDS)
+async def file_engine(request: pytest.FixtureRequest, tmp_path: Any) -> AsyncIterator[AsyncEngine]:
+    """A real multi-connection engine, giving each session its own connection.
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _configure(dbapi_connection: Any, _record: Any) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=2000")
-        cursor.close()
+    File-backed SQLite in WAL mode by default; PostgreSQL too when
+    ``FLOWOS_TEST_POSTGRES_DSN`` is set, since it already gives independent
+    connections without a WAL workaround.
+    """
+    if request.param == "postgres":
+        engine = create_engine(_POSTGRES_DSN)
+    else:
+        engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'schedules.db'}")
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _configure(dbapi_connection: Any, _record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=2000")
+            cursor.close()
 
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     yield engine
+    if request.param == "postgres":
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
     await engine.dispose()
 
 

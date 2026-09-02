@@ -218,6 +218,94 @@ async def test_oauth2_credential_rejects_unsafe_token_url(
     assert response.status_code == 422
 
 
+async def test_bearer_credential_read_reports_connected_as_none(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+    created = await _create_credential(client, token)
+
+    assert created.json()["connected"] is None
+
+
+async def test_oauth2_authorization_code_credential_reports_connected_false_before_connecting(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    created = await client.post(
+        "/credentials",
+        json={
+            "name": "google-drive",
+            "credential_type": "oauth2_authorization_code",
+            "payload": {
+                "authorization_url": "https://accounts.example.com/authorize",
+                "token_url": "https://accounts.example.com/token",
+                "client_id": "id123",
+                "client_secret": "sh#-secret",
+            },
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert created.status_code == 201
+    body = created.json()
+    assert body["connected"] is False
+    assert body["payload"]["client_secret"] == "***"
+
+
+async def test_oauth2_authorization_code_requires_authorization_url(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    response = await client.post(
+        "/credentials",
+        json={
+            "name": "google-drive",
+            "credential_type": "oauth2_authorization_code",
+            "payload": {
+                "token_url": "https://accounts.example.com/token",
+                "client_id": "id123",
+                "client_secret": "sh#-secret",
+            },
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_oauth2_authorization_code_rejects_unsafe_authorization_url(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    response = await client.post(
+        "/credentials",
+        json={
+            "name": "google-drive",
+            "credential_type": "oauth2_authorization_code",
+            "payload": {
+                "authorization_url": "http://127.0.0.1/authorize",
+                "token_url": "https://accounts.example.com/token",
+                "client_id": "id123",
+                "client_secret": "sh#-secret",
+            },
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
 async def test_credential_delete_missing_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
     app, client = api
     await _create_user(app, roles=[Role.OPERATOR])

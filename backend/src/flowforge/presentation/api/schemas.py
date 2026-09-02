@@ -11,6 +11,7 @@ from flowforge.domain.identity import Role
 from flowforge.infrastructure.ssrf_guard import assert_safe_url
 
 _OAUTH2_REQUIRED_KEYS = ("token_url", "client_id", "client_secret")
+_OAUTH2_AUTH_CODE_REQUIRED_KEYS = ("authorization_url", "token_url", "client_id", "client_secret")
 
 
 class WorkflowSummary(BaseModel):
@@ -137,12 +138,34 @@ class ExecutionRead(BaseModel):
             "conditions as resume_token."
         ),
     )
+    resume_form_url: str | None = Field(
+        default=None,
+        description=(
+            "GET target rendering a self-contained HTML resume form for a caller "
+            "without a platform login, present under the same conditions as "
+            "resume_token."
+        ),
+    )
+    cancel_requested_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When a cancel was requested for a pending or running execution; "
+            "honoured by whichever worker next touches the run."
+        ),
+    )
     resume_deadline: datetime | None = Field(
         default=None,
         description=(
             "UTC instant past which a paused execution's wait is resumed or "
             "failed by the platform, per the wait node's on_timeout; null when "
             "the wait has no timeout or the execution is not paused."
+        ),
+    )
+    parent_execution_id: UUID | None = Field(
+        default=None,
+        description=(
+            "Execution that invoked this one as a sub-workflow via "
+            "core.workflow.call; null for a top-level run."
         ),
     )
 
@@ -182,17 +205,35 @@ class CredentialCreate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_oauth2_payload(self) -> "CredentialCreate":
-        if self.credential_type is not CredentialType.OAUTH2_CLIENT_CREDENTIALS:
+        if self.credential_type is CredentialType.OAUTH2_CLIENT_CREDENTIALS:
+            missing = [
+                key for key in _OAUTH2_REQUIRED_KEYS if not self.payload.get(key, "").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"oauth2_client_credentials payload missing required keys: {', '.join(missing)}"
+                )
+            try:
+                assert_safe_url(self.payload["token_url"])
+            except ValueError as exc:
+                raise ValueError(f"invalid token_url: {exc}") from exc
             return self
-        missing = [key for key in _OAUTH2_REQUIRED_KEYS if not self.payload.get(key, "").strip()]
-        if missing:
-            raise ValueError(
-                f"oauth2_client_credentials payload missing required keys: {', '.join(missing)}"
-            )
-        try:
-            assert_safe_url(self.payload["token_url"])
-        except ValueError as exc:
-            raise ValueError(f"invalid token_url: {exc}") from exc
+        if self.credential_type is CredentialType.OAUTH2_AUTHORIZATION_CODE:
+            missing = [
+                key
+                for key in _OAUTH2_AUTH_CODE_REQUIRED_KEYS
+                if not self.payload.get(key, "").strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"oauth2_authorization_code payload missing required keys: {', '.join(missing)}"
+                )
+            for url_key in ("authorization_url", "token_url"):
+                try:
+                    assert_safe_url(self.payload[url_key])
+                except ValueError as exc:
+                    raise ValueError(f"invalid {url_key}: {exc}") from exc
+            return self
         return self
 
 
@@ -205,7 +246,13 @@ class CredentialSummary(BaseModel):
 
 
 class CredentialRead(BaseModel):
-    """A serialized credential with masked payload."""
+    """A serialized credential with masked payload.
+
+    ``connected`` is only meaningful for ``oauth2_authorization_code``
+    credentials, where it reports whether the browser OAuth2 dance
+    (``/credentials/{id}/oauth2/authorize`` -> ``/oauth2/callback``) has
+    completed; it is ``None`` for every other credential type.
+    """
 
     credential_id: UUID
     name: str
@@ -213,6 +260,7 @@ class CredentialRead(BaseModel):
     payload: dict[str, str]
     created_at: datetime
     updated_at: datetime
+    connected: bool | None = None
 
 
 class AuditEventRead(BaseModel):

@@ -1,12 +1,15 @@
 """Execution history endpoints."""
 
 import hmac
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import OAuth2PasswordBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthenticationError, AuthService
@@ -36,6 +39,11 @@ from flowforge.presentation.api.dependencies import (
     require_permission,
 )
 from flowforge.presentation.api.schemas import ErrorRead, ExecutionRead
+from flowforge.presentation.api.wait_forms import (
+    coerce_form_payload,
+    render_form,
+    render_message,
+)
 from flowforge.presentation.api.webhooks import WEBHOOK_RATE_LIMIT, WEBHOOK_RATE_WINDOW_SECONDS
 
 _TERMINAL_EXECUTION_STATUSES = frozenset(
@@ -76,11 +84,12 @@ class ResumeExecutionResponse(BaseModel):
 async def list_executions(
     request: Request,
     workflow_id: WorkflowId | None = None,
+    parent_execution_id: ExecutionId | None = None,
     user: User = Depends(require_permission(Permission.EXECUTION_READ)),
     repo: ExecutionRepository = Depends(get_execution_repository),
 ) -> list[ExecutionRead]:
-    """List execution snapshots, optionally filtered by workflow."""
-    states = await repo.list(workflow_id=workflow_id)
+    """List execution snapshots, optionally filtered by workflow or parent execution."""
+    states = await repo.list(workflow_id=workflow_id, parent_execution_id=parent_execution_id)
     return [_read(state, request=request, user=user) for state in states]
 
 
@@ -107,13 +116,21 @@ async def cancel_execution(
     repo: ExecutionRepository = Depends(get_execution_repository),
     scheduler: Scheduler = Depends(get_scheduler),
 ) -> Response:
-    """Request cancellation of a running -- or paused -- execution.
+    """Request cancellation of a ``pending``, ``running``, or ``paused`` execution.
 
-    A ``running`` execution is cancelled cooperatively through the worker
-    holding its job claim (see :meth:`Scheduler.cancel`). A ``paused``
-    execution has no such worker: it suspended itself at a ``core.wait`` node
-    and is sitting in storage waiting for a resume, so there is nothing to ask
-    cooperatively. That case is handled entirely here, by the same
+    A ``pending`` or ``running`` execution is cancelled durably: the request
+    is recorded on the row itself (``ExecutionRepository.request_cancel``),
+    which succeeds while a job claimed but never acknowledged, or claimed by
+    a worker that has since died, can still see it -- a cancel is no longer
+    unfulfillable just because this process does not currently hold the job's
+    claim. ``scheduler.cancel`` is still attempted afterwards as a fast path,
+    for the case where this process *is* the worker running it, but the
+    response does not depend on whether that fast path hit: the durable
+    request is what makes the ``202`` true.
+
+    A ``paused`` execution has no worker to ask, cooperatively or otherwise:
+    it suspended itself at a ``core.wait`` node and is sitting in storage
+    waiting for a resume. That case is handled entirely here, by the same
     compare-and-swap the resume route uses to fence itself -- ``PAUSED`` ->
     ``CANCELLED`` on the row -- so a resume racing this cancel loses the CAS
     and answers ``409 not_paused`` instead of running.
@@ -141,8 +158,17 @@ async def cancel_execution(
             )
         )
         return Response(status_code=status.HTTP_202_ACCEPTED)
-    if not await scheduler.cancel(execution_id):
-        raise HTTPException(status_code=409, detail="execution is not running on this worker")
+    if not await repo.request_cancel(execution_id):
+        # Lost the race: the row moved to a terminal or paused status between
+        # the read above and here, so this request answers the same as it
+        # would if it had arrived a moment later.
+        raise HTTPException(status_code=409, detail="execution is already finished")
+    # Best-effort fast path: if this process happens to be the worker running
+    # the job right now, ask it to stop cooperatively too, so an in-flight
+    # attempt aborts immediately instead of waiting for the next durable-flag
+    # check. The response never depends on this succeeding -- the durable
+    # request above is already accepted.
+    await scheduler.cancel(execution_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -186,15 +212,136 @@ async def _cancel_paused_checkpoint(request: Request, execution_id: ExecutionId)
     await checkpoints.save(replace(checkpoint, state=cancelled_state))
 
 
-@router.post(
-    "/{execution_id}/resume",
-    status_code=status.HTTP_202_ACCEPTED,
-    response_model=ResumeExecutionResponse,
-)
+def _waiting_node_config(state: ExecutionState) -> Mapping[str, object]:
+    """Return the ``core.wait`` node's config from the run's own snapshot.
+
+    ``workflow_snapshot`` is the exact compiled definition this run executed
+    against (see ``Scheduler._workflow_snapshot``), so this is the same config
+    the node itself suspended with -- not the workflow's current, possibly
+    since-edited, definition.
+    """
+    waiting_node_id = state.waiting_node_id
+    if waiting_node_id is None:
+        return {}
+    nodes = state.workflow_snapshot.get("nodes")
+    if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes)):
+        return {}
+    for node in nodes:
+        if isinstance(node, Mapping) and node.get("id") == str(waiting_node_id):
+            config = node.get("config")
+            return config if isinstance(config, Mapping) else {}
+    return {}
+
+
+def _resume_form_action_url(request: Request, execution_id: ExecutionId) -> str:
+    return f"{str(request.base_url).rstrip('/')}/executions/{execution_id}/resume"
+
+
+def _workflow_name(state: ExecutionState) -> str:
+    name = state.workflow_snapshot.get("name")
+    return str(name) if isinstance(name, str) and name else "Workflow"
+
+
+async def _resume_rate_limit_or_none(
+    request: Request, limiter: RateLimiter, audit: AuditService
+) -> HTTPException | None:
+    """Check the shared unauthenticated-resume rate limit budget.
+
+    Returns the ``429`` to raise, or ``None`` when the request is within
+    budget. Shared by the POST token path and the GET form -- both are
+    endpoints a caller without platform credentials can reach.
+    """
+    client = request.client
+    key = client.host if client is not None else "unknown"
+    if await limiter.allow(
+        key, limit=RESUME_TOKEN_RATE_LIMIT, window_seconds=RESUME_TOKEN_RATE_WINDOW_SECONDS
+    ):
+        return None
+    await audit.record(
+        action=AuditAction.RATE_LIMITED,
+        resource_type="endpoint",
+        actor_id=None,
+        resource_id=request.url.path,
+        outcome=AuditOutcome.DENIED,
+        detail={"key": key},
+    )
+    return HTTPException(
+        status_code=429,
+        detail="rate limit exceeded",
+        headers={"Retry-After": str(int(RESUME_TOKEN_RATE_WINDOW_SECONDS))},
+    )
+
+
+@router.get("/{execution_id}/resume")
+async def resume_form(
+    execution_id: ExecutionId,
+    request: Request,
+    token: str | None = None,
+    repo: ExecutionRepository = Depends(get_execution_repository),
+    limiter: RateLimiter = Depends(get_rate_limiter),
+    audit: AuditService = Depends(get_audit_service),
+) -> Response:
+    """Render the resume form for a caller without a platform login.
+
+    Unauthenticated by design -- there is no ``Authorization: Bearer`` path
+    here at all, unlike the POST route: this is exactly the link an operator
+    without platform credentials opens, mirroring n8n's Wait node "form
+    submitted" resume mode. Shares the POST token path's rate-limit budget and
+    its single-use ``resume_token`` check; a wrong or missing token, or an
+    execution that is not (or no longer) ``paused``, gets a plain HTML page
+    rather than the form.
+    """
+    try:
+        state = await repo.get(execution_id)
+    except KeyError:
+        return HTMLResponse(
+            render_message(workflow_name="FlowOS", message="Execution not found."),
+            status_code=404,
+        )
+
+    workflow_name = _workflow_name(state)
+
+    rate_limited = await _resume_rate_limit_or_none(request, limiter, audit)
+    if rate_limited is not None:
+        return HTMLResponse(
+            render_message(workflow_name=workflow_name, message="Too many requests."),
+            status_code=429,
+            headers=rate_limited.headers,
+        )
+
+    stored_token = state.resume_token if state.status is ExecutionStatus.PAUSED else None
+    if stored_token is None or token is None or not hmac.compare_digest(token, stored_token):
+        return HTMLResponse(
+            render_message(
+                workflow_name=workflow_name,
+                message="This link is invalid or has expired.",
+            ),
+            status_code=401,
+        )
+
+    if state.status is not ExecutionStatus.PAUSED:
+        return HTMLResponse(
+            render_message(workflow_name=workflow_name, message="This run has already continued."),
+            status_code=409,
+        )
+
+    config = _waiting_node_config(state)
+    reason = config.get("reason")
+    form = config.get("form")
+    html = render_form(
+        workflow_name=workflow_name,
+        reason=reason if isinstance(reason, str) else None,
+        form=form if isinstance(form, Mapping) else None,
+        action_url=_resume_form_action_url(request, execution_id),
+        token=token,
+    )
+    return HTMLResponse(html, status_code=200)
+
+
+@router.post("/{execution_id}/resume")
 async def resume_execution(
     execution_id: ExecutionId,
     request: Request,
-    body: ResumeExecutionRequest | None = None,
     bearer_token: str | None = Depends(_optional_bearer),
     resume_token: str | None = Header(default=None, alias=RESUME_TOKEN_HEADER),
     repo: ExecutionRepository = Depends(get_execution_repository),
@@ -202,7 +349,7 @@ async def resume_execution(
     auth: AuthService = Depends(get_auth_service),
     limiter: RateLimiter = Depends(get_rate_limiter),
     audit: AuditService = Depends(get_audit_service),
-) -> ResumeExecutionResponse:
+) -> Response:
     """Resume a paused execution with an external decision payload.
 
     The execution must currently be ``paused`` -- reached only by a node
@@ -222,6 +369,15 @@ async def resume_execution(
       the webhook route -- both are endpoints a caller without platform
       credentials can reach.
 
+    A JSON client posts ``application/json`` with ``{"payload": {...}}``
+    (defaults to ``{}``) and gets the JSON contract below, unchanged. A
+    browser submitting the form rendered by ``GET .../resume`` instead posts
+    ``application/x-www-form-urlencoded`` -- ``token`` travels as a hidden
+    field rather than the header, the wait node's ``form`` config says how to
+    coerce each posted field into the payload, a required field left blank
+    re-renders the form with ``422`` instead of resuming, and success renders
+    a plain "thanks" page (``200``) instead of the JSON body.
+
     A resume is accepted only while the stored status is ``paused`` at request
     time: an execution that has already finished, is still running, or has
     already been resumed is refused with ``409 not_paused`` rather than being
@@ -233,6 +389,25 @@ async def resume_execution(
         state = await repo.get(execution_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="execution not found") from None
+
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    is_form = content_type == "application/x-www-form-urlencoded"
+    form_fields: dict[str, str] = {}
+    payload: dict[str, object] = {}
+    if is_form:
+        posted = await request.form()
+        form_fields = {key: str(value) for key, value in posted.items()}
+    else:
+        raw = await request.body()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                raise HTTPException(status_code=422, detail="invalid JSON body") from None
+            try:
+                payload = ResumeExecutionRequest.model_validate(parsed).payload
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from None
 
     if bearer_token is not None:
         try:
@@ -256,24 +431,11 @@ async def resume_execution(
                 detail=f"missing permission: {Permission.WORKFLOW_EXECUTE.value}",
             )
     else:
-        client = request.client
-        key = client.host if client is not None else "unknown"
-        if not await limiter.allow(
-            key, limit=RESUME_TOKEN_RATE_LIMIT, window_seconds=RESUME_TOKEN_RATE_WINDOW_SECONDS
-        ):
-            await audit.record(
-                action=AuditAction.RATE_LIMITED,
-                resource_type="endpoint",
-                actor_id=None,
-                resource_id=request.url.path,
-                outcome=AuditOutcome.DENIED,
-                detail={"key": key},
-            )
-            raise HTTPException(
-                status_code=429,
-                detail="rate limit exceeded",
-                headers={"Retry-After": str(int(RESUME_TOKEN_RATE_WINDOW_SECONDS))},
-            )
+        if is_form:
+            resume_token = form_fields.get("token")
+        rate_limited = await _resume_rate_limit_or_none(request, limiter, audit)
+        if rate_limited is not None:
+            raise rate_limited
         stored_token = state.resume_token if state.status is ExecutionStatus.PAUSED else None
         if (
             stored_token is None
@@ -287,6 +449,25 @@ async def resume_execution(
             status_code=409,
             detail={"code": "not_paused", "message": "execution is not paused"},
         )
+
+    if is_form:
+        config = _waiting_node_config(state)
+        form = config.get("form")
+        form = form if isinstance(form, Mapping) else None
+        payload, errors, display_values = coerce_form_payload(form, form_fields)
+        if errors:
+            reason = config.get("reason")
+            html = render_form(
+                workflow_name=_workflow_name(state),
+                reason=reason if isinstance(reason, str) else None,
+                form=form,
+                action_url=_resume_form_action_url(request, execution_id),
+                token=resume_token or "",
+                errors=errors,
+                values=display_values,
+            )
+            return HTMLResponse(html, status_code=422)
+
     # Claim the row before enqueueing: two concurrent POSTs both read PAUSED
     # above, but the compare-and-swap admits only one to PENDING. The loser
     # gets 409 here instead of a second job silently applying the payload a
@@ -300,11 +481,22 @@ async def resume_execution(
         )
     job_id = await scheduler.submit(
         workflow_id=state.workflow_id,
-        payload=body.payload if body is not None else {},
+        payload=payload,
         trigger="resume",
         resume_from=execution_id,
     )
-    return ResumeExecutionResponse(execution_id=execution_id, job_id=job_id)
+    if is_form:
+        html = render_message(
+            workflow_name=_workflow_name(state),
+            message="Thanks, the workflow continues.",
+        )
+        return HTMLResponse(html, status_code=200)
+    return JSONResponse(
+        status_code=202,
+        content=ResumeExecutionResponse(execution_id=execution_id, job_id=job_id).model_dump(
+            mode="json"
+        ),
+    )
 
 
 def _read(state: ExecutionState, *, request: Request, user: User) -> ExecutionRead:
@@ -319,6 +511,7 @@ def _read(state: ExecutionState, *, request: Request, user: User) -> ExecutionRe
     payload = safe_debug_value(dict(state.inputs))
     resume_token = None
     resume_url = None
+    resume_form_url = None
     # The token is a bearer credential: it is shown only while it can still
     # be used (status paused) and only to a caller who could resume the run
     # anyway with a JWT (the execute permission), never to a read-only
@@ -327,6 +520,7 @@ def _read(state: ExecutionState, *, request: Request, user: User) -> ExecutionRe
     if state.status is ExecutionStatus.PAUSED and user.has_permission(Permission.WORKFLOW_EXECUTE):
         resume_token = state.resume_token
         resume_url = f"{str(request.base_url).rstrip('/')}/executions/{state.execution_id}/resume"
+        resume_form_url = f"{resume_url}?token={resume_token}"
     return ExecutionRead(
         execution_id=state.execution_id,
         workflow_id=state.workflow_id,
@@ -340,5 +534,8 @@ def _read(state: ExecutionState, *, request: Request, user: User) -> ExecutionRe
         payload=payload if isinstance(payload, dict) else {},
         resume_token=resume_token,
         resume_url=resume_url,
+        resume_form_url=resume_form_url,
         resume_deadline=(state.resume_deadline if state.status is ExecutionStatus.PAUSED else None),
+        cancel_requested_at=state.cancel_requested_at,
+        parent_execution_id=state.parent_execution_id,
     )

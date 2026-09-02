@@ -9,6 +9,7 @@ read because SQLite drops timezone information.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -268,6 +269,86 @@ async def test_execution_transition_to_cancelled_sets_finished_at(
     assert cancelled.finished_at is not None
 
 
+async def test_request_cancel_stamps_the_flag_for_pending_or_running(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    pending = _state(status=ExecutionStatus.PENDING)
+    running = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(pending)
+    await repo.save(running)
+
+    assert await repo.request_cancel(pending.execution_id) is True
+    assert await repo.request_cancel(running.execution_id) is True
+
+    assert (await repo.get(pending.execution_id)).cancel_requested_at is not None
+    assert (await repo.get(running.execution_id)).cancel_requested_at is not None
+
+
+async def test_request_cancel_refuses_a_paused_or_terminal_execution(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    paused = _state(status=ExecutionStatus.PAUSED)
+    finished = _state(status=ExecutionStatus.SUCCEEDED)
+    await repo.save(paused)
+    await repo.save(finished)
+
+    assert await repo.request_cancel(paused.execution_id) is False
+    assert await repo.request_cancel(finished.execution_id) is False
+    assert (await repo.get(paused.execution_id)).cancel_requested_at is None
+    assert (await repo.get(finished.execution_id)).cancel_requested_at is None
+
+
+async def test_request_cancel_fails_for_an_unknown_execution(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+
+    assert await repo.request_cancel(ExecutionId(uuid4())) is False
+
+
+async def test_request_cancel_survives_an_unrelated_lifecycle_save(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Mirrors the in-memory adapter's test of the same name: a save the
+    scheduler makes for unrelated reasons must not clobber a cancel request
+    that landed between the caller's read and this write."""
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.PENDING)
+    await repo.save(state)
+    assert await repo.request_cancel(state.execution_id) is True
+
+    await repo.save(
+        _state(
+            execution_id=state.execution_id,
+            workflow_id=state.workflow_id,
+            status=ExecutionStatus.PENDING,
+        )
+    )
+
+    assert (await repo.get(state.execution_id)).cancel_requested_at is not None
+
+
+async def test_execution_save_to_terminal_status_clears_cancel_flag(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(state)
+    assert await repo.request_cancel(state.execution_id) is True
+
+    await repo.save(
+        _state(
+            execution_id=state.execution_id,
+            workflow_id=state.workflow_id,
+            status=ExecutionStatus.CANCELLED,
+        )
+    )
+
+    assert (await repo.get(state.execution_id)).cancel_requested_at is None
+
+
 async def test_execution_save_replaces_snapshot(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -305,6 +386,72 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow(
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+async def test_set_parent_execution_id_stamps_the_column(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    parent = ExecutionId(uuid4())
+    child = _state()
+    await repo.save(child)
+
+    await repo.set_parent_execution_id(child.execution_id, parent)
+
+    assert (await repo.get(child.execution_id)).parent_execution_id == parent
+
+
+async def test_set_parent_execution_id_does_not_clobber_a_later_save(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A full-row `save` after `set_parent_execution_id` must not erase it.
+
+    Mirrors the real race: `SchedulerWorkflowInvoker` stamps the parent right
+    after submitting, while the child's own executor may already be running
+    and about to save its own progress -- a plain `ExecutionState` carries
+    `parent_execution_id=None` by default, so a naive `_update` that wrote
+    every field unconditionally would wipe the parent link back out.
+    """
+    repo = SqlExecutionRepository(session_factory)
+    parent = ExecutionId(uuid4())
+    child = _state(status=ExecutionStatus.PENDING)
+    await repo.save(child)
+    await repo.set_parent_execution_id(child.execution_id, parent)
+
+    await repo.save(replace(child, status=ExecutionStatus.RUNNING))
+
+    assert (await repo.get(child.execution_id)).parent_execution_id == parent
+
+
+async def test_set_parent_execution_id_fails_for_an_unknown_execution(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    with pytest.raises(KeyError):
+        await repo.set_parent_execution_id(ExecutionId(uuid4()), ExecutionId(uuid4()))
+
+
+async def test_execution_list_filters_by_parent_execution_id(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    parent = ExecutionId(uuid4())
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    child = _state(started_at=base)
+    other_child = _state(started_at=base + timedelta(seconds=5))
+    unrelated = _state(started_at=base + timedelta(seconds=10))
+    await repo.save(child)
+    await repo.save(other_child)
+    await repo.save(unrelated)
+    await repo.set_parent_execution_id(child.execution_id, parent)
+    await repo.set_parent_execution_id(other_child.execution_id, parent)
+
+    children = await repo.list(parent_execution_id=parent)
+
+    assert {state.execution_id for state in children} == {
+        child.execution_id,
+        other_child.execution_id,
+    }
 
 
 async def test_execution_error_roundtrips(

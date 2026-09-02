@@ -219,6 +219,7 @@ class WorkflowExecutor:
             else _compiled_plan_snapshot(plan)
         )
         self._sequence_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None
+        self._cancel_check: Callable[[], Awaitable[bool]] | None = None
         self._durable_state: ExecutionState
         self._deadline: datetime | None = None
 
@@ -231,6 +232,7 @@ class WorkflowExecutor:
         on_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None,
         on_sequence_checkpoint: Callable[[ExecutionState], Awaitable[object]] | None = None,
         sequence_floor: int = 0,
+        cancel_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> ExecutionState:
         """Execute (or resume) the plan and return the final execution state.
 
@@ -252,6 +254,14 @@ class WorkflowExecutor:
                 execution. A run that restarts rather than resumes -- which is
                 what a redelivered job does -- would otherwise number from zero
                 over ids the previous delivery already used.
+            cancel_check: Optional coroutine reporting whether a *durable*
+                cancel has been recorded for this execution (see
+                ``ExecutionRepository.request_cancel``), independent of
+                whether this worker's own :meth:`cancel` was ever called.
+                Awaited at the same batch and loop-iteration boundaries as
+                :meth:`_expired`, so a cancel requested against a run another
+                replica is executing still takes effect here -- within one
+                node attempt, the same bound ``max_duration_seconds`` gives.
 
         Returns:
             The final :class:`ExecutionState`.
@@ -267,6 +277,7 @@ class WorkflowExecutor:
             sequence_floor,
         )
         self._sequence_checkpoint = on_sequence_checkpoint
+        self._cancel_check = cancel_check
         workflow_inputs = inputs or {}
         # Measured from the start of this attempt, like a node timeout, so a
         # job that waited in a queue is not instantly over budget on resume.
@@ -293,6 +304,7 @@ class WorkflowExecutor:
         failure: ExecutionError | None = None
         try:
             for batch in self._plan.batches:
+                await self._check_durable_cancel()
                 if self._cancel_event.is_set():
                     cancelled = True
                     break
@@ -378,6 +390,21 @@ class WorkflowExecutor:
         """Request cancellation; in-flight attempts are aborted at the next
         check, and the execution finishes with ``CANCELLED`` status."""
         self._cancel_event.set()
+
+    async def _check_durable_cancel(self) -> None:
+        """Fold a durably-recorded cancel into this run's own cancel event.
+
+        Checked at the same batch and loop-iteration boundaries as
+        :meth:`_expired`. Once folded in, every existing cancellation path --
+        aborting an in-flight attempt via the race in :meth:`_run_attempt`,
+        skipping the rest of a batch, transitioning to ``CANCELLED`` -- runs
+        exactly as it does for a same-process :meth:`cancel` call; this method
+        only supplies the trigger a different worker's request left behind.
+        """
+        if self._cancel_check is None or self._cancel_event.is_set():
+            return
+        if await self._cancel_check():
+            self._cancel_event.set()
 
     def _build_state(self, resume_from: ExecutionState | None) -> ExecutionState:
         nodes: dict[NodeId, NodeExecution] = {}
@@ -638,6 +665,9 @@ class WorkflowExecutor:
         edge = loop.edge
         assert edge.max_iterations is not None
         while completed < edge.max_iterations:
+            await self._check_durable_cancel()
+            if self._cancel_event.is_set():
+                return state, None
             expired = self._expired()
             if expired is not None:
                 return state, expired

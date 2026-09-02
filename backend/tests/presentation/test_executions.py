@@ -211,38 +211,63 @@ async def test_cancel_execution_routes_request_to_scheduler(
     assert scheduler.cancelled == [state.execution_id]
 
 
-async def test_cancel_execution_rejects_non_running_or_terminal_state(
+async def test_cancel_execution_rejects_terminal_state(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],
 ) -> None:
     app, client = api
     executions: InMemoryExecutionRepository = app.state.executions
-    pending = _state(status=ExecutionStatus.PENDING)
     finished = _state(status=ExecutionStatus.SUCCEEDED)
-    await executions.save(pending)
     await executions.save(finished)
 
-    pending_response = await client.post(
-        f"/executions/{pending.execution_id}/cancel", headers=auth_headers
-    )
     finished_response = await client.post(
         f"/executions/{finished.execution_id}/cancel", headers=auth_headers
     )
 
-    assert pending_response.status_code == 409
     assert finished_response.status_code == 409
 
 
-async def test_cancel_execution_reports_a_worker_that_cannot_act(
+async def test_cancel_execution_accepts_a_pending_run_not_yet_claimed(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],
 ) -> None:
-    """A refusal from the scheduler is a 409, not a silent 202.
+    """A ``pending`` job -- still queued, claimed by no worker yet -- can be
+    cancelled durably: the flag is on the row for whichever worker claims the
+    job next."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    pending = _state(status=ExecutionStatus.PENDING)
+    await executions.save(pending)
 
-    The worker that received the request may not hold the job's claim -- a run
-    outliving its visibility window is taken over -- and it says so. Answering
-    202 there would tell the caller an execution was cancelled while the worker
-    that owns it carries on.
+    class RecordingScheduler:
+        async def cancel(self, execution_id: ExecutionId) -> bool:
+            return False
+
+    app.state.scheduler = RecordingScheduler()
+
+    pending_response = await client.post(
+        f"/executions/{pending.execution_id}/cancel", headers=auth_headers
+    )
+
+    assert pending_response.status_code == 202
+    cancelled = await executions.get(pending.execution_id)
+    assert cancelled.cancel_requested_at is not None
+
+
+async def test_cancel_execution_is_durable_even_when_no_worker_can_act(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A cancel of a ``running`` execution succeeds even when the scheduler's
+    fast path can't reach a worker holding the job's claim.
+
+    A cancel request is recorded on the row itself
+    (``ExecutionRepository.request_cancel``) before ``scheduler.cancel`` is
+    even attempted, so a worker refusing the fast path -- because it does not
+    hold the claim, or because the run outlived its visibility window and was
+    taken over -- does not make the cancel unfulfillable. The row carries
+    ``cancel_requested_at`` so a claim of the job, by this process or another
+    replica, can still see it and stop.
     """
     app, client = api
     executions: InMemoryExecutionRepository = app.state.executions
@@ -257,8 +282,10 @@ async def test_cancel_execution_reports_a_worker_that_cannot_act(
 
     response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
 
-    assert response.status_code == 409
-    assert "worker" in response.json()["detail"]
+    assert response.status_code == 202
+    cancelled = await executions.get(state.execution_id)
+    assert cancelled.cancel_requested_at is not None
+    assert cancelled.status is ExecutionStatus.RUNNING
 
 
 async def test_cancel_a_paused_execution_needs_no_worker(

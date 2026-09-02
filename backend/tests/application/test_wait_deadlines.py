@@ -18,7 +18,15 @@ from uuid import uuid4
 from flowforge.application.events import EventBus, ExecutionEvent
 from flowforge.application.scheduler import Scheduler
 from flowforge.application.wait_deadlines import WaitDeadlineSweeper
-from flowforge.domain.execution import ErrorKind, ExecutionStatus, NodeStatus
+from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
+from flowforge.domain.execution import (
+    ErrorKind,
+    ExecutionState,
+    ExecutionStatus,
+    NodeAttempt,
+    NodeExecution,
+    NodeStatus,
+)
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Edge, Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
@@ -152,6 +160,34 @@ async def test_two_sweepers_claim_one_expired_wait_exactly_once() -> None:
     assert await queue.claim() is None, "only one sweeper may have won the claim"
 
 
+async def test_on_timeout_fail_is_applied_directly_without_a_job() -> None:
+    """``fail`` takes effect from ``tick`` alone -- ``run_one`` finds nothing.
+
+    Regression for a live reproduction: submitting a timeout job made a
+    short ``timeout_seconds`` deadline queue behind whatever the (possibly
+    single) worker was already doing, so a ``timeout_seconds: 2`` wait could
+    take as long as a busy worker's current attempt. Applying the failure
+    directly on the row inside ``tick`` removes the job from this path
+    entirely -- there is nothing left for a worker to claim.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="fail")
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    sweeper = WaitDeadlineSweeper(executions, scheduler)
+    assert await sweeper.tick() == 1
+
+    final = await executions.get(execution_id)
+    assert final.status is ExecutionStatus.FAILED
+    assert final.error is not None
+    assert final.error.kind is ErrorKind.TIMEOUT
+    assert await scheduler.run_one() is False, "no job should have been queued for on_timeout: fail"
+
+
 async def test_on_timeout_continue_resumes_the_node_with_empty_output() -> None:
     queue = MemoryJobQueue()
     workflow = _workflow(timeout_seconds=0, on_timeout="continue")
@@ -196,7 +232,6 @@ async def test_on_timeout_fail_ends_the_run_failed_with_timeout_kind() -> None:
 
     sweeper = WaitDeadlineSweeper(executions, scheduler)
     assert await sweeper.tick() == 1
-    assert await scheduler.run_one() is True
 
     final = await executions.get(execution_id)
     assert final.status is ExecutionStatus.FAILED
@@ -204,6 +239,7 @@ async def test_on_timeout_fail_ends_the_run_failed_with_timeout_kind() -> None:
     assert final.error.kind is ErrorKind.TIMEOUT
     assert final.error.node_id == NodeId("wait")
     assert final.nodes[NodeId("wait")].status is NodeStatus.FAILED
+    assert any(event.kind == "execution.failed" for event in events)
     assert any(event.kind == "job.failed" for event in events)
 
 
@@ -218,9 +254,120 @@ async def test_on_timeout_defaults_to_fail_when_unset() -> None:
 
     sweeper = WaitDeadlineSweeper(executions, scheduler)
     assert await sweeper.tick() == 1
-    assert await scheduler.run_one() is True
 
     final = await executions.get(execution_id)
     assert final.status is ExecutionStatus.FAILED
     assert final.error is not None
     assert final.error.kind is ErrorKind.TIMEOUT
+
+
+async def test_timeout_cancels_a_still_running_sub_workflow_child() -> None:
+    """A timed-out wait durably cancels any children of the paused execution.
+
+    Generic over the waiting node's type -- this fixture's ``wait`` node
+    isn't ``core.workflow.call`` -- because ``Scheduler._cancel_children``
+    only ever looks at ``parent_execution_id``, never at what kind of node is
+    waiting. Exercises the real gap ``core.workflow.call``'s timeout would
+    otherwise leave: an abandoned child left running forever.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="fail")
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    child_id = ExecutionId(uuid4())
+    await executions.save(
+        ExecutionState(
+            execution_id=child_id,
+            workflow_id=WorkflowId(uuid4()),
+            status=ExecutionStatus.RUNNING,
+            started_at=datetime.now(UTC),
+        )
+    )
+    await executions.set_parent_execution_id(child_id, execution_id)
+    already_done_id = ExecutionId(uuid4())
+    await executions.save(
+        ExecutionState(
+            execution_id=already_done_id,
+            workflow_id=WorkflowId(uuid4()),
+            status=ExecutionStatus.SUCCEEDED,
+            started_at=datetime.now(UTC),
+        )
+    )
+    await executions.set_parent_execution_id(already_done_id, execution_id)
+
+    sweeper = WaitDeadlineSweeper(executions, scheduler)
+    assert await sweeper.tick() == 1
+
+    assert (await executions.get(child_id)).cancel_requested_at is not None
+    # A child that already finished has nothing to cancel; the durable flag
+    # is only ever set on PENDING/RUNNING rows in the first place.
+    assert (await executions.get(already_done_id)).cancel_requested_at is None
+
+
+async def test_timeout_cancels_a_three_level_sub_workflow_chain() -> None:
+    """A -> B (paused) -> C (running): A's timeout cancels the whole chain.
+
+    Not just A's direct child B: B's own child C must stop too, and B itself
+    -- durably paused, not merely flagged -- gets the same
+    ``PAUSED`` -> ``CANCELLED`` treatment ``POST /executions/{id}/cancel``
+    gives a live paused run, including its checkpoint's waiting node marked
+    ``CANCELLED``, since a bare ``request_cancel`` flag has no worker to ever
+    notice it.
+    """
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="fail")
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    a_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, a_id)
+
+    # B: paused at its own waiting node, with a real checkpoint (the same
+    # place `core.workflow.call`'s own pause would live), parented to A.
+    b_id = ExecutionId(uuid4())
+    b_workflow_id = WorkflowId(uuid4())
+    b_wait_node = NodeExecution(
+        node_id=NodeId("b_wait"),
+        status=NodeStatus.WAITING,
+        attempts=(NodeAttempt(number=1, status=NodeStatus.WAITING, started_at=datetime.now(UTC)),),
+    )
+    b_state = ExecutionState(
+        execution_id=b_id,
+        workflow_id=b_workflow_id,
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("b_wait"): b_wait_node},
+    )
+    await executions.save(b_state)
+    await executions.set_parent_execution_id(b_id, a_id)
+    await checkpoints.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION, workflow_version=1, state=b_state, inputs={}
+        )
+    )
+
+    # C: still running, parented to B (a grandchild of A).
+    c_id = ExecutionId(uuid4())
+    await executions.save(
+        ExecutionState(
+            execution_id=c_id,
+            workflow_id=WorkflowId(uuid4()),
+            status=ExecutionStatus.RUNNING,
+            started_at=datetime.now(UTC),
+        )
+    )
+    await executions.set_parent_execution_id(c_id, b_id)
+
+    sweeper = WaitDeadlineSweeper(executions, scheduler)
+    assert await sweeper.tick() == 1
+
+    b_after = await executions.get(b_id)
+    assert b_after.status is ExecutionStatus.CANCELLED
+    b_checkpoint = await checkpoints.get(b_id)
+    assert b_checkpoint.state.nodes[NodeId("b_wait")].status is NodeStatus.CANCELLED
+
+    assert (await executions.get(c_id)).cancel_requested_at is not None

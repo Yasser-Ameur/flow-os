@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,8 @@ from uuid import UUID, uuid4
 
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.events import (
+    KIND_EXECUTION_CANCELLED,
+    KIND_EXECUTION_FAILED,
     KIND_JOB_FAILED,
     KIND_JOB_LEASE_LOST,
     KIND_JOB_STARTED,
@@ -32,6 +35,7 @@ from flowforge.application.events import (
     ExecutionEvent,
 )
 from flowforge.application.executor import WorkflowExecutor
+from flowforge.application.polling import poll_forever
 from flowforge.application.ports import Job
 from flowforge.domain.checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
@@ -64,19 +68,21 @@ if TYPE_CHECKING:
     from flowforge.domain.workflow import Workflow
 
 
+logger = logging.getLogger(__name__)
+
 #: Statuses an execution does not come back from; see ``ExecutionState``'s own
 #: transition table, which this mirrors for the *stored* status.
 _TERMINAL_EXECUTION_STATUSES = frozenset(
     {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
 )
 
-#: :attr:`~flowforge.application.ports.Job.reason` sentinel the wait-deadline
-#: sweeper (:mod:`flowforge.application.wait_deadlines`) sets on a timed-out
-#: ``core.wait`` node configured ``on_timeout: "fail"``. Tells ``_run_job`` to
-#: conclude the waiting node as ``FAILED``/``ErrorKind.TIMEOUT`` instead of
-#: applying ``payload`` as its output, without needing a whole new trigger
-#: value -- the job is still, in every other respect, a resume.
-TIMEOUT_FAIL_REASON = "timeout_fail"
+#: Job-payload key carrying a sub-workflow child's nesting depth, written by
+#: :meth:`Scheduler.submit` when it is given ``parent_execution_id``.
+#: ``core.workflow.call`` reads its own depth back from
+#: ``NodeContext.workflow_inputs[DEPTH_KEY]`` to enforce the platform's
+#: sub-workflow nesting limit before invoking a grandchild -- see
+#: :mod:`flowforge.application.workflow_calls`.
+DEPTH_KEY = "__flowos_depth"
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,26 +160,45 @@ class Scheduler:
         trigger: str = "manual",
         execution_id: ExecutionId | None = None,
         resume_from: ExecutionId | None = None,
-        reason: str | None = None,
+        fail_error: ExecutionError | None = None,
+        parent_execution_id: ExecutionId | None = None,
+        depth: int = 0,
     ) -> str:
         """Enqueue a job for ``workflow_id`` and return its id.
 
         The workflow is resolved (and validated) only when the job is claimed,
         so unknown workflows fail at run time, not at submit time. When
         ``resume_from`` is given, the job continues that execution from its
-        latest checkpoint instead of starting fresh. ``reason`` is an optional
-        machine flag carried alongside ``trigger`` -- see :attr:`Job.reason`.
+        latest checkpoint instead of starting fresh. ``fail_error`` is set by
+        :class:`~flowforge.application.workflow_call_completion.WorkflowCallCompletion`
+        -- see :attr:`Job.fail_error`.
+
+        ``parent_execution_id``/``depth`` are set by
+        :class:`~flowforge.application.workflow_calls.SchedulerWorkflowInvoker`
+        for a sub-workflow child, and recorded on the child's very first
+        snapshot -- written here, before the job is even enqueued. That
+        order is load-bearing: a child that finishes fast enough to publish
+        its terminal event before a caller does anything else must still
+        have a parent to report back to, and the only way to guarantee that
+        is to make the write happen before the job that could produce such a
+        race even exists. An earlier version wrote ``parent_execution_id``
+        in a second call *after* ``submit`` returned, which lost that race
+        for a trivial child and orphaned the parent forever; ``depth`` is
+        folded into ``payload`` under :data:`DEPTH_KEY` for the same reason
+        -- both ride the one snapshot write instead of two.
         """
+        resolved_payload = dict(payload or {})
+        if parent_execution_id is not None:
+            resolved_payload[DEPTH_KEY] = depth
         job = Job(
             job_id=str(uuid4()),
             workflow_id=workflow_id,
             trigger=trigger,
-            payload=payload or {},
+            payload=resolved_payload,
             execution_id=execution_id,
             resume_from=resume_from,
-            reason=reason,
+            fail_error=fail_error,
         )
-        await self._queue.enqueue(job)
         if execution_id is not None:
             await self._record_snapshot(
                 execution_id=execution_id,
@@ -181,7 +206,9 @@ class Scheduler:
                 status=ExecutionStatus.PENDING,
                 trigger=trigger,
                 inputs=job.payload,
+                parent_execution_id=parent_execution_id,
             )
+        await self._queue.enqueue(job)
         return job.job_id
 
     async def run_one(self) -> bool:
@@ -212,13 +239,14 @@ class Scheduler:
     async def run_forever(self, *, poll_interval: float = 1.0) -> None:
         """Claim and run jobs until cancelled.
 
-        Unhandled failures are ``nack``ed and the loop keeps polling so a
-        transient error does not kill the worker.
+        Unhandled failures are already ``nack``ed by :meth:`run_one`; anything
+        that still escapes is logged (see :func:`~flowforge.application.polling.poll_forever`)
+        and the loop keeps polling so a transient error does not kill the
+        worker.
         """
-        while True:
-            with contextlib.suppress(Exception):
-                await self.run_one()
-            await asyncio.sleep(poll_interval)
+        await poll_forever(
+            self.run_one, interval=poll_interval, logger=logger, description="scheduler poll"
+        )
 
     async def cancel(self, execution_id: ExecutionId) -> bool:
         """Signal a currently running execution to stop.
@@ -269,6 +297,15 @@ class Scheduler:
                 trigger=job.trigger,
                 inputs=job.payload,
             )
+        if await self._cancel_already_requested(execution_id):
+            # The row was flagged for cancellation -- by this delivery's own
+            # caller, or by a request that reached an entirely different
+            # replica -- before this worker ever claimed the job. There is
+            # nothing to compile or run: the cancel outlives whichever worker
+            # receives it, so this delivery simply reports the outcome the
+            # flag already decided.
+            await self._finish_claimed_cancel(job, execution_id, delivery_id)
+            return
         try:
             workflow = await self._provider.get(job.workflow_id)
             plan = compile_workflow(workflow)
@@ -340,14 +377,16 @@ class Scheduler:
                     delivery=delivery_id,
                 )
                 return
-            if job.reason == TIMEOUT_FAIL_REASON:
-                # The wait-deadline sweeper claimed this execution because its
-                # `core.wait` node's `timeout_seconds` passed with
-                # `on_timeout: "fail"` configured. No decision ever arrived,
-                # so the node concludes FAILED/TIMEOUT here instead of the
-                # payload (empty, for a timeout) being applied as its output
-                # -- the executor never runs for this job.
-                await self._finish_timeout_failure(job, execution_id, resume_state, delivery_id)
+            if job.fail_error is not None:
+                # `WorkflowCallCompletion` claimed this execution because its
+                # `core.workflow.call` child already failed or was cancelled
+                # (and `fail_on_child_failure` was not set to `false`). The
+                # child is already terminal, so there is nothing to cancel --
+                # unlike the timeout branch above, this concludes the waiting
+                # node with the child's own error rather than a synthetic one.
+                await self._finish_resume_failure(
+                    job, execution_id, resume_state, delivery_id, job.fail_error
+                )
                 return
             try:
                 resume_state = self._apply_resume_payload(resume_state, job.payload)
@@ -413,6 +452,7 @@ class Scheduler:
                 on_checkpoint=checkpoint_hook,
                 on_sequence_checkpoint=sequence_hook,
                 sequence_floor=await self._ordering_floor(execution_id),
+                cancel_check=self._cancel_check_for(execution_id),
             )
         finally:
             # Both deliveries of a redelivered job can land on one worker, and
@@ -447,6 +487,69 @@ class Scheduler:
             await self._publish(
                 KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
             )
+
+    def _cancel_check_for(self, execution_id: ExecutionId) -> Callable[[], Awaitable[bool]] | None:
+        """Return the executor's durable-cancel callback, or ``None`` when unwired.
+
+        Reads the flag straight off the executions row rather than caching
+        it locally: the whole point is that a *different* replica's cancel
+        request has to be visible here, and the row is the only thing both
+        sides share.
+        """
+        if self._executions is None:
+            return None
+
+        async def check() -> bool:
+            assert self._executions is not None
+            try:
+                current = await self._executions.get(execution_id)
+            except KeyError:
+                return False
+            return current.cancel_requested_at is not None
+
+        return check
+
+    async def _cancel_already_requested(self, execution_id: ExecutionId) -> bool:
+        """Return whether the row already carries a cancel request at claim time."""
+        if self._executions is None:
+            return False
+        try:
+            current = await self._executions.get(execution_id)
+        except KeyError:
+            return False
+        return current.cancel_requested_at is not None
+
+    async def _finish_claimed_cancel(
+        self, job: Job, execution_id: ExecutionId, delivery_id: UUID
+    ) -> None:
+        """Conclude a job whose row was already flagged for cancellation.
+
+        No workflow is compiled and no executor runs: the row's
+        ``cancel_requested_at`` already decided the outcome before this
+        delivery was claimed, so this only records it. Node-level state is
+        left exactly as the row already had it -- there is nothing to mark,
+        since the executions store never carries node state -- which is
+        indistinguishable from "cancelled before it started" either way.
+        """
+        error = ExecutionError(
+            ErrorKind.CANCELLED, "execution was cancelled before this delivery ran"
+        )
+        if self._executions is not None:
+            try:
+                current = await self._executions.get(execution_id)
+            except KeyError:
+                current = None
+            if current is not None and current.status not in _TERMINAL_EXECUTION_STATUSES:
+                state = current.transition(ExecutionStatus.CANCELLED)
+                state = replace(state, error=error, cancel_requested_at=None)
+                await self._executions.save(state)
+        await self._ack(job, execution_id, delivery_id)
+        await self._publish(
+            KIND_EXECUTION_CANCELLED, execution_id, job.workflow_id, delivery=delivery_id
+        )
+        await self._publish(
+            KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+        )
 
     async def _ordering_floor(self, execution_id: ExecutionId) -> int:
         """Return the ordering mark already recorded as emitted for this run.
@@ -662,40 +765,172 @@ class Scheduler:
         )
         return replace(state, resume_deadline=deadline, resume_token=secrets.token_urlsafe(32))
 
-    async def _finish_timeout_failure(
+    async def _cancel_children(self, execution_id: ExecutionId) -> None:
+        """Durably cancel every sub-workflow descendant of ``execution_id``, recursively.
+
+        Generic over the waiting node's type, and cheap to call
+        unconditionally: a ``core.wait`` pause has no children (this lists
+        nothing for it), and a ``core.workflow.call`` pause has exactly the
+        one child it is waiting on. Recurses through ``parent_execution_id``
+        so a multi-level chain (A calls B calls C) all stops when A's wait
+        times out, not just its direct child B -- B's own child C would
+        otherwise be left running with nothing left waiting on it.
+
+        A ``PENDING``/``RUNNING`` descendant gets the same durable cancel
+        flag ``POST /executions/{id}/cancel`` uses for a live run. A
+        ``PAUSED`` one is cancelled directly instead
+        (:meth:`_cancel_paused_child`), mirroring that same route's own
+        ``PAUSED`` branch: a paused execution has no worker to hand a
+        durable flag to, so ``request_cancel`` alone would never resolve it.
+        """
+        if self._executions is None:
+            return
+        children = await self._executions.list(parent_execution_id=execution_id)
+        for child in children:
+            if child.status is ExecutionStatus.PAUSED:
+                await self._cancel_paused_child(child)
+            elif child.status not in _TERMINAL_EXECUTION_STATUSES:
+                await self._executions.request_cancel(child.execution_id)
+            # Recurse regardless of this child's own status: a grandchild can
+            # still be running even where this child already reached a
+            # terminal status on its own (a race between the two), and a
+            # child just cancelled above may itself have children.
+            await self._cancel_children(child.execution_id)
+
+    async def _cancel_paused_child(self, child: ExecutionState) -> None:
+        """Cancel a ``PAUSED`` descendant directly, mirroring ``POST /executions/{id}/cancel``.
+
+        The same ``PAUSED`` -> ``CANCELLED`` compare-and-swap that route uses
+        on the executions row (so a resume racing this cancel loses the CAS),
+        followed by the same best-effort checkpoint update
+        (``_cancel_paused_checkpoint`` in ``presentation.api.executions``,
+        duplicated here rather than imported -- the application layer does
+        not depend on presentation) marking the checkpoint's own waiting node
+        ``CANCELLED`` too, for a direct reader of the checkpoint. Publishes
+        ``execution.cancelled`` either way, matching that route's own report.
+        """
+        if self._executions is None:  # pragma: no cover - guarded by the only caller
+            return
+        if not await self._executions.transition(
+            child.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.CANCELLED
+        ):
+            return  # lost a race to a concurrent resume/cancel; nothing to do
+        if self._checkpoints is not None:
+            try:
+                checkpoint = await self._checkpoints.get(child.execution_id)
+            except (KeyError, CheckpointError):
+                checkpoint = None
+            if checkpoint is not None:
+                try:
+                    cancelled_state = checkpoint.state.transition(ExecutionStatus.CANCELLED)
+                    waiting_node_id = checkpoint.state.waiting_node_id
+                    if waiting_node_id is not None:
+                        cancelled_state = cancelled_state.with_node(
+                            checkpoint.state.nodes[waiting_node_id].cancel()
+                        )
+                    floor = await self._ordering_floor(child.execution_id)
+                    if cancelled_state.schedule_sequence < floor:
+                        cancelled_state = replace(cancelled_state, schedule_sequence=floor)
+                    await self._checkpoints.save(replace(checkpoint, state=cancelled_state))
+                except InvalidTransitionError:
+                    pass
+        await self._publish(KIND_EXECUTION_CANCELLED, child.execution_id, child.workflow_id)
+
+    async def fail_expired_wait(self, execution_id: ExecutionId, workflow_id: WorkflowId) -> None:
+        """Conclude a timed-out wait's waiting node as ``FAILED``, off the job queue entirely.
+
+        Called by :class:`~flowforge.application.wait_deadlines.WaitDeadlineSweeper`
+        for a wait whose ``on_timeout`` policy is ``"fail"``, in place of
+        submitting a job. A job queues behind whatever this process's
+        (possibly single) worker is doing right now: a live reproduction
+        showed a ``timeout_seconds: 2`` parent waiting on a child running a
+        30s ``core.delay`` node failed only after 30s, because the timeout
+        job sat behind that busy worker instead of taking effect at the
+        deadline. Applying the failure directly on the row -- the same
+        ``PAUSED`` (via the row-level claim the caller already holds) ->
+        ``RUNNING`` -> ``FAILED`` transition :meth:`_finish_resume_failure`
+        already applies for a job's ``fail_error`` -- takes effect at the
+        deadline regardless of what the worker is doing.
+
+        ``on_timeout: "continue"`` still goes through a real job (see
+        :class:`~flowforge.application.wait_deadlines.WaitDeadlineSweeper`):
+        it genuinely needs the executor to run whatever comes after the
+        waiting node, which this method deliberately cannot do.
+
+        A sub-workflow child running a single long node is only cancelled at
+        its next boundary -- for one node, that boundary is the node's own
+        end, the durable-cancel bound every node honours -- so a 30s
+        ``core.delay`` child still finishes before it ever notices the
+        cancel flag this method sets via :meth:`_cancel_children`. The
+        parent still fails on time regardless: this method does not wait for
+        the child to actually stop, only requests that it does.
+
+        Raises:
+            CheckpointError: If no checkpoint store is wired, or none is
+                stored for ``execution_id`` -- which node was waiting, and
+                its ``WAITING`` attempt, live only in the checkpoint, never
+                on the executions row itself.
+            InvalidTransitionError: If the stored checkpoint has no waiting
+                node to conclude.
+        """
+        if self._checkpoints is None:
+            raise CheckpointError(
+                f"cannot resolve waiting node for execution {execution_id}: "
+                "checkpoint store is not wired"
+            )
+        checkpoint = await self._checkpoints.get(execution_id)
+        resume_state = checkpoint.state
+        if resume_state.waiting_node_id is None:
+            raise InvalidTransitionError(
+                f"execution {execution_id} checkpoint has no waiting node to fail"
+            )
+        await self._cancel_children(execution_id)
+        error = ExecutionError(
+            ErrorKind.TIMEOUT,
+            "waiting node timed out waiting for resume",
+            node_id=resume_state.waiting_node_id,
+        )
+        final_state = _fail_waiting_node_state(resume_state, error, trigger="timeout")
+        floor = await self._ordering_floor(execution_id)
+        final_state = replace(
+            final_state, schedule_sequence=max(final_state.schedule_sequence, floor)
+        )
+        if self._executions is not None:
+            await self._executions.save(final_state)
+        # Published alongside `job.failed` -- not only `execution.failed` --
+        # because this conclusion never goes through a job at all, and
+        # `WorkflowCallCompletion` (which wakes a *further* ancestor if this
+        # execution is itself a sub-workflow child) only subscribes to
+        # `job.*` events, for the ordering reasons documented on that class.
+        await self._publish(
+            KIND_EXECUTION_FAILED, execution_id, workflow_id, error=final_state.error
+        )
+        await self._publish(KIND_JOB_FAILED, execution_id, workflow_id, error=final_state.error)
+
+    async def _finish_resume_failure(
         self,
         job: Job,
         execution_id: ExecutionId,
         resume_state: ExecutionState,
         delivery_id: UUID,
+        error: ExecutionError,
     ) -> None:
-        """Conclude a ``core.wait`` node's deadline as a failure, no executor run.
+        """Conclude a waiting node's resume as a failure, no executor run.
 
-        The wait-deadline sweeper claimed this execution (``PAUSED`` ->
-        ``PENDING`` -> here, ``RUNNING``, via ``_claim_resume``) because the
-        waiting node's ``on_timeout`` config is ``"fail"`` and no resume
-        arrived before its deadline. This finishes the run directly from the
-        checkpoint's state rather than handing it to
+        Used when :class:`~flowforge.application.workflow_call_completion.WorkflowCallCompletion`
+        claims a resume because a ``core.workflow.call`` child already failed
+        or was cancelled (``job.fail_error``, carrying the child's own
+        error). This finishes the run directly from the checkpoint's state
+        rather than handing it to
         :class:`~flowforge.application.executor.WorkflowExecutor`: the
         executor's failure propagation (skipping downstream nodes, retrying,
         recomputing the frontier) exists to run nodes, and there is nothing
-        left to run here -- the node's outcome is the terminal decision this
-        job delivers.
+        left to run here -- ``error`` is the terminal decision this job
+        delivers. See :func:`_fail_waiting_node_state` and
+        :meth:`fail_expired_wait` for the sibling, job-free path a wait's own
+        timeout takes instead.
         """
-        waiting_node_id = resume_state.waiting_node_id
-        assert waiting_node_id is not None  # guarded by the caller
-        error = ExecutionError(
-            ErrorKind.TIMEOUT,
-            "core.wait node timed out waiting for resume",
-            node_id=waiting_node_id,
-        )
-        now = datetime.now(UTC)
-        failed_node = resume_state.nodes[waiting_node_id].fail_waiting(error, at=now)
-        final_state = (
-            resume_state.transition(ExecutionStatus.RUNNING)
-            .with_node(failed_node)
-            .transition(ExecutionStatus.FAILED, at=now)
-        )
+        final_state = _fail_waiting_node_state(resume_state, error, trigger=job.trigger)
         # The checkpoint's own `schedule_sequence` can lag the store's
         # ordering mark for the same reason a checkpoint-based cancel can
         # (see `_cancel_paused_checkpoint` in the executions router): nothing
@@ -704,17 +939,17 @@ class Scheduler:
         # backwards.
         floor = await self._ordering_floor(execution_id)
         final_state = replace(
-            final_state,
-            error=error,
-            trigger=job.trigger,
-            inputs=dict(resume_state.inputs),
-            schedule_sequence=max(final_state.schedule_sequence, floor),
+            final_state, schedule_sequence=max(final_state.schedule_sequence, floor)
         )
         if self._executions is not None:
             await self._executions.save(final_state)
         await self._ack(job, execution_id, delivery_id)
         await self._publish(
-            KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+            KIND_JOB_FAILED,
+            execution_id,
+            job.workflow_id,
+            error=final_state.error,
+            delivery=delivery_id,
         )
 
     async def _record_snapshot(
@@ -726,6 +961,7 @@ class Scheduler:
         error: ExecutionError | None = None,
         trigger: str = "manual",
         inputs: Mapping[str, object] | None = None,
+        parent_execution_id: ExecutionId | None = None,
     ) -> None:
         """Persist a fresh snapshot of ``status`` for the execution, if wired.
 
@@ -773,6 +1009,7 @@ class Scheduler:
                 schedule_sequence=schedule_sequence,
                 trigger=trigger,
                 inputs=inputs or {},
+                parent_execution_id=parent_execution_id,
             )
         )
 
@@ -882,3 +1119,31 @@ def _timeout_snapshot(policy: TimeoutPolicy | None) -> dict[str, object] | None:
         "timeout_seconds": policy.timeout_seconds,
         "hard_timeout_seconds": policy.hard_timeout_seconds,
     }
+
+
+def _fail_waiting_node_state(
+    resume_state: ExecutionState, error: ExecutionError, *, trigger: str
+) -> ExecutionState:
+    """Return ``resume_state``'s terminal ``FAILED`` state, its waiting node concluded.
+
+    Pure state math shared by the job-based fail-on-resume path
+    (:meth:`Scheduler._finish_resume_failure`) and the sweeper's job-free
+    timeout path (:meth:`Scheduler.fail_expired_wait`): both already know the
+    outcome before any node code would run, and both need the same two-hop
+    ``PAUSED`` -> ``RUNNING`` -> ``FAILED`` transition the domain's own
+    transition table requires (``PAUSED`` has no direct edge to ``FAILED``).
+    Callers are responsible for the parts that differ: carrying the ordering
+    floor forward, saving the result, and publishing.
+    """
+    waiting_node_id = resume_state.waiting_node_id
+    assert waiting_node_id is not None  # guarded by the caller
+    if error.node_id is None:
+        error = replace(error, node_id=waiting_node_id)
+    now = datetime.now(UTC)
+    failed_node = resume_state.nodes[waiting_node_id].fail_waiting(error, at=now)
+    final_state = (
+        resume_state.transition(ExecutionStatus.RUNNING)
+        .with_node(failed_node)
+        .transition(ExecutionStatus.FAILED, at=now)
+    )
+    return replace(final_state, error=error, trigger=trigger, inputs=dict(resume_state.inputs))

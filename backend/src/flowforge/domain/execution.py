@@ -475,8 +475,10 @@ class ExecutionState:
         schedule_sequence: Durable high-water mark of emitted execution event
             ordering. A resumed executor starts after this value.
         trigger: How the run that produced this snapshot was started
-            (``"manual"``, ``"cron"``, ``"webhook"``, ``"resume"``). Defaults
-            to ``"manual"`` for legacy snapshots that predate this field.
+            (``"manual"``, ``"cron"``, ``"webhook"``, ``"resume"``,
+            ``"workflow"`` for a sub-workflow started by
+            ``core.workflow.call``). Defaults to ``"manual"`` for legacy
+            snapshots that predate this field.
         inputs: The run's payload -- what ``workflow.*`` expressions were
             evaluated against. A resume keeps the *original* run's inputs
             here; the payload posted to resume a waiting node is that node's
@@ -492,6 +494,22 @@ class ExecutionState:
             ``X-FlowOS-Resume-Token`` instead of a JWT. Cleared whenever the
             execution leaves ``PAUSED`` (resumed, timed out, or cancelled), so
             a stale token never resumes anything.
+        cancel_requested_at: UTC instant a cancel was durably recorded via
+            :meth:`~flowforge.application.ports.ExecutionRepository.request_cancel`,
+            or ``None`` when no cancel is outstanding. Set only while the
+            stored status is ``PENDING`` or ``RUNNING`` -- a ``PAUSED``
+            execution has no worker to notice the flag and is cancelled
+            directly instead -- and cleared the moment the execution reaches
+            a terminal status. Lets a cancel outlive the worker that was
+            running the job: a claim, or a running executor, can see this set
+            and stop without needing to be the same process that received the
+            request.
+        parent_execution_id: The execution that invoked this one as a
+            sub-workflow via ``core.workflow.call``, or ``None`` for a
+            top-level run. Stamped by
+            :class:`~flowforge.application.workflow_calls.SchedulerWorkflowInvoker`
+            after submission, never by the executor -- see
+            :meth:`~flowforge.application.ports.ExecutionRepository.set_parent_execution_id`.
     """
 
     execution_id: ExecutionId
@@ -509,6 +527,8 @@ class ExecutionState:
     inputs: Mapping[str, object] = field(default_factory=dict)
     resume_deadline: datetime | None = None
     resume_token: str | None = None
+    cancel_requested_at: datetime | None = None
+    parent_execution_id: ExecutionId | None = None
 
     def __post_init__(self) -> None:
         if self.workflow_version is not None and self.workflow_version < 1:

@@ -130,10 +130,10 @@ The override wins; absent one, the node type's declaration applies.
 
 | Effect | Nodes |
 |---|---|
-| `pure` | `core.noop`, `core.constant`, `core.template`, `core.condition`, `core.fail`, `core.delay`, `flowos.demo.*` |
+| `pure` | `core.noop`, `core.constant`, `core.template`, `core.condition`, `core.fail`, `core.delay`, `core.set`, `flowos.demo.*` |
 | `read_only` | `mini.google.search`/`suggest`/`stats`, `notifly.poll`, `notifly.preview`, `pulse.broker_info` |
 | `idempotent` | `mini.google.crawl`, `notifly.send`, `notifly.cancel`, `pulse.create_topic` |
-| `unsafe` | `core.http.request`, `pulse.publish`, `pulse.consume` |
+| `unsafe` | `core.http.request`, `core.email.smtp`, `pulse.publish`, `pulse.consume` |
 
 `pulse.publish` is `unsafe` because Pulse does not deduplicate on `event_id`;
 `pulse.consume` because it commits a consumer cursor. Being honest about those
@@ -163,6 +163,22 @@ If the issuer revokes a cached token early, the node's HTTP call fails with
 whatever the downstream service returns for an invalid token; the next
 resolution after the cache entry expires re-exchanges the client id/secret for
 a fresh token, so the workflow recovers on its own without operator action.
+
+An `oauth2_authorization_code` credential's access token is refreshed the same
+way "before dispatch": within 30 seconds of `expires_at` (or already past it),
+resolution refreshes via the stored `refresh_token` before the node ever
+dispatches. Unlike the client-credentials grant, a failed refresh has no
+fallback — there is no client id/secret to fall back to re-exchanging from
+scratch, only the refresh token itself. A failed refresh (non-2xx, network
+error, malformed body) surfaces as `CredentialResolutionError` at
+node-resolution time, naming the credential, so the timeout/retry classification
+above still applies: nothing was dispatched, so it is a clean, retryable
+failure, not an indeterminate one. If the provider revokes the refresh token
+(the user revoked app access, the token rotated out from under FlowOS, etc.)
+every subsequent refresh attempt fails the same way — the credential
+effectively needs re-authorization via `POST
+/credentials/{id}/oauth2/authorize` again, since FlowOS has no way to detect
+revocation other than by the refresh call failing.
 
 ---
 
@@ -334,10 +350,12 @@ of the queue addresses a run by `execution_id`, which names *which* run and
 never *whose claim of it*. `JobQueue.owns` asks whether a claim is still the
 current one, and the scheduler fences on it:
 
-* **Cancellation.** A worker refuses a cancel for a run whose claim it no
+* **Cancellation.** `Scheduler.cancel`, the in-process fast path described
+  under "Cancelling a run" below, refuses a run whose claim this worker no
   longer holds. Accepting one would stop work nobody is waiting on while the
   run that owns the job continues, and answer the caller as though the
-  execution had been cancelled.
+  execution had been cancelled. The durable path (`request_cancel`) needs no
+  such fence: it never touches a claim, only the row's own status.
 * **Checkpoints.** A worker stops writing the execution's durable frontier
   once its claim is gone. It cannot be preempted — its node is in someone
   else's hands — so it finishes its own work, and the loss is reported once as
@@ -378,17 +396,57 @@ recorded *outcome* of a duplicated run is whichever worker finished last.
 
 ### Cancelling a run
 
-Cancellation is cooperative and reaches a run through the worker executing it,
-so `POST /executions/{id}/cancel` answers `409` in three cases that look alike
-from outside: the job is still queued and nobody owns it, the run finished, or
-the request reached a worker that no longer holds the claim. A cancellation is
-not durable — nothing records "cancel requested" for a job that is waiting, or
-for one whose worker has died — so a cancel is only possible while a worker is
-running the execution, and only on that worker.
+Cancellation is durable. `POST /executions/{id}/cancel` on a `pending` or
+`running` execution calls `ExecutionRepository.request_cancel`, which stamps
+`cancel_requested_at` on the row itself through a compare-and-swap on
+`status` (`PENDING`/`RUNNING` only), independent of whether this process,
+some other replica, or no worker at all currently holds the job's claim.
+`202` means the request was durably recorded, not that a worker is running
+it right now: a job still queued gets cancelled the moment it is next
+claimed, and a job whose worker died mid-run gets cancelled when it is
+redelivered, without ever running its workflow again (see "Redelivery after
+the flag is set" below). `409` now covers only what is actually
+irreversible: the execution already reached a terminal status. The route
+still tries `scheduler.cancel` afterward as a fast path, purely so a worker
+that happens to be running the job right now aborts its in-flight attempt
+immediately instead of waiting for the next flag check, but the response
+never depends on that fast path landing.
 
-`202` means the request was accepted by the owner, not that the run stopped:
-in-flight attempts are aborted at the next check, and a run that was already
-finishing may complete first.
+Two mechanisms honour the flag, at the two points where the scheduler and
+executor already have a natural check-in:
+
+* On claim, before the workflow is even compiled, the scheduler reads the
+  row. If `cancel_requested_at` is set, the job is acknowledged and the
+  execution is recorded `CANCELLED` without running a single node.
+* While running, the executor checks the flag through a small callback the
+  scheduler passes in, at the same batch and loop-iteration boundaries
+  `max_duration_seconds` is checked (see below): nothing is in flight there,
+  so checking costs one repository read rather than interrupting every node
+  attempt. The bound matches the timeout's own: the worst-case overshoot is
+  one node attempt, on whichever process is running it. A caller wanting an
+  attempt already in flight to abort immediately, rather than at the next
+  boundary, gets that from the fast path above, not from this guarantee.
+
+`202` means the request was durably accepted, not that the run has stopped:
+a node already running when the flag is checked finishes that attempt
+(bounded as above), and a run that was already finishing may complete first
+regardless.
+
+#### Redelivery after the flag is set
+
+A job redelivered after `cancel_requested_at` was stamped, because its
+worker died or its visibility window elapsed, does not resume and does not
+re-run the workflow: the claim-time check above sees the flag before
+compiling anything and concludes the execution `CANCELLED` on the spot. That
+is what makes the guarantee hold across a worker's death, not only across
+replicas of a live worker: the flag lives on the row, which every delivery
+reads before doing any work, so no delivery of a cancelled execution ever
+reaches a node. `cancel_requested_at` is cleared the moment the execution
+reaches a terminal status, mirroring `resume_deadline`/`resume_token`, so a
+stale flag never outlives the run it named.
+
+A `paused` execution needs none of this; see "Cancelling a paused run needs
+no worker" below, unchanged by the above.
 
 Inside a plugin, cancellation is scoped to one node operation
 (`correlation_id`), not to the execution. A node attempt is usually cancelled
@@ -399,9 +457,9 @@ the executor cancels each attempt in turn.
 
 #### Cancelling a paused run needs no worker
 
-The three-case ambiguity above is specifically about a `running` execution,
-because cancellation is ordinarily mediated by whichever worker holds the
-job's claim -- and a `paused` execution has none. A run suspended by
+The durable-flag mechanism above is for `pending` and `running` executions,
+which have a job a worker will eventually claim; a `paused` execution has no
+such job. A run suspended by
 `core.wait` (see [pause and resume](#pause-and-resume)) is not "in flight"
 anywhere; it is a row sitting in storage waiting for
 `POST /executions/{id}/resume`. Cancelling it is therefore handled entirely at
@@ -490,8 +548,12 @@ narrower than "continue the run":
   dies between them is `UNKNOWN` as a whole; FlowOS has no visibility inside.
 * **Reconciliation.** FlowOS surfaces the ambiguity; deciding what actually
   happened is a human or domain-specific task.
-* **A cancellation for a job nobody is running.** There is no durable
-  "cancel requested" flag; see §9.
+* **An in-flight node attempt stopping before it finishes.** The durable
+  cancel flag (see "Cancelling a run" above) is checked at batch and
+  loop-iteration boundaries, not inside an attempt, so a node already running
+  when it is set still gets to finish that attempt; only the fast path
+  (`scheduler.cancel`, when this process happens to hold the claim) aborts
+  one already in flight.
 * **The production database, under concurrency, in five of six adapters.**
   `config.py` documents PostgreSQL for production, and `audit`, `credentials`,
   `executions`, `users` and `workflows` are concurrency-tested only against

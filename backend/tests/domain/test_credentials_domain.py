@@ -64,6 +64,7 @@ def test_credential_type_values() -> None:
         "bearer",
         "basic",
         "oauth2_client_credentials",
+        "oauth2_authorization_code",
     ]
 
 

@@ -17,6 +17,8 @@ infrastructure implements:
 * :class:`PluginHost` — starting, stopping, and communicating with plugins.
 * :class:`CredentialProvider` — resolving scoped credentials for a node.
 * :class:`SecretStore` — storing and retrieving secret material.
+* :class:`WorkflowInvoker` — submitting and observing a sub-workflow run,
+  consumed by ``core.workflow.call``.
 
 Concrete implementations live in ``flowforge.infrastructure``.
 """
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
     from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.checkpoint import ExecutionCheckpoint
     from flowforge.domain.credentials import Credential
-    from flowforge.domain.execution import ExecutionState, ExecutionStatus
+    from flowforge.domain.execution import ExecutionError, ExecutionState, ExecutionStatus
     from flowforge.domain.identity import User
     from flowforge.domain.ids import (
         CredentialId,
@@ -253,8 +255,32 @@ class ExecutionRepository(Protocol):
         """
         ...
 
-    async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[ExecutionState]:
-        """Return snapshots, newest first, optionally filtered by workflow."""
+    async def list(
+        self,
+        *,
+        workflow_id: WorkflowId | None = None,
+        parent_execution_id: ExecutionId | None = None,
+    ) -> Sequence[ExecutionState]:
+        """Return snapshots, newest first, optionally filtered by workflow or parent."""
+        ...
+
+    async def set_parent_execution_id(
+        self, execution_id: ExecutionId, parent_execution_id: ExecutionId
+    ) -> None:
+        """Stamp ``parent_execution_id`` on an existing execution row.
+
+        A single-column write, deliberately not folded into ``save``:
+        :class:`~flowforge.application.workflow_calls.SchedulerWorkflowInvoker`
+        calls this right after submitting the child job, and by then the
+        child's own executor may already be running -- reading the row back
+        and writing a whole ``ExecutionState`` here would race that executor's
+        own saves (older ``schedule_sequence``, stale ``status``) and could
+        lose or reject the update. Touching only this column is immune to
+        that race.
+
+        Raises:
+            KeyError: If ``execution_id`` has no stored snapshot.
+        """
         ...
 
     async def transition(
@@ -279,6 +305,29 @@ class ExecutionRepository(Protocol):
             ``True`` if this call performed the transition; ``False`` when
             the execution does not exist or its stored status was not
             ``expected``.
+        """
+        ...
+
+    async def request_cancel(self, execution_id: ExecutionId) -> bool:
+        """Durably record a cancel request, independent of any worker.
+
+        A compare-and-swap on the row's *status*, not a status change itself:
+        it stamps ``cancel_requested_at`` with the current time only while the
+        stored status is ``PENDING`` or ``RUNNING``, and leaves the status
+        column alone either way. A ``PAUSED`` execution has no worker to
+        notice the flag -- it is cancelled directly instead, via
+        :meth:`transition` (``PAUSED`` -> ``CANCELLED``) -- and a terminal one
+        has nothing left to cancel.
+
+        This is what makes a cancel outlive the worker that received the
+        request: a job claimed later, by this process or another replica,
+        finds the flag on the row itself rather than needing to reach the
+        worker that was running it when the request arrived.
+
+        Returns:
+            ``True`` if this call recorded the request; ``False`` when the
+            execution does not exist or its stored status is not
+            ``PENDING``/``RUNNING``.
         """
         ...
 
@@ -449,6 +498,33 @@ class CredentialRepository(Protocol):
 
     async def list(self) -> Sequence[Credential]:
         """Return every stored credential, in insertion order."""
+        ...
+
+    async def compare_and_swap_payload(
+        self,
+        credential_id: CredentialId,
+        *,
+        expected_access_token: str,
+        payload: Mapping[str, str],
+        updated_at: datetime,
+    ) -> bool:
+        """Replace ``payload``/``updated_at`` only if the stored ``access_token`` is unchanged.
+
+        The fence a concurrent OAuth2 token refresh needs: two callers racing
+        to refresh the same near-expiry access token both read the same
+        starting ``access_token`` and both call the provider, but only
+        whichever lands here first -- checked against the row as it actually
+        is, not as it was read minutes-or-microseconds ago -- gets to persist
+        its result. A ``False`` result tells the loser to re-read the
+        credential and use the winner's tokens instead of spending a second,
+        already-invalid refresh token on another provider round trip. See
+        :class:`flowforge.application.oauth2.OAuth2ResolvingCredentialProvider`.
+
+        Returns:
+            ``True`` when this call applied the update; ``False`` when the
+            credential is unknown or its stored ``access_token`` no longer
+            equals ``expected_access_token``.
+        """
         ...
 
 
@@ -720,6 +796,49 @@ class SecretStore(Protocol):
         ...
 
 
+class WorkflowInvoker(Protocol):
+    """Runs another workflow as a sub-workflow on behalf of ``core.workflow.call``.
+
+    A node is constructed by the registry without arguments (see
+    :class:`NodeRegistry`), so it cannot receive this port through its
+    constructor the way the executor receives a :class:`CredentialProvider`.
+    ``core.workflow.call`` instead reads it off a class-level injection point
+    that the composition root sets once at startup -- see
+    ``flowforge.infrastructure.nodes.workflow_call.WorkflowCallNode.invoker``.
+
+    Deliberately a single method. An earlier design also polled a run's
+    status and cancelled it through this port, but ``core.workflow.call``
+    now suspends after submitting (see that module's docstring) rather than
+    polling, and cancellation-on-timeout is handled generically by the
+    scheduler for *any* waiting node's children (``Scheduler._cancel_children``),
+    not by the node reaching back through this port -- so both would have
+    been unused surface.
+    """
+
+    async def invoke(
+        self,
+        *,
+        workflow_id: WorkflowId,
+        payload: Mapping[str, object],
+        parent_execution_id: ExecutionId,
+        depth: int,
+    ) -> ExecutionId:
+        """Submit ``workflow_id`` as a child run and return its execution id.
+
+        ``depth`` is the *caller's own* nesting depth (``0`` for a workflow
+        with no parent); the child is recorded one level deeper. Submission
+        never waits for the child to finish; waking the caller back up when
+        it does is
+        :class:`~flowforge.application.workflow_call_completion.WorkflowCallCompletion`'s
+        job, not this port's.
+
+        Raises:
+            ValueError: If ``depth`` has already reached the platform's
+                sub-workflow nesting limit.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class Job:
     """A unit of work awaiting execution by the scheduler.
@@ -728,19 +847,28 @@ class Job:
         job_id: Stable identifier used for acknowledgment.
         workflow_id: Workflow to execute.
         trigger: How the job was scheduled (``manual``, ``cron``, ``webhook``,
-            ``resume``, ``error``).
+            ``resume``, ``error``, ``workflow`` -- the last for a sub-workflow
+            submitted by ``core.workflow.call``, see
+            :class:`~flowforge.application.workflow_calls.SchedulerWorkflowInvoker`).
         payload: JSON-like inputs to the workflow.
         execution_id: Client-assigned identifier for the resulting execution;
             when omitted the scheduler generates one at run time.
         resume_from: Execution to resume from its latest checkpoint instead of
             starting fresh; when set, ``execution_id`` must reference the same
             execution.
-        reason: Optional machine flag carried alongside ``trigger``, for cases
-            ``trigger`` alone cannot distinguish. The only current use is the
-            wait-deadline sweeper's ``"timeout_fail"``, which tells the
-            scheduler to conclude the waiting node as ``FAILED`` with
-            ``ErrorKind.TIMEOUT`` instead of applying ``payload`` as its
-            output -- see :mod:`flowforge.application.wait_deadlines`.
+        fail_error: Set by
+            :class:`~flowforge.application.workflow_call_completion.WorkflowCallCompletion`
+            on a resume job for a waiting node whose ``core.workflow.call``
+            child failed or was cancelled (and ``fail_on_child_failure`` was
+            not set to ``false``). Tells the scheduler to conclude the
+            waiting node as ``FAILED`` with this error directly, no executor
+            run, instead of applying ``payload`` as its output -- see
+            :meth:`~flowforge.application.scheduler.Scheduler._finish_resume_failure`.
+            A wait's own timeout no longer goes through a job at all (see
+            :meth:`~flowforge.application.scheduler.Scheduler.fail_expired_wait`):
+            a job queues behind whatever a single worker is already doing,
+            which made a short ``timeout_seconds`` take as long as the
+            worker's current attempt.
         created_at: When the job was enqueued.
         lease: Proof that the holder currently owns this job, minted afresh by
             every :meth:`JobQueue.claim` and ``None`` on a job that has not
@@ -760,6 +888,6 @@ class Job:
     payload: Mapping[str, object] = field(default_factory=dict)
     execution_id: ExecutionId | None = None
     resume_from: ExecutionId | None = None
-    reason: str | None = None
+    fail_error: ExecutionError | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     lease: str | None = field(default=None, compare=False)

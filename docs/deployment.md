@@ -27,6 +27,7 @@ and adjust:
 | `FLOWOS_EXECUTION_RETENTION_MAX`  | `10000`            | Terminal executions beyond this many (oldest first) are pruned; `0` disables count-based pruning |
 | `MINIGOOGLE_URL` / `NOTIFLY_URL` / `PULSE_ADDR` | localhost | Operator-configured integration endpoints; also the only non-public hosts a workflow may target |
 | `MINIGOOGLE_ALLOWED_HOSTS` / `NOTIFLY_ALLOWED_HOSTS` | — | Comma-separated extra hosts a workflow may point an integration node at |
+| `FLOWOS_SMTP_ALLOWED_HOSTS`   | —                     | Comma-separated extra hosts `core.email.smtp` may target despite being private/loopback |
 
 Generate secrets:
 

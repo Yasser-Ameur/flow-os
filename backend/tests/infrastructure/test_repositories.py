@@ -290,6 +290,109 @@ async def test_execution_transition_to_cancelled_sets_finished_at() -> None:
     assert cancelled.finished_at is not None
 
 
+async def test_request_cancel_stamps_the_flag_for_pending_or_running() -> None:
+    repo = InMemoryExecutionRepository()
+    pending = _state(status=ExecutionStatus.PENDING)
+    running = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(pending)
+    await repo.save(running)
+
+    assert await repo.request_cancel(pending.execution_id) is True
+    assert await repo.request_cancel(running.execution_id) is True
+
+    assert (await repo.get(pending.execution_id)).cancel_requested_at is not None
+    assert (await repo.get(running.execution_id)).cancel_requested_at is not None
+
+
+async def test_request_cancel_refuses_a_paused_or_terminal_execution() -> None:
+    repo = InMemoryExecutionRepository()
+    paused = _state(status=ExecutionStatus.PAUSED)
+    finished = _state(status=ExecutionStatus.SUCCEEDED)
+    await repo.save(paused)
+    await repo.save(finished)
+
+    assert await repo.request_cancel(paused.execution_id) is False
+    assert await repo.request_cancel(finished.execution_id) is False
+    assert (await repo.get(paused.execution_id)).cancel_requested_at is None
+    assert (await repo.get(finished.execution_id)).cancel_requested_at is None
+
+
+async def test_request_cancel_fails_for_an_unknown_execution() -> None:
+    repo = InMemoryExecutionRepository()
+
+    assert await repo.request_cancel(ExecutionId(uuid4())) is False
+
+
+async def test_request_cancel_only_one_of_two_racers_wins() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(state)
+
+    results = await asyncio.gather(
+        repo.request_cancel(state.execution_id),
+        repo.request_cancel(state.execution_id),
+    )
+
+    # Both may legitimately see the row as still RUNNING and both set the
+    # same flag -- unlike ``transition``, this is not a status change two
+    # racers could disagree about, so both succeeding is correct here.
+    assert results == [True, True]
+    assert (await repo.get(state.execution_id)).cancel_requested_at is not None
+
+
+async def test_request_cancel_survives_an_unrelated_lifecycle_save() -> None:
+    """A save the scheduler makes for unrelated reasons must not clobber a
+    cancel request that landed between the caller's read and this write --
+    ``cancel_requested_at`` is store-owned metadata the domain layer's own
+    computed states never carry."""
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.PENDING)
+    await repo.save(state)
+    assert await repo.request_cancel(state.execution_id) is True
+
+    # A fresh, domain-computed PENDING snapshot -- what the scheduler writes
+    # on claim -- carries no opinion about the flag (``cancel_requested_at``
+    # defaults to ``None``).
+    await repo.save(
+        _state(
+            execution_id=state.execution_id,
+            workflow_id=state.workflow_id,
+            status=ExecutionStatus.PENDING,
+        )
+    )
+
+    assert (await repo.get(state.execution_id)).cancel_requested_at is not None
+
+
+async def test_execution_save_to_terminal_status_clears_cancel_flag() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(state)
+    assert await repo.request_cancel(state.execution_id) is True
+
+    await repo.save(
+        _state(
+            execution_id=state.execution_id,
+            workflow_id=state.workflow_id,
+            status=ExecutionStatus.CANCELLED,
+        )
+    )
+
+    assert (await repo.get(state.execution_id)).cancel_requested_at is None
+
+
+async def test_execution_transition_clears_cancel_flag() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    assert await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.CANCELLED
+    )
+
+    assert (await repo.get(state.execution_id)).cancel_requested_at is None
+
+
 async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
     repo = InMemoryExecutionRepository()
     workflow = WorkflowId(uuid4())
@@ -307,6 +410,57 @@ async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
 
     filtered = await repo.list(workflow_id=workflow)
     assert filtered == (recent, old)
+
+
+async def test_set_parent_execution_id_stamps_the_field() -> None:
+    repo = InMemoryExecutionRepository()
+    parent = ExecutionId(uuid4())
+    child = _state()
+    await repo.save(child)
+
+    await repo.set_parent_execution_id(child.execution_id, parent)
+
+    assert (await repo.get(child.execution_id)).parent_execution_id == parent
+
+
+async def test_set_parent_execution_id_fails_for_an_unknown_execution() -> None:
+    repo = InMemoryExecutionRepository()
+    with pytest.raises(KeyError):
+        await repo.set_parent_execution_id(ExecutionId(uuid4()), ExecutionId(uuid4()))
+
+
+async def test_execution_save_after_set_parent_execution_id_preserves_it() -> None:
+    """A plain `save` (the domain default `parent_execution_id=None`) must not
+    erase a parent link a concurrent `set_parent_execution_id` just stamped."""
+    repo = InMemoryExecutionRepository()
+    parent = ExecutionId(uuid4())
+    child = _state(status=ExecutionStatus.PENDING)
+    await repo.save(child)
+    await repo.set_parent_execution_id(child.execution_id, parent)
+
+    await repo.save(_state(execution_id=child.execution_id, workflow_id=child.workflow_id))
+
+    assert (await repo.get(child.execution_id)).parent_execution_id == parent
+
+
+async def test_execution_list_filters_by_parent_execution_id() -> None:
+    repo = InMemoryExecutionRepository()
+    parent = ExecutionId(uuid4())
+    child = _state()
+    other_child = _state()
+    unrelated = _state()
+    await repo.save(child)
+    await repo.save(other_child)
+    await repo.save(unrelated)
+    await repo.set_parent_execution_id(child.execution_id, parent)
+    await repo.set_parent_execution_id(other_child.execution_id, parent)
+
+    children = await repo.list(parent_execution_id=parent)
+
+    assert {state.execution_id for state in children} == {
+        child.execution_id,
+        other_child.execution_id,
+    }
 
 
 async def test_execution_event_records_are_bounded_and_report_drops() -> None:
@@ -568,6 +722,63 @@ async def test_credential_list_returns_insertion_order() -> None:
     await repo.save(second)
 
     assert await repo.list() == (first, second)
+
+
+def _oauth_credential(*, access_token: str = "tok-1") -> Credential:
+    return Credential(
+        credential_id=CredentialId(uuid4()),
+        name="google",
+        credential_type=CredentialType.OAUTH2_AUTHORIZATION_CODE,
+        payload={"access_token": access_token, "refresh_token": "r1"},
+    )
+
+
+async def test_compare_and_swap_payload_applies_when_access_token_matches() -> None:
+    repo = InMemoryCredentialRepository()
+    credential = _oauth_credential(access_token="tok-1")
+    await repo.save(credential)
+
+    applied = await repo.compare_and_swap_payload(
+        credential.credential_id,
+        expected_access_token="tok-1",
+        payload={"access_token": "tok-2"},
+        updated_at=datetime.now(UTC),
+    )
+
+    assert applied is True
+    assert (await repo.get(credential.credential_id)).payload == {"access_token": "tok-2"}
+
+
+async def test_compare_and_swap_payload_rejected_when_value_moved() -> None:
+    repo = InMemoryCredentialRepository()
+    credential = _oauth_credential(access_token="tok-1")
+    await repo.save(credential)
+
+    applied = await repo.compare_and_swap_payload(
+        credential.credential_id,
+        expected_access_token="stale-value",
+        payload={"access_token": "tok-2"},
+        updated_at=datetime.now(UTC),
+    )
+
+    assert applied is False
+    assert (await repo.get(credential.credential_id)).payload == {
+        "access_token": "tok-1",
+        "refresh_token": "r1",
+    }
+
+
+async def test_compare_and_swap_payload_rejected_for_unknown_credential() -> None:
+    repo = InMemoryCredentialRepository()
+
+    applied = await repo.compare_and_swap_payload(
+        CredentialId(uuid4()),
+        expected_access_token="anything",
+        payload={"token": "new-value"},
+        updated_at=datetime.now(UTC),
+    )
+
+    assert applied is False
 
 
 def _audit_event(*, action: AuditAction = AuditAction.LOGIN) -> AuditEvent:

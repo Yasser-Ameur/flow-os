@@ -91,6 +91,15 @@ every string value in `config` goes through `interpolate`, with a context of
 
 So a URL like `https://api.example.com/orders/{{ workflow.order_id }}` is
 resolved per attempt, and a whole-string placeholder keeps its original type.
+Interpolation recurses into nested objects and arrays, but its scope is only
+`inputs`/`workflow`/`this` as shown above — it cannot see merged upstream data
+under a bare name. `core.set` needs exactly that (n8n's Edit Fields lets a
+field reference *any* upstream field by name), so it does not rely on this
+engine-level pass for its `fields` values: it renders them itself, recursing
+into nested objects/arrays, reusing `core.template`'s `$name` /
+`$path.to.value` syntax against the merged upstream inputs plus the workflow
+payload. See the [SDK guide](sdk.md) for the full bundled node list, including
+`core.set` and `core.email.smtp`.
 
 ### Retries
 
@@ -258,15 +267,47 @@ from the execution's own `workflow_snapshot`:
 **Resume token.** At the same pause point the scheduler mints
 `ExecutionState.resume_token` (`secrets.token_urlsafe(32)`), a single-use
 bearer credential distinct from a platform login. `ExecutionRead` exposes it
-(and a matching `resume_url`) only while `status` is `paused` and only to a
-caller holding `workflow.execute`. `POST /executions/{execution_id}/resume`
-accepts it via the `X-FlowOS-Resume-Token` header when no `Authorization`
-header is present at all, compared in constant time — see
-[the API reference](api.md#resuming-a-paused-run) for the wire contract and
-[failure semantics](failure-semantics.md#pause-and-resume) for what makes it
-single-use. Both the deadline and the token are cleared the instant the
-execution leaves `PAUSED`, by whichever path gets there first (resume,
-timeout, or cancel).
+(and matching `resume_url`/`resume_form_url` fields) only while `status` is
+`paused` and only to a caller holding `workflow.execute`. `POST
+/executions/{execution_id}/resume` accepts it via the `X-FlowOS-Resume-Token`
+header when no `Authorization` header is present at all, compared in constant
+time — see [the API reference](api.md#resuming-a-paused-run) for the wire
+contract and [failure semantics](failure-semantics.md#pause-and-resume) for
+what makes it single-use. Both the deadline and the token are cleared the
+instant the execution leaves `PAUSED`, by whichever path gets there first
+(resume, timeout, or cancel).
+
+### Resuming with a form
+
+A blind critic's other gap against n8n's Wait node: an operator with only the
+resume token, no platform account, had to construct a `POST` by hand.
+`core.wait`'s config gains an optional `form` (`{"title", "fields": [...]}`,
+each field a `key`/`label`/`type`/`required`/`options`) that
+`GET /executions/{execution_id}/resume?token=<resume token>` renders as a
+self-contained HTML page — n8n calls this resume mode "form submitted". The
+route is unauthenticated by design (there is no `Authorization: Bearer` path
+here at all): it shares the `POST` token path's rate-limit budget and its
+single-use token check, and a node with no `form` configured renders a bare
+Continue button. The rendering (`presentation.api.wait_forms`) and the field
+contract's identifier/uniqueness validation (`infrastructure.nodes.wait
+.validate_form`, checked when the node runs, since the manifest's
+`config_schema` validator has no way to compare one field against its
+siblings) both live alongside the node rather than in the executor — nothing
+about pausing or resuming a run changes, only what fills in the payload.
+
+The rendered form posts back to the very same `POST .../resume` route as
+`application/x-www-form-urlencoded`, carrying `token` as a hidden field; the
+route's existing JSON branch is untouched, so a JSON client's contract stays
+exactly as it was. Posted values are coerced per field `type` (`number` to
+`float`, `boolean` to whether the checkbox's name appeared in the post at
+all) into the same payload shape a JSON client would have sent, and from
+there resuming proceeds exactly as in the steps above — the payload becomes
+the waiting node's output through the ordinary
+`NodeExecution.resume_with_output` path regardless of which content type
+supplied it. A required field left blank re-renders the form with `422`
+instead of resuming; success renders a plain HTML page instead of the JSON
+body. See [the API reference](api.md#resuming-with-a-form) for the full wire
+contract.
 
 ## The event stream
 
@@ -350,6 +391,145 @@ own bookkeeping fail.
 
 This is the same shape as n8n's per-workflow error workflow setting
 (https://docs.n8n.io/flow-logic/error-handling/).
+
+## Sub-workflows
+
+`core.workflow.call` (`flowforge.infrastructure.nodes.workflow_call`) runs
+another workflow as a child of the current one, the same job n8n's Execute
+Sub-workflow node does
+(https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.executeworkflow/).
+Config: `workflow_id` (uuid, interpolatable), `payload` (object,
+interpolatable, becomes the child's run inputs), `wait` (bool, default
+`true`), `timeout_seconds` (number or null, default `600`, only consulted
+when `wait` is true), `fail_on_child_failure` (bool, default `true`, only
+consulted when `wait` is true).
+
+A call submits the child through
+`SchedulerWorkflowInvoker` (`flowforge.application.workflow_calls`) exactly
+like any other job — `trigger="workflow"` — so it gets the same
+at-least-once delivery, checkpointing, and durable cancellation as a manual
+or cron run. Two pieces of ancestry are recorded, both as first-class
+keyword arguments (`parent_execution_id`, `depth`) on `Scheduler.submit`
+itself, written onto the child's very first snapshot *before* the job is
+even enqueued:
+
+* `ExecutionState.parent_execution_id` (a real column, exposed on
+  `GET /executions` as `parent_execution_id` and filterable with
+  `?parent_execution_id=`).
+* nesting depth — carried inside the job payload as `__flowos_depth` rather
+  than as a dedicated column, so it rides into `ExecutionState.inputs` for
+  free on that same write. `core.workflow.call` reads its own depth back
+  from `NodeContext.workflow_inputs` before invoking a grandchild, and
+  refuses at depth 8 with a `configuration` error ("sub-workflow depth
+  exceeded"). A workflow naming itself directly is caught earlier, at save
+  time, by `WorkflowSemanticValidator`; the depth limit is what stops a
+  longer cycle (A calls B calls A calls B...) that static validation cannot
+  see.
+
+An earlier version wrote `parent_execution_id` in a *second* call, after
+`submit` had already returned. That lost a real race: a child trivial
+enough to run to completion (and publish its terminal event) before that
+second call ever ran had no parent link yet, so the completion subscriber
+below found nothing to resume and the parent waited forever. Both values
+now land in the one write `submit` makes before the job exists at all, so
+there is no window in which a fast child can outrun its own ancestry.
+
+**Waiting suspends, exactly like `core.wait`.** `wait: true` invokes the
+child and returns `NodeResult.suspend(reason=...)`: the run pauses durably
+(`PAUSED`, a `resume_token`, and — since the node's config carries
+`timeout_seconds` the same way `core.wait`'s does — a `resume_deadline`) and
+holds no worker slot for the duration of the wait. An earlier version of
+this node polled the child's status in a loop instead; it was rejected
+before shipping because it deadlocks a single-worker deployment —
+`Scheduler.run_forever` claims and fully runs one job at a time
+(§[Scheduler interaction](#scheduler-interaction)), so a worker sitting
+inside a parent's poll loop is a worker that can never claim the child's job
+underneath it. Suspending has none of that: the parent is genuinely off the
+worker, so the very same single worker is free to run the child and, later,
+the parent's resume.
+
+Waking the parent back up is `WorkflowCallCompletion`
+(`flowforge.application.workflow_call_completion`), a subscriber on
+`job.succeeded`/`job.failed` (not the more obvious-looking
+`execution.succeeded`/`execution.failed`/`execution.cancelled` — see that
+module's docstring for the race that ruled those out). It looks up the
+finished child's `parent_execution_id`, and when the parent is durably
+`paused` at a `core.workflow.call` node waiting on exactly this child,
+resumes it through the same `PAUSED` → `PENDING` compare-and-swap the resume
+route itself uses:
+
+* the child **succeeded** → the parent resumes with the child's own terminal
+  node outputs (every node with no outgoing edge in the child's
+  `workflow_snapshot`, keyed by node id) in its output, `status: "succeeded"`,
+  `error: null`;
+* the child **failed or was cancelled**, and `fail_on_child_failure` is
+  `true` (the default) → the parent's waiting node concludes `FAILED` with
+  the child's own error kind and message, through the same "no executor run,
+  the outcome is already known" path a wait's own timeout uses
+  (`Scheduler._finish_resume_failure`, sharing its state math with
+  `Scheduler.fail_expired_wait` below via the module-level
+  `_fail_waiting_node_state` helper);
+* the child **failed or was cancelled**, and `fail_on_child_failure` is
+  `false` → the parent resumes successfully instead, with `status` and
+  `error` visible in its output for the workflow to branch on.
+
+**A timeout is applied directly on the row, not through a job.**
+`timeout_seconds` elapsing with no resume is handled by the existing,
+node-type-generic wait-deadline machinery: `on_timeout` defaults to `"fail"`
+(this node's config schema never sets it), so `WaitDeadlineSweeper` claims
+the expired pause and calls `Scheduler.fail_expired_wait` — which fails the
+waiting node with `ErrorKind.TIMEOUT` straight from the checkpoint, no job
+and no queue involved. This matters because a job would queue behind
+whatever this process's worker is already doing: a live reproduction showed
+a `timeout_seconds: 2` parent waiting on a child running a 30s `core.delay`
+node fail only after 30s, because the timeout job sat behind that busy
+worker instead of firing at the deadline. `on_timeout: "continue"` still
+goes through a real job (`Scheduler.submit`), because it genuinely needs the
+executor to run whatever comes after the waiting node — something
+`fail_expired_wait` deliberately cannot do.
+
+A timed-out wait also durably cancels its sub-workflow children
+(`Scheduler._cancel_children`), recursively through `parent_execution_id`
+and generic over each descendant's own status: a `PENDING`/`RUNNING`
+descendant gets the same durable cancel flag `POST /executions/{id}/cancel`
+uses for a live run, and a `PAUSED` one gets that same route's own `PAUSED`
+→ `CANCELLED` treatment (including its checkpoint's waiting node marked
+`CANCELLED`) instead, since a paused execution has no worker to ever notice
+a bare flag. A chain three levels deep (A calls B calls C) all stops when
+A's wait times out, not just A's direct child B. This is generic over the
+waiting node's type too — a `core.wait` timeout calls the same method and
+simply finds no children.
+
+Cancellation here is a request, not an interruption: a node only checks the
+durable cancel flag at its own boundaries, and for a single long-running
+node that boundary is the node's own end. A child running a 30s
+`core.delay` node that gets cancelled 2 seconds in still runs the full 30
+seconds before it notices anything — the parent does not wait for it, and
+has already failed on time regardless, but the child's own row only reaches
+`cancelled` once that node finally returns.
+
+Restart safety: `WorkflowCallCompletion.handle` runs synchronously, inline,
+on whatever worker just finished the child's job (published right after that
+job's `executions.save`) — there is always a live worker at that exact
+moment, because it is the one publishing the event. The one gap this does
+not close is the resume *submission* itself failing after the child's
+terminal status is already recorded (a transient queue or database error):
+the parent then sits `PAUSED` with nothing retrying this specific path.
+That gap is bounded, not eliminated, by the same wait-deadline machinery
+above — a parent with `timeout_seconds` set (the default, `600`) eventually
+times out and its child gets cancelled by `_cancel_children`, same as any
+other abandoned wait; a parent configured with `timeout_seconds: null` has
+no such backstop, which is the same tradeoff `core.wait` already makes for
+an indefinite wait, not a new one.
+
+Class-attribute injection (`WorkflowCallNode.invoker`, set in `main.py`) is
+process-wide state, which is only safe because one process hosts exactly
+one composition root: `create_app` builds one `Scheduler` and wires this
+attribute to it once. `create_app`'s own lifespan resets the attribute to
+`None` in its `finally` block, so a second, independent app built in the
+same process (every test that calls `create_app` more than once) cannot
+find the first app's scheduler still wired in after that app's own workers
+have stopped.
 
 ## Execution retention
 

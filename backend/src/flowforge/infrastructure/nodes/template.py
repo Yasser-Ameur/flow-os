@@ -57,13 +57,21 @@ class TemplateNode(BaseNode):
             "input": merged,
         }
         try:
-            text = _render(template, scope)
+            text = render_template(template, scope)
         except (ValueError, ExpressionError) as exc:
             return NodeResult.failure(f"invalid template: {exc}")
         return NodeResult.success({"text": text})
 
 
-def _render(template: str, context: Mapping[str, object]) -> str:
+def render_template(template: str, context: Mapping[str, object]) -> str:
+    """Render a ``$name`` / ``$path.to.value`` template against *context*.
+
+    Shared with :mod:`flowforge.infrastructure.nodes.set`, so both nodes
+    resolve the same substitution syntax the same way. ``$$`` renders a
+    literal dollar sign; any other ``$name`` not found in *context* (walking
+    dotted paths through nested mappings) raises :class:`ValueError`.
+    """
+
     def replace(match: re.Match[str]) -> str:
         if match.group("dollar") is not None:
             return "$"

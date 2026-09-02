@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import pytest
 from redis.asyncio import Redis
 
-from jepsen.nemesis import Nemesis
+from jepsen.nemesis import Nemesis, controller_available
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -39,20 +41,44 @@ POSTGRES_UNIT = os.environ.get("FLOWOS_TEST_POSTGRES_UNIT", "postgresql@16-main"
 
 _CONSENT = "set FLOWOS_TEST_DESTRUCTIVE=1 to allow this suite to kill the server it connects to"
 
+#: Message for the tests that inject a fault: a configured, reachable server
+#: is not enough for those, they also need a controller that can kill it.
+FAULT_INJECTION_REASON = "fault injection needs a controllable server (set FLOWOS_TEST_SYSTEMCTL)"
+
+
+def _reachable(url: str, default_port: int) -> bool:
+    """Answer at collection time, so a wrong URL costs one short timeout.
+
+    An open port is not a live server, but a *closed* one is conclusively not
+    one either -- and the fixtures below assume the server behind the DSN or
+    URL actually answers, so a bad target must skip here rather than fail
+    every dependent fixture with a raw connection error.
+    """
+    parsed = urlparse(url)
+    try:
+        with socket.create_connection(
+            (parsed.hostname or "localhost", parsed.port or default_port), timeout=0.5
+        ):
+            return True
+    except OSError:
+        return False
+
 
 def requires_redis() -> pytest.MarkDecorator:
-    """Skip a module unless a killable Redis is configured."""
+    """Skip a module unless a killable, reachable Redis is configured."""
+    reachable = bool(REDIS_URL) and _reachable(REDIS_URL, 6379)
     return pytest.mark.skipif(
-        not (REDIS_URL and DESTRUCTIVE),
-        reason=f"needs FLOWOS_TEST_REDIS_URL; {_CONSENT}",
+        not (reachable and DESTRUCTIVE),
+        reason=f"needs a reachable FLOWOS_TEST_REDIS_URL; {_CONSENT}",
     )
 
 
 def requires_postgres() -> pytest.MarkDecorator:
-    """Skip a module unless a killable PostgreSQL is configured."""
+    """Skip a module unless a killable, reachable PostgreSQL is configured."""
+    reachable = bool(POSTGRES_DSN) and _reachable(POSTGRES_DSN, 5432)
     return pytest.mark.skipif(
-        not (POSTGRES_DSN and DESTRUCTIVE),
-        reason=f"needs FLOWOS_TEST_POSTGRES_DSN; {_CONSENT}",
+        not (reachable and DESTRUCTIVE),
+        reason=f"needs a reachable FLOWOS_TEST_POSTGRES_DSN; {_CONSENT}",
     )
 
 
@@ -73,6 +99,8 @@ def postgres_dsn() -> str:
 @pytest.fixture
 def redis_nemesis() -> Iterator[Nemesis]:
     """Provide a nemesis for the Redis unit, and revive it afterwards."""
+    if not controller_available():
+        pytest.skip(FAULT_INJECTION_REASON)
     nemesis = Nemesis(REDIS_UNIT)
     yield nemesis
     _revive(nemesis)
@@ -81,6 +109,8 @@ def redis_nemesis() -> Iterator[Nemesis]:
 @pytest.fixture
 def postgres_nemesis() -> Iterator[Nemesis]:
     """Provide a nemesis for the PostgreSQL unit, and revive it afterwards."""
+    if not controller_available():
+        pytest.skip(FAULT_INJECTION_REASON)
     nemesis = Nemesis(POSTGRES_UNIT)
     yield nemesis
     _revive(nemesis)

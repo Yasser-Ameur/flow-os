@@ -19,7 +19,8 @@ from flowforge.infrastructure.db import ensure_utc
 from flowforge.infrastructure.models import CredentialRow
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+    from datetime import datetime
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -99,3 +100,35 @@ class SqlCredentialRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_credential(row, self._cipher) for row in rows)
+
+    async def compare_and_swap_payload(
+        self,
+        credential_id: CredentialId,
+        *,
+        expected_access_token: str,
+        payload: Mapping[str, str],
+        updated_at: datetime,
+    ) -> bool:
+        """Replace payload/updated_at only if the stored access_token is unchanged.
+
+        Known limitation: this checks and writes within one session rather
+        than a single atomic ``UPDATE ... WHERE``, because ``access_token``
+        lives inside the encrypted payload blob, not in its own column, so
+        the database itself cannot compare it. It still closes the race
+        within one process (no ``await`` intervenes between the read and the
+        write here) and narrows it across processes to the length of one
+        round trip; a fully race-proof multi-writer guarantee would need a
+        dedicated, unencrypted access-token-hash column.
+        """
+        encrypted = self._cipher.encrypt_payload(payload)
+        async with self._session_factory() as session:
+            row = await session.get(CredentialRow, credential_id)
+            if row is None:
+                return False
+            current_payload = self._cipher.decrypt_payload(row.payload)
+            if current_payload.get("access_token") != expected_access_token:
+                return False
+            row.payload = encrypted
+            row.updated_at = updated_at
+            await session.commit()
+            return True

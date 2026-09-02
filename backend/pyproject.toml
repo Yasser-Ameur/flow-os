@@ -1,6 +1,6 @@
 [project]
 name = "flowforge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Production-grade workflow automation platform backend."
 requires-python = ">=3.13"
 dependencies = [
@@ -40,6 +40,9 @@ flowforge = "flowforge.cli:main"
 "core.condition" = "flowforge.infrastructure.nodes.condition:ConditionNode"
 "core.fail" = "flowforge.infrastructure.nodes.fail:FailNode"
 "core.wait" = "flowforge.infrastructure.nodes.wait:WaitNode"
+"core.set" = "flowforge.infrastructure.nodes.set:SetNode"
+"core.email.smtp" = "flowforge.infrastructure.nodes.email_smtp:SmtpEmailNode"
+"core.workflow.call" = "flowforge.infrastructure.nodes.workflow_call:WorkflowCallNode"
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }

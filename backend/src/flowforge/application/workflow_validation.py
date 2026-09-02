@@ -13,7 +13,7 @@ from flowforge.domain.errors import IssueCode, IssueSeverity, ValidationIssue
 if TYPE_CHECKING:
     from flowforge.application.ports import NodeRegistry
     from flowforge.domain.ids import NodeId
-    from flowforge.domain.workflow import Workflow
+    from flowforge.domain.workflow import Node, Workflow
     from flowforge_sdk import NodeManifest
 
 
@@ -40,6 +40,17 @@ class WorkflowSemanticValidator:
                 )
                 for message in _config_errors(node.config, manifest.config_schema)
             )
+            if node.node_type == "core.workflow.call" and _calls_self(node, workflow):
+                issues.append(
+                    ValidationIssue(
+                        IssueSeverity.ERROR,
+                        IssueCode.INVALID_NODE_CONFIG,
+                        f"node {node.id} config: workflow_id must not be this workflow's own id "
+                        "(direct self-calls are refused; deeper cycles are stopped by the "
+                        "sub-workflow depth limit at run time)",
+                        node_id=node.id,
+                    )
+                )
         for edge in workflow.edges:
             if edge.condition is not None and edge.condition.strip():
                 try:
@@ -117,6 +128,12 @@ class WorkflowSemanticValidator:
             else:
                 manifests[node.id] = runner.manifest
         return manifests
+
+
+def _calls_self(node: Node, workflow: Workflow) -> bool:
+    """Return whether a ``core.workflow.call`` node's ``workflow_id`` names its own workflow."""
+    workflow_id = node.config.get("workflow_id")
+    return isinstance(workflow_id, str) and workflow_id.strip() == str(workflow.id)
 
 
 def _condition_expression(condition: str) -> str:

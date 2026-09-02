@@ -33,7 +33,7 @@ from flowforge.domain.execution import (
 )
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.domain.policies import NodeEffect, RetryPolicy, TimeoutPolicy
-from flowforge.domain.workflow import Edge, Node, Workflow
+from flowforge.domain.workflow import Edge, LoopPolicy, Node, Workflow
 from flowforge_contracts.capability import CredentialRequirement
 from flowforge_sdk import NodeContext, NodeResult
 
@@ -507,6 +507,73 @@ async def test_cancel_before_execution() -> None:
     state = await executor.execute()
     assert state.status is ExecutionStatus.CANCELLED
     assert state.nodes[NodeId("a")].status is NodeStatus.PENDING
+
+
+async def test_durable_cancel_check_stops_at_the_next_batch_boundary() -> None:
+    """A cancel recorded durably elsewhere (not this executor's own
+    :meth:`cancel`) is folded in through the ``cancel_check`` callback at the
+    same batch boundary ``max_duration_seconds`` is checked, so a node that
+    has not started yet never runs."""
+    seen: list[str] = []
+    flagged = False
+
+    async def a(context: NodeContext) -> NodeResult:
+        nonlocal flagged
+        seen.append("a")
+        flagged = True
+        return NodeResult.success()
+
+    async def b(context: NodeContext) -> NodeResult:
+        seen.append("b")
+        return NodeResult.success()
+
+    async def cancel_check() -> bool:
+        return flagged
+
+    plan = _plan([_node("a"), _node("b")], [_edge("a", "b")])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a, "b": b}))
+
+    state = await executor.execute(cancel_check=cancel_check)
+
+    assert seen == ["a"]
+    assert state.status is ExecutionStatus.CANCELLED
+    assert state.nodes[NodeId("a")].status is NodeStatus.SUCCEEDED
+    assert state.nodes[NodeId("b")].status is NodeStatus.PENDING
+
+
+async def test_durable_cancel_check_stops_a_loop_at_the_next_iteration_boundary() -> None:
+    """Same guarantee, at a loop-iteration boundary instead of a batch one:
+    the flag flips during the loop body's first pass, so a second iteration
+    never starts even though ``max_iterations`` would otherwise allow it."""
+    seen: list[str] = []
+    flagged = False
+
+    async def node_a(context: NodeContext) -> NodeResult:
+        seen.append("a")
+        return NodeResult.success()
+
+    async def node_b(context: NodeContext) -> NodeResult:
+        nonlocal flagged
+        seen.append("b")
+        flagged = True
+        return NodeResult.success()
+
+    async def cancel_check() -> bool:
+        return flagged
+
+    loop_edge = Edge(
+        id=EdgeId("b-a-loop"),
+        source=NodeId("b"),
+        target=NodeId("a"),
+        loop=LoopPolicy(max_iterations=5),
+    )
+    plan = _plan([_node("a"), _node("b")], [_edge("a", "b"), loop_edge])
+    executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": node_a, "b": node_b}))
+
+    state = await executor.execute(cancel_check=cancel_check)
+
+    assert seen == ["a", "b"]
+    assert state.status is ExecutionStatus.CANCELLED
 
 
 async def test_data_key_routing() -> None:

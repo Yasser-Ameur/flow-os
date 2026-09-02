@@ -7,20 +7,78 @@ before the node runs, so URLs and headers may reference run data via
 
 The node refuses to target loopback, link-local, private, reserved, or
 multicast addresses as a lightweight SSRF guard.
+
+A ``config["credential"]`` reference (see
+:mod:`flowforge.application.credentials`) authenticates the request. The node
+declares one optional requirement per supported credential type
+(``api_key``, ``bearer``, ``basic``, ``oauth2_client_credentials``); the
+stored credential's own type determines which requirement actually resolves,
+so a single ``credential`` reference is enough regardless of which kind of
+credential it names. Whichever one resolves builds the request's
+``Authorization`` (or, for ``api_key``, a configurable header). A node with no
+``credential`` configured behaves exactly as before.
 """
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
 
 from flowforge.infrastructure.ssrf_guard import assert_safe_url
-from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
+from flowforge_sdk import (
+    BaseNode,
+    CredentialRequirementSpec,
+    NodeContext,
+    NodeEffect,
+    NodeManifest,
+    NodeResult,
+)
 
 _DEFAULT_TIMEOUT = 10.0
+_DEFAULT_API_KEY_HEADER = "X-API-Key"
+#: RFC 7230 `token` characters, the legal alphabet for a header field-name.
+_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+#: Header names an interpolated ``api_key_header`` must never claim: doing so
+#: would let workflow-controlled config re-route the request behind the
+#: SSRF-checked address (``Host``) or forge auth/framing the transport relies
+#: on.
+_FORBIDDEN_API_KEY_HEADERS = frozenset(
+    {"host", "content-length", "transfer-encoding", "connection", "authorization"}
+)
+_CREDENTIAL_REQUIREMENTS = (
+    CredentialRequirementSpec(
+        name="api_key",
+        credential_type="api_key",
+        purpose="API key sent as a request header",
+        scopes=("value",),
+        optional=True,
+    ),
+    CredentialRequirementSpec(
+        name="bearer",
+        credential_type="bearer",
+        purpose="Bearer token sent as the Authorization header",
+        scopes=("value",),
+        optional=True,
+    ),
+    CredentialRequirementSpec(
+        name="basic",
+        credential_type="basic",
+        purpose="Username and password sent as HTTP Basic auth",
+        scopes=("username", "password"),
+        optional=True,
+    ),
+    CredentialRequirementSpec(
+        name="oauth2_client_credentials",
+        credential_type="oauth2_client_credentials",
+        purpose="OAuth2 access token sent as the Authorization header",
+        optional=True,
+    ),
+)
 _HEADER_NAMES_TO_DROP = frozenset(
     {
         "transfer-encoding",
@@ -80,7 +138,17 @@ class HttpRequestNode(BaseNode):
                 "type": "number",
                 "description": "Request timeout in seconds (default 10).",
             },
+            "credential": {
+                "type": ["string", "object"],
+                "description": "Stored credential (api_key, bearer, basic, or "
+                "oauth2_client_credentials) used to authenticate the request.",
+            },
+            "api_key_header": {
+                "type": "string",
+                "description": "Header name for an api_key credential (default X-API-Key).",
+            },
         },
+        required_credentials=_CREDENTIAL_REQUIREMENTS,
         # A generic HTTP call cannot know its own method at
         # registration time. A POST that times out may well have been applied,
         # so the safe default holds; a workflow author who knows a particular
@@ -96,7 +164,7 @@ class HttpRequestNode(BaseNode):
         if not isinstance(url, str) or not url.strip():
             return NodeResult.failure("config key 'url' must be a non-empty string")
         try:
-            request = self._request_from_config(context.config)
+            request = self._request_from_config(context.config, context.credentials)
         except ValueError as exc:
             return NodeResult.failure(str(exc))
 
@@ -126,7 +194,9 @@ class HttpRequestNode(BaseNode):
             }
         )
 
-    def _request_from_config(self, config: Mapping[str, object]) -> _RequestSpec:
+    def _request_from_config(
+        self, config: Mapping[str, object], credentials: Mapping[str, object]
+    ) -> _RequestSpec:
         url = str(config["url"]).strip()
         assert_safe_url(url)
 
@@ -137,6 +207,8 @@ class HttpRequestNode(BaseNode):
         headers: dict[str, str] = {}
         if isinstance(raw_headers, Mapping):
             headers = {str(key): _header_value(value) for key, value in raw_headers.items()}
+        api_key_header = _validated_api_key_header(config)
+        headers.update(_auth_headers(config, credentials, api_key_header=api_key_header))
 
         raw_body = config.get("body")
         content: str | None = None
@@ -158,6 +230,76 @@ class HttpRequestNode(BaseNode):
             json_body=json_body,
             timeout=timeout,
         )
+
+
+def _validated_api_key_header(config: Mapping[str, object]) -> str:
+    """Validate and return the header name an api_key credential is sent under.
+
+    Runs unconditionally, whether or not an api_key credential actually
+    resolves, so a bad value fails the same way any other bad configuration
+    does. Restricting to RFC 7230 token characters keeps the value a single
+    header name (no folding, no CRLF injection); the additional denylist stops
+    an interpolated value from re-routing the request's virtual host
+    (``Host``), forging the framing the transport relies on
+    (``Content-Length``/``Transfer-Encoding``/``Connection``), or overriding a
+    different auth scheme (``Authorization``) — none of which "the header this
+    API key goes in" should ever mean.
+    """
+    raw = config.get("api_key_header", _DEFAULT_API_KEY_HEADER)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("config key 'api_key_header' must be a non-empty string")
+    name = raw.strip()
+    if not _HEADER_TOKEN_RE.fullmatch(name):
+        raise ValueError(f"config key 'api_key_header' is not a valid header name: {name!r}")
+    if name.lower() in _FORBIDDEN_API_KEY_HEADERS:
+        raise ValueError(f"config key 'api_key_header' must not be {name!r}")
+    return name
+
+
+def _auth_headers(
+    config: Mapping[str, object], credentials: Mapping[str, object], *, api_key_header: str
+) -> dict[str, str]:
+    """Build the authentication header from whichever credential resolved.
+
+    At most one of the node's optional requirements resolves for a given
+    ``config["credential"]`` reference, because the stored credential's own
+    type gates which requirement's ``credential_type`` matches (see
+    :mod:`flowforge.application.credentials`). Absent any resolved credential,
+    no header is added and behaviour is unchanged.
+    """
+    api_key = credentials.get("api_key")
+    if isinstance(api_key, Mapping):
+        value = api_key.get("value")
+        if isinstance(value, str) and value:
+            return {api_key_header: value}
+
+    bearer = credentials.get("bearer")
+    if isinstance(bearer, Mapping):
+        value = bearer.get("value")
+        if isinstance(value, str) and value:
+            return {"Authorization": f"Bearer {value}"}
+
+    basic = credentials.get("basic")
+    if isinstance(basic, Mapping):
+        username = basic.get("username")
+        password = basic.get("password")
+        if isinstance(username, str) and isinstance(password, str):
+            token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+            return {"Authorization": f"Basic {token}"}
+
+    oauth2 = credentials.get("oauth2_client_credentials")
+    if isinstance(oauth2, Mapping):
+        access_token = oauth2.get("access_token")
+        if isinstance(access_token, str) and access_token:
+            raw_token_type = oauth2.get("token_type")
+            token_type = (
+                raw_token_type
+                if isinstance(raw_token_type, str) and raw_token_type.strip()
+                else "Bearer"
+            )
+            return {"Authorization": f"{token_type} {access_token}"}
+
+    return {}
 
 
 def _header_value(value: object) -> str:

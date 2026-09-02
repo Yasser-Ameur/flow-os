@@ -129,6 +129,63 @@ async def test_credential_list_returns_creation_order(
     assert await repo.list() == (first, second)
 
 
+async def test_compare_and_swap_payload_applies_when_access_token_matches(
+    session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
+) -> None:
+    repo = SqlCredentialRepository(session_factory, cipher)
+    credential = _credential(payload={"access_token": "tok-1", "refresh_token": "r1"})
+    await repo.save(credential)
+
+    applied = await repo.compare_and_swap_payload(
+        credential.credential_id,
+        expected_access_token="tok-1",
+        payload={"access_token": "tok-2"},
+        updated_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+
+    assert applied is True
+    stored = await repo.get(credential.credential_id)
+    assert stored.payload == {"access_token": "tok-2"}
+    assert stored.updated_at == datetime(2026, 1, 3, tzinfo=UTC)
+
+
+async def test_compare_and_swap_payload_rejected_when_value_moved(
+    session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
+) -> None:
+    repo = SqlCredentialRepository(session_factory, cipher)
+    credential = _credential(payload={"access_token": "tok-1", "refresh_token": "r1"})
+    await repo.save(credential)
+
+    applied = await repo.compare_and_swap_payload(
+        credential.credential_id,
+        expected_access_token="stale-value",
+        payload={"access_token": "tok-2"},
+        updated_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+
+    assert applied is False
+    stored = await repo.get(credential.credential_id)
+    assert stored.payload == {"access_token": "tok-1", "refresh_token": "r1"}
+
+
+async def test_compare_and_swap_payload_rejected_for_unknown_credential(
+    session_factory: async_sessionmaker[AsyncSession],
+    cipher: FernetSecretCipher,
+) -> None:
+    repo = SqlCredentialRepository(session_factory, cipher)
+
+    applied = await repo.compare_and_swap_payload(
+        CredentialId(uuid4()),
+        expected_access_token="anything",
+        payload={"access_token": "tok-2"},
+        updated_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+
+    assert applied is False
+
+
 async def test_credential_payload_is_encrypted_at_rest(
     session_factory: async_sessionmaker[AsyncSession],
     cipher: FernetSecretCipher,

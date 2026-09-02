@@ -63,6 +63,10 @@ class ExecutionRow(Base):
     inputs: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     resume_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resume_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    parent_execution_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True, index=True)
 
 
 class ExecutionEventHistoryRow(Base):

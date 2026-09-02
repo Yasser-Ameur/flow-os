@@ -336,6 +336,39 @@ async def test_create_validates_node_config_against_registry_schema(
     assert {issue["code"] for issue in response.json()["detail"]} == {"invalid_node_config"}
 
 
+async def test_update_rejects_a_workflow_call_node_naming_its_own_workflow(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A direct self-call is refused at save time; a longer cycle (A calls B
+    calls A) is instead stopped at run time by the sub-workflow depth limit,
+    since static validation alone cannot see it -- see docs/engine.md."""
+    _, client = api
+    created = (await client.post("/workflows", json=_workflow_body(), headers=auth_headers)).json()
+    workflow_id = created["id"]
+
+    response = await client.put(
+        f"/workflows/{workflow_id}",
+        json={
+            "name": "self-caller",
+            "nodes": [
+                {
+                    "id": "call",
+                    "node_type": "core.workflow.call",
+                    "name": "call",
+                    "config": {"workflow_id": workflow_id},
+                }
+            ],
+            "edges": [],
+            "expected_version": 1,
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    assert {issue["code"] for issue in response.json()["detail"]} == {"invalid_node_config"}
+
+
 async def test_create_validates_conditions_and_named_edge_keys(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],

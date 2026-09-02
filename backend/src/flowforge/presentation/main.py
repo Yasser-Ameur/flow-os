@@ -30,6 +30,8 @@ from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
     KIND_EXECUTION_SUCCEEDED,
+    KIND_JOB_FAILED,
+    KIND_JOB_SUCCEEDED,
     KIND_PLUGIN_LOG,
     KIND_PLUGIN_PROGRESS,
     KIND_PLUGIN_STATUS,
@@ -47,11 +49,14 @@ from flowforge.application.retention import ExecutionRetention
 from flowforge.application.scheduler import Scheduler
 from flowforge.application.schedules import ScheduleDispatcher
 from flowforge.application.wait_deadlines import WaitDeadlineSweeper
+from flowforge.application.workflow_call_completion import WorkflowCallCompletion
+from flowforge.application.workflow_calls import SchedulerWorkflowInvoker
 from flowforge.config import Settings
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.resources import ConcurrencyLimits, PluginResourcePolicy
 from flowforge.infrastructure.db import create_engine, create_session_factory
 from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.nodes.workflow_call import WorkflowCallNode
 from flowforge.infrastructure.persistence import (
     SqlAuditLogRepository,
     SqlCheckpointStore,
@@ -98,6 +103,7 @@ from flowforge.presentation.api.credentials import router as credentials_router
 from flowforge.presentation.api.executions import router as executions_router
 from flowforge.presentation.api.health import router as health_router
 from flowforge.presentation.api.nodes import router as nodes_router
+from flowforge.presentation.api.oauth2 import router as oauth2_router
 from flowforge.presentation.api.observability import router as observability_router
 from flowforge.presentation.api.plugins import router as plugins_router
 from flowforge.presentation.api.runs import router as runs_router
@@ -414,6 +420,26 @@ def create_app(
         tracer=OtelNodeTracer(tracer),
         concurrency=concurrency or ConcurrencyLimits(),
     )
+    # `core.workflow.call` cannot receive the scheduler through its
+    # constructor -- the registry builds every node with no arguments -- so
+    # it is handed one through this class-level seam instead, mirroring how
+    # the executor injects credentials and the tracer through NodeContext.
+    # One process hosts one composition root (this function runs once per
+    # `create_app` call), so a bare class attribute is safe here the way a
+    # module-level singleton would be; it is reset to `None` in `_lifespan`'s
+    # `finally` below so a second `create_app` in the same process (as
+    # every multi-app test does) does not leave a stale scheduler wired in
+    # after the app it belonged to has shut down.
+    WorkflowCallNode.invoker = SchedulerWorkflowInvoker(app_scheduler)
+    # `core.workflow.call` (wait: true) suspends the parent instead of
+    # polling for the child -- this subscriber is what wakes it back up when
+    # the child reaches a terminal status. Subscribed on job.succeeded/
+    # job.failed rather than execution.succeeded/execution.failed/
+    # execution.cancelled -- see the module docstring for why the latter
+    # race the executions row this subscriber reads.
+    workflow_call_completion = WorkflowCallCompletion(execution_repository, app_scheduler)
+    for kind in (KIND_JOB_SUCCEEDED, KIND_JOB_FAILED):
+        event_bus.subscribe(workflow_call_completion.handle, kind=kind)
     # Failure has somewhere to go: a workflow may name an error workflow that
     # starts on execution.failed. A subscriber, not executor code.
     error_workflows = ErrorWorkflowTrigger(workflow_repository, app_scheduler, execution_repository)
@@ -485,11 +511,17 @@ def create_app(
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+            # This app's scheduler must not outlive it: a second `create_app`
+            # in the same process (every test that builds more than one app)
+            # would otherwise find `WorkflowCallNode.invoker` still pointing
+            # at a scheduler whose workers just stopped.
+            WorkflowCallNode.invoker = None
             await plugin_lifecycle.shutdown_all()
             if resources is not None:
                 await resources.close()
 
     app = FastAPI(title="FlowOS API", version=__version__, lifespan=_lifespan)
+    app.state.settings = settings
     app.state.workflows = workflow_repository
     app.state.schedules = schedule_repository
     app.state.executions = execution_repository
@@ -516,6 +548,7 @@ def create_app(
     app.include_router(auth_router)
     app.include_router(audit_router)
     app.include_router(credentials_router)
+    app.include_router(oauth2_router)
     app.include_router(workflows_router)
     app.include_router(schedules_router)
     app.include_router(executions_router)
