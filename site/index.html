@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlowOS</title>
+<meta name="description" content="FlowOS compiles a visual graph into an ordered plan, checkpoints every step, and resumes after the worker dies. For engineers who own workflows in production: open source, self-hosted, Python.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<meta property="og:title" content="FlowOS">
+<meta property="og:description" content="The workflow you draw is the plan that runs. Compiles a visual graph into an ordered plan, checkpoints every step, and resumes after the worker dies. Open source, self-hosted, Python.">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  /* Tokens from DESIGN.md. The site is light by default; the app is dark. */
+  :root {
+    --ground: #F6F5F0; --ground-raised: #FFFFFF;
+    --surface: #FFFFFF; --surface-2: #EFEEE8; --surface-3: #E6E5DE;
+    --ink-0: #141412; --ink-1: #2A2A27; --ink-2: #4A4944; --ink-3: #6F6E67;
+    --line: rgba(20,20,18,.10); --line-strong: rgba(20,20,18,.18);
+    --accent: #F2B532; --accent-text: #8A5A00; --accent-ink: #1C1300; --accent-rgb: 242,181,50;
+    --ok: #1B7F4C; --danger: #C2343A; --wait: #1E6FB8;
+    --panel: #0C0C0B; --panel-ink: #F2F1EC; --panel-ink-3: #8E8D85; --panel-line: rgba(242,241,236,.16);
+    --panel-ok: #62E3A3; --panel-danger: #FF8A8E;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #0C0C0B; --ground-raised: #111110;
+      --surface: #151514; --surface-2: #1B1B19; --surface-3: #222220;
+      --ink-0: #F2F1EC; --ink-1: #DAD9D3; --ink-2: #B9B8B0; --ink-3: #8E8D85;
+      --line: rgba(242,241,236,.09); --line-strong: rgba(242,241,236,.16);
+      --accent-text: #F2B532;
+      --ok: #62E3A3; --danger: #FF8A8E; --wait: #8CCFFF;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); }
+  body { margin: 0; background: var(--ground); color: var(--ink-1); font: 400 1.0625rem/1.6 "Archivo", "Segoe UI", system-ui, sans-serif; font-synthesis: none; -webkit-font-smoothing: antialiased; }
+  a { color: inherit; }
+  code, pre, .mono { font-family: "JetBrains Mono", Consolas, "Cascadia Code", monospace; }
+  .wrap { width: min(100% - 48px, 1120px); margin: 0 auto; }
+  .eyebrow { margin: 0 0 12px; color: var(--accent-text); font-size: .6875rem; font-weight: 700; font-variation-settings: "wdth" 112; letter-spacing: .14em; text-transform: uppercase; }
+  h1, h2, h3 { color: var(--ink-0); margin: 0; }
+  h2 { font-size: clamp(1.5rem, 3vw, 2rem); font-weight: 620; letter-spacing: -.025em; line-height: 1.15; }
+  p { margin: 0; }
+  .lede { max-width: 62ch; color: var(--ink-2); }
+
+  nav { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .wordmark { display: flex; align-items: center; gap: 10px; color: var(--ink-0); font-size: 1.25rem; font-weight: 700; font-variation-settings: "wdth" 125; letter-spacing: -.01em; text-decoration: none; }
+  .mark { display: grid; width: 28px; height: 28px; place-items: center; border-radius: 6px; background: var(--accent); color: var(--accent-ink); }
+  nav ul { display: flex; align-items: center; gap: 24px; margin: 0; padding: 0; list-style: none; font-size: .9375rem; }
+  nav a:not(.wordmark) { color: var(--ink-2); text-decoration: none; }
+  nav a:hover { color: var(--ink-0); }
+  .btn { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 16px; border: 1px solid transparent; border-radius: 7px; font-size: .9375rem; font-weight: 650; text-decoration: none; }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); }
+  .btn-primary:hover { background: #FFC94A; }
+  .btn-secondary { border-color: var(--line-strong); color: var(--ink-0); }
+  .btn-secondary:hover { background: var(--surface-2); }
+
+  .hero { padding: 72px 0 40px; }
+  .hero h1 { max-width: 14ch; font-size: clamp(2.5rem, 6vw, 4.25rem); font-weight: 640; letter-spacing: -.035em; line-height: 1.02; }
+  .hero .lede { margin-top: 24px; font-size: 1.1875rem; }
+  .cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 32px; }
+  .proof { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: .875rem; }
+  .proof a { color: var(--ink-2); text-decoration-color: var(--line-strong); }
+  .proof strong { color: var(--ink-0); font-weight: 650; }
+
+  /* The frontier ruler: one run, drawn from real sequence numbers. */
+  .ruler { margin-top: 40px; padding: 28px 24px 20px; border: 1px solid var(--panel-line); border-radius: 10px; background: var(--panel); color: var(--panel-ink); overflow-x: auto; }
+  .ruler svg { display: block; width: 100%; min-width: 760px; height: auto; }
+  .ruler .lbl { fill: var(--panel-ink-3); font: 500 11px "JetBrains Mono", monospace; }
+  .ruler .seq { fill: var(--panel-ink); font: 500 12px "JetBrains Mono", monospace; }
+  .ruler .node { fill: var(--panel-ink); font: 600 13px "Archivo", sans-serif; }
+  .ruler .ran { stroke: var(--accent); stroke-width: 3; fill: none; stroke-linecap: round; }
+  .ruler .planned { stroke: var(--panel-ink-3); stroke-width: 3; fill: none; stroke-linecap: round; stroke-dasharray: 2 10; }
+  .ruler .tick { stroke: var(--accent); stroke-width: 3; stroke-linecap: round; }
+  .ruler .kill { stroke: var(--panel-danger); stroke-width: 3; stroke-linecap: round; }
+  .ruler .killlbl { fill: var(--panel-danger); font: 600 12px "Archivo", sans-serif; }
+  .ruler .done { fill: var(--panel-ok); font: 600 12px "Archivo", sans-serif; }
+  .ruler .cp { fill: var(--accent); font: 600 12px "Archivo", sans-serif; }
+  .ruler .caption { margin: 16px 0 0; color: var(--panel-ink-3); font-size: .8125rem; }
+  .ruler .caption code { color: var(--panel-ink); }
+  .step { opacity: 0; animation: appear .5s ease-out forwards; }
+  @keyframes appear { to { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .step { opacity: 1; animation: none; } }
+
+  section { padding: 72px 0; border-top: 1px solid var(--line); }
+  .two { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 48px; align-items: start; }
+  .two > * { min-width: 0; }
+  .plan { margin: 0; padding: 20px 22px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink-1); font-size: .8125rem; line-height: 1.7; overflow-x: auto; }
+  .plan b { color: var(--ink-0); font-weight: 600; }
+  .plan i { color: var(--accent-text); font-style: normal; }
+  .plan .c { color: var(--ink-3); }
+  .graph { padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+  .graph svg { display: block; width: 100%; height: auto; }
+  .graph .n { fill: var(--surface-2); stroke: var(--line-strong); }
+  .graph .t { fill: var(--ink-0); font: 600 12px "Archivo", sans-serif; }
+  .graph .k { fill: var(--ink-3); font: 500 10px "JetBrains Mono", monospace; }
+  .graph .e { stroke: var(--ink-3); stroke-width: 1.5; fill: none; }
+  .graph .r { fill: var(--ink-3); font: 500 10px "JetBrains Mono", monospace; }
+
+  figure { margin: 32px 0 0; }
+  figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line-strong); border-radius: 10px; }
+  figcaption { margin-top: 12px; color: var(--ink-3); font-size: .875rem; }
+
+  table { width: 100%; margin-top: 28px; border-collapse: collapse; font-size: .9375rem; }
+  th { padding: 0 0 10px; border-bottom: 1px solid var(--line-strong); color: var(--ink-3); font-size: .6875rem; font-weight: 700; font-variation-settings: "wdth" 112; letter-spacing: .12em; text-align: left; text-transform: uppercase; }
+  td { padding: 14px 24px 14px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:last-child { padding-right: 0; }
+  td a { color: var(--ink-2); font-size: .8125rem; text-decoration-color: var(--line-strong); }
+  .tbl-wrap { overflow-x: auto; }
+
+  pre.code { margin: 24px 0 0; padding: 20px 22px; border: 1px solid var(--panel-line); border-radius: 10px; background: var(--panel); color: var(--panel-ink); font-size: .8125rem; line-height: 1.65; overflow-x: auto; }
+  pre.code .k { color: var(--accent); }
+  pre.code .s { color: var(--panel-ok); }
+  pre.code .c { color: var(--panel-ink-3); }
+  .cmds { display: grid; gap: 16px; margin-top: 24px; }
+  .cmds > * { min-width: 0; }
+  .cmd { padding: 16px 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+  .cmd p { color: var(--ink-3); font-size: .875rem; }
+  .cmd pre { margin: 8px 0 0; color: var(--ink-0); font-size: .875rem; overflow-x: auto; }
+  .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px 32px; margin: 28px 0 0; padding: 0; list-style: none; }
+  .list li { padding: 12px 0; border-top: 1px solid var(--line); }
+  .list b { display: block; color: var(--ink-0); font-weight: 600; }
+  .list span { color: var(--ink-3); font-size: .875rem; }
+
+  footer { padding: 40px 0 56px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: .875rem; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 32px; justify-content: space-between; }
+  footer a { color: var(--ink-2); text-decoration-color: var(--line-strong); }
+
+  @media (max-width: 760px) {
+    .wrap { width: min(100% - 32px, 1120px); }
+    nav ul li:not(:last-child) { display: none; }
+    .hero { padding-top: 40px; }
+    .two { grid-template-columns: 1fr; gap: 24px; }
+    section { padding: 48px 0; }
+  }
+</style>
+</head>
+<body>
+<header class="wrap">
+  <nav aria-label="Primary">
+    <a class="wordmark" href="#"><span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M3 12h8M13 6.5v11"/><path d="M17 12h.5M21 12h.5"/></svg></span>FlowOS</a>
+    <ul>
+      <li><a href="https://github.com/Yasser-Ameur/flow-os/tree/main/docs">Docs</a></li>
+      <li><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/CHANGELOG.md">Changelog</a></li>
+      <li><a href="https://github.com/Yasser-Ameur/flow-os">Source</a></li>
+      <li><a class="btn btn-secondary" href="#run">Run it locally</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <p class="eyebrow">Open source workflow engine, version 0.4.0</p>
+    <h1>The workflow you draw is the plan that runs.</h1>
+    <p class="lede">Compiles a visual graph into an ordered plan, checkpoints every step, and resumes after the worker dies. For engineers who own workflows in production: open source, self-hosted, Python.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="#run">Run it locally</a>
+      <a class="btn btn-secondary" href="https://github.com/Yasser-Ameur/flow-os/blob/main/docs/engine.md">Read the engine docs</a>
+    </div>
+    <p class="proof">
+      <span><strong>2,192</strong> backend tests, <strong>155</strong> editor tests</span>
+      <span><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/.github/workflows/ci.yml">CI kills its own PostgreSQL and Redis</a> mid-run</span>
+      <span>Coverage floor <strong>95%</strong>, mypy strict</span>
+      <span>MIT</span>
+    </p>
+
+    <div class="ruler" role="img" aria-label="One execution drawn as a ruler. Checkpoints 0 to 4 run. The worker is killed after checkpoint 4. The run resumes from checkpoint 4 and finishes at checkpoint 7.">
+      <svg viewBox="0 0 1000 208" xmlns="http://www.w3.org/2000/svg">
+        <text class="lbl" x="20" y="24">one run of Order gate v1 · schedule_sequence</text>
+        <line class="ran step" x1="40" y1="100" x2="520" y2="100" style="animation-delay:.2s"/>
+        <line class="planned step" x1="560" y1="100" x2="970" y2="100" style="animation-delay:.2s"/>
+        <g class="step" style="animation-delay:.4s"><line class="tick" x1="40" y1="82" x2="40" y2="118"/><text class="seq" x="40" y="140" text-anchor="middle">00</text><text class="node" x="40" y="66" text-anchor="middle">seed</text></g>
+        <g class="step" style="animation-delay:.7s"><line class="tick" x1="160" y1="82" x2="160" y2="118"/><text class="seq" x="160" y="140" text-anchor="middle">01</text><text class="node" x="160" y="66" text-anchor="middle">pace</text></g>
+        <g class="step" style="animation-delay:1s"><line class="tick" x1="280" y1="82" x2="280" y2="118"/><text class="seq" x="280" y="140" text-anchor="middle">02</text><text class="node" x="280" y="66" text-anchor="middle">greeting</text></g>
+        <g class="step" style="animation-delay:1.3s"><line class="tick" x1="400" y1="82" x2="400" y2="118"/><text class="seq" x="400" y="140" text-anchor="middle">03</text><text class="node" x="400" y="66" text-anchor="middle">gate</text></g>
+        <g class="step" style="animation-delay:1.6s"><line class="tick" x1="520" y1="76" x2="520" y2="124"/><text class="seq" x="520" y="140" text-anchor="middle">04</text><text class="cp" x="480" y="168" text-anchor="middle">checkpoint</text></g>
+        <g class="step" style="animation-delay:2.1s"><line class="kill" x1="575" y1="84" x2="595" y2="116"/><line class="kill" x1="595" y1="84" x2="575" y2="116"/><text class="killlbl" x="585" y="168" text-anchor="middle">worker killed</text></g>
+        <g class="step" style="animation-delay:2.7s"><line class="ran" x1="520" y1="100" x2="890" y2="100"/><text class="cp" x="705" y="192" text-anchor="middle">resumed from checkpoint 04, same sequence, no replayed step</text></g>
+        <g class="step" style="animation-delay:3.1s"><line class="tick" x1="670" y1="82" x2="670" y2="118"/><text class="seq" x="670" y="140" text-anchor="middle">05</text><text class="node" x="670" y="66" text-anchor="middle">confirm</text></g>
+        <g class="step" style="animation-delay:3.4s"><line class="tick" x1="780" y1="82" x2="780" y2="118"/><text class="seq" x="780" y="140" text-anchor="middle">06</text><text class="node" x="780" y="66" text-anchor="middle">reject · skipped</text></g>
+        <g class="step" style="animation-delay:3.7s"><line class="tick" x1="890" y1="82" x2="890" y2="118"/><text class="seq" x="890" y="140" text-anchor="middle">07</text><text class="done" x="890" y="66" text-anchor="middle">succeeded</text></g>
+      </svg>
+      <p class="caption">Every checkpoint carries a dense <code>schedule_sequence</code>. A redelivered job resumes from the last one. A stale worker's late write is refused by the ordering mark, not by luck. The nodes are the Order gate example; the kill and the resume are what <code>test_resume_continues_after_worker_crash</code> asserts.</p>
+    </div>
+  </div>
+
+  <section id="plan">
+    <div class="wrap two">
+      <div>
+        <p class="eyebrow">What actually runs</p>
+        <h2>A graph in, a plan out.</h2>
+        <p class="lede" style="margin-top:16px">Saving a workflow compiles it once into a <code>CompiledExecutionPlan</code>. That plan is a validated graph, resolved node types, and batches in topological order. The executor walks the batches. It never reads the workflow JSON again.</p>
+        <div class="graph" style="margin-top:24px" role="img" aria-label="The Order gate workflow: seed, pace, greeting and gate, then confirm or reject on the gate's result.">
+          <svg viewBox="0 0 420 210">
+            <rect class="n" x="20" y="20" width="110" height="40" rx="8"/><text class="t" x="32" y="37">seed</text><text class="k" x="32" y="52">core.constant</text>
+            <rect class="n" x="20" y="85" width="110" height="40" rx="8"/><text class="t" x="32" y="102">pace</text><text class="k" x="32" y="117">core.delay</text>
+            <rect class="n" x="155" y="20" width="110" height="40" rx="8"/><text class="t" x="167" y="37">greeting</text><text class="k" x="167" y="52">core.template</text>
+            <rect class="n" x="155" y="85" width="110" height="40" rx="8"/><text class="t" x="167" y="102">gate</text><text class="k" x="167" y="117">core.condition</text>
+            <rect class="n" x="290" y="20" width="110" height="40" rx="8"/><text class="t" x="302" y="37">confirm</text><text class="k" x="302" y="52">core.template</text>
+            <rect class="n" x="290" y="150" width="110" height="40" rx="8"/><text class="t" x="302" y="167">reject</text><text class="k" x="302" y="182">core.fail</text>
+            <path class="e" d="M75 60v25"/><path class="e" d="M130 40h25"/><path class="e" d="M130 105h25"/><path class="e" d="M210 60v25"/>
+            <path class="e" d="M265 105h12v-65h13"/><path class="e" d="M265 105h12v65h13"/>
+            <text class="r" x="272" y="80">true</text><text class="r" x="272" y="140">false</text>
+          </svg>
+        </div>
+      </div>
+      <pre class="plan"><b>CompiledExecutionPlan</b>
+workflow_name   <i>Order gate</i>        version 1
+nodes           6, every node_type resolved in the registry
+batches         0  [seed]
+                1  [pace]
+                2  [greeting, gate]
+                3  [confirm, reject]    <span class="c"># one of them runs, routed by gate.result</span>
+loops           ()
+policies        default_retry_policy    default_timeout_policy
+max_duration    None
+<span class="c">
+# backend/src/flowforge/application/compiler.py, class CompiledExecutionPlan
+# backend/src/flowforge/application/executor.py, for batch in self._plan.batches
+# backend/tests/application/test_compiler.py, test_compile_batches_diamond</span></pre>
+    </div>
+  </section>
+
+  <section id="editor">
+    <div class="wrap">
+      <p class="eyebrow">The editor</p>
+      <h2>Draw it, deploy a version, run it, read the evidence.</h2>
+      <p class="lede" style="margin-top:16px">Workflows are versioned; a deploy needs the version you edited, so two people cannot overwrite each other. Every run streams its events over a websocket and keeps them. The execution page replays them after the API restarts.</p>
+      <figure>
+        <img src="assets/editor-dark.png" width="1280" height="800" alt="The FlowOS editor with the Order gate example open: a node palette on the left, six connected nodes on the canvas with true and false routes out of the gate, and the inspector on the right.">
+        <figcaption>The Order gate example from <code>examples/workflows</code>, captured from a development instance by <code>docs/assets/capture.mjs</code>.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="guarantees">
+    <div class="wrap">
+      <p class="eyebrow">Guarantees</p>
+      <h2>Each promise has the test that keeps it.</h2>
+      <p class="lede" style="margin-top:16px">Four rounds of adversarial review found defects behind green suites. What survived is written down as tests. The crash tests run in CI against PostgreSQL and Redis containers the suite kills itself.</p>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Promise</th><th>Proof</th></tr></thead>
+        <tbody>
+          <tr><td>A run resumes from its last checkpoint after the worker crashes.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/application/test_scheduler.py">test_scheduler.py, test_resume_continues_after_worker_crash</a></td></tr>
+          <tr><td>A crash before the acknowledgment redelivers the job; a crash after it does not.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/application/test_worker_restart.py">test_worker_restart.py, the two crash tests</a></td></tr>
+          <tr><td>A resumed run never reuses a sequence number, so replayed events cannot collide.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/application/test_scheduler.py">test_scheduler.py, test_repeated_resume_never_reuses_schedule_sequence</a></td></tr>
+          <tr><td>Two workers cannot disagree about a workflow version on one execution.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/jepsen/test_checkpoint_monotonicity.py">jepsen/test_checkpoint_monotonicity.py</a></td></tr>
+          <tr><td>No acknowledged enqueue is lost when Redis fsyncs and is then killed.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/jepsen/test_queue_durability.py">jepsen/test_queue_durability.py</a></td></tr>
+          <tr><td>A failed run starts its error workflow with the documented payload, once.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/application/test_error_workflows.py">test_error_workflows.py</a></td></tr>
+          <tr><td>Outbound requests refuse private, loopback and link-local targets, after DNS resolution.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/infrastructure/test_ssrf_guard.py">test_ssrf_guard.py</a></td></tr>
+          <tr><td>Concurrent OAuth2 token refreshes agree on one winner.</td><td><a href="https://github.com/Yasser-Ameur/flow-os/blob/main/backend/tests/application/test_oauth2.py">test_oauth2.py, test_authorization_code_concurrent_refresh_agree_on_one_winner</a></td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="ships">
+    <div class="wrap">
+      <p class="eyebrow">What ships</p>
+      <h2>Enough nodes to build a real workflow, and a format for the rest.</h2>
+      <ul class="list">
+        <li><b>11 core nodes</b><span>constant, delay, HTTP request, template, condition, fail, no-op, set, SMTP email, sub-workflow call, wait</span></li>
+        <li><b>11 connector operations, 7 services</b><span>Slack, Discord, Telegram, GitHub, GitLab, SendGrid, Stripe: one JSON file per service, data rather than code</span></li>
+        <li><b>Four wait modes</b><span>webhook, form, interval, at: one deadline mechanism, a single-use resume token</span></li>
+        <li><b>Cron schedules</b><span>a timezone per schedule, a compare-and-swap dispatcher safe across replicas</span></li>
+        <li><b>Error workflows and retention</b><span>a failed run starts another; terminal runs are pruned by age and by count</span></li>
+        <li><b>OAuth2 both ways</b><span>client credentials, and authorization code with PKCE and a compare-and-swap refresh</span></li>
+        <li><b>A worker that scales apart</b><span><code>flowforge worker</code> polls the queue; the API stops running jobs with one variable</span></li>
+        <li><b>Operations built in</b><span>readiness probe, Prometheus metrics, OpenTelemetry traces, an audit log, RBAC with three roles</span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="extend">
+    <div class="wrap two">
+      <div>
+        <p class="eyebrow">Extend</p>
+        <h2>Every node is a plugin.</h2>
+        <p class="lede" style="margin-top:16px">A plugin is a Python package that publishes entry points. The SDK has no dependency on the engine. A manifest declares what a node needs. A plugin can run in its own process, so one bad node cannot take the API down. This is the reference plugin, as shipped.</p>
+        <div class="cmds">
+          <div class="cmd"><p>Scaffold one, with its tests</p><pre>uv run --package flowforge python -m flowforge.cli.plugin init ./my-plugin --namespace acme
+cd my-plugin &amp;&amp; pytest</pre></div>
+        </div>
+      </div>
+      <pre class="code"><span class="c"># examples/reference_plugin/src/flowos_demo_nodes/nodes.py</span>
+<span class="k">from</span> flowforge_sdk <span class="k">import</span> BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
+
+<span class="k">class</span> SumNode(BaseNode):
+    manifest = NodeManifest(
+        node_type=<span class="s">"flowos.demo.sum"</span>,
+        display_name=<span class="s">"Sum"</span>,
+        category=<span class="s">"demo"</span>,
+        version=<span class="s">"1.0.0"</span>,
+        input_keys=(<span class="s">"numbers"</span>,),
+        output_keys=(<span class="s">"total"</span>,),
+        config_schema={<span class="s">"input_key"</span>: {<span class="s">"type"</span>: <span class="s">"string"</span>}},
+        effect=NodeEffect.PURE,
+    )
+
+    <span class="k">async def</span> run(self, context: NodeContext) -> NodeResult:
+        key = context.config.get(<span class="s">"input_key"</span>)
+        values = context.workflow_inputs.get(key)
+        <span class="k">if not</span> isinstance(values, list) <span class="k">or not</span> values:
+            <span class="k">return</span> NodeResult.failure(f<span class="s">"payload key {key!r} must be a non-empty list"</span>)
+        <span class="k">return</span> NodeResult.success({<span class="s">"total"</span>: sum(values)})</pre>
+    </div>
+  </section>
+
+  <section id="run">
+    <div class="wrap">
+      <p class="eyebrow">Run it</p>
+      <h2>Two terminals, no database.</h2>
+      <p class="lede" style="margin-top:16px">Development mode runs on in-memory adapters, so the first run needs Python 3.13, uv and Node. Production adds PostgreSQL and Redis through fourteen <code>FLOWOS_*</code> settings, documented in <code>docs/deployment.md</code>.</p>
+      <div class="cmds">
+        <div class="cmd"><p>The API, with its OpenAPI reference at <code>/docs</code></p><pre>git clone --recurse-submodules https://github.com/Yasser-Ameur/flow-os.git
+cd flow-os
+uv sync --all-packages
+uv run --package flowforge uvicorn flowforge.presentation.main:app --port 8000</pre></div>
+        <div class="cmd"><p>The editor, at <code>http://localhost:5173</code></p><pre>cd frontend
+npm install
+npm run dev</pre></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>FlowOS 0.4.0 · MIT License</span>
+    <span><a href="https://github.com/Yasser-Ameur/flow-os">Source</a> · <a href="https://github.com/Yasser-Ameur/flow-os/tree/main/docs">Docs</a> · <a href="https://github.com/Yasser-Ameur/flow-os/blob/main/SECURITY.md">Security policy</a></span>
+  </div>
+</footer>
+</body>
+</html>
