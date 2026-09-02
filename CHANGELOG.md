@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-09-02
+
+The list 0.2.0 left open, closed the same way: a builder per track, a
+separate reviewer, and a reproducer driving the live API before anything
+counted.
+
+### Added
+
+- **Sub-workflows.** `core.workflow.call` starts another workflow with a
+  payload; with `wait` the parent suspends like `core.wait` and is resumed by
+  the child's terminal event with `{execution_id, status, outputs, error}` as
+  the node's output, so no worker slot is held and a single-worker deployment
+  cannot deadlock. `timeout_seconds` bounds the wait and cancels the child.
+  Depth is limited to 8 and a workflow may not call itself. Executions record
+  `parent_execution_id`; `GET /executions?parent_execution_id=` lists the
+  children and the viewer links parent and child runs.
+- **Durable cancellation.** `POST /executions/{id}/cancel` records
+  `cancel_requested_at` on the row and answers `202` whether or not this
+  replica owns the job. A claimed job sees the flag before it compiles, a
+  running one at the next batch or loop boundary, so a cancel issued while
+  another worker runs the job takes effect within one node attempt. A resume
+  of a cancelled run is refused.
+- **OAuth2 authorization code.** `credential_type` `oauth2_authorization_code`
+  with a browser connect flow: `POST /credentials/{id}/oauth2/authorize`
+  returns the provider URL with PKCE, `GET /oauth2/callback` exchanges the
+  code, stores the tokens in the encrypted payload and redirects to the
+  editor. Resolution refreshes near expiry with a compare-and-swap on the
+  stored token, so two replicas refreshing at once cannot burn a rotated
+  refresh token; the connect is audited. `FLOWOS_PUBLIC_URL` names the
+  origin the provider returns to.
+- **Wait node form mode.** `core.wait` accepts a `form` with typed fields;
+  `GET /executions/{id}/resume?token=` renders a self-contained page a person
+  without a login fills in, and the form post becomes the node's output with
+  numbers and booleans coerced and required fields enforced.
+- **Connectors.** `core.email.smtp` (STARTTLS, a `basic` credential, host
+  allowlist `FLOWOS_SMTP_ALLOWED_HOSTS`, a lost answer ends `UNKNOWN` and is
+  never retried), `core.set` (fields rendered against upstream data with the
+  template syntax), and credentials on `core.http.request` (api key, bearer,
+  basic, OAuth2) with a header-name allowlist.
+- **Real stores in CI.** An `integration` job runs the migration chain and
+  the Jepsen, ARQ and repository suites against PostgreSQL 17 and Redis 7
+  service containers; the SQL repository suites run on both SQLite and
+  PostgreSQL when a DSN is set, and fault injection skips cleanly where no
+  server can be killed.
+- Editor: cancel-requested state, Connect and Reconnect for OAuth2
+  credentials, a fields editor for the wait form, a workflow picker for
+  `core.workflow.call`, parent and child links on executions.
+
+### Changed
+
+- The four poll loops (worker, schedule dispatcher, wait sweeper, retention)
+  share one `poll_forever` helper, so the worker now logs a failed pass
+  instead of swallowing it.
+- `Job.timeout_fail` replaces the free-form `Job.reason`.
+
 ## [0.2.0] - 2026-09-02
 
 Production hardening measured against n8n, the reference this release was

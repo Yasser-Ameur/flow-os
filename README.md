@@ -33,9 +33,10 @@ maintainability, extensibility, performance, correctness, and testability.
   Python entry points — third-party plugins require zero core modifications.
 - **Bundled core nodes.** The default deployment ships `core.constant`,
   `core.delay`, `core.http.request` (with an SSRF guard), `core.template`,
-  `core.condition`, `core.fail`, `core.noop`, and `core.wait`, which pauses a
-  run until a person or a system resumes it, enough to build and run a
-  real workflow from the editor immediately.
+  `core.condition`, `core.fail`, `core.noop`, `core.set`, `core.email.smtp`,
+  `core.workflow.call`, and `core.wait`, which pauses a run until a person or a
+  system resumes it, enough to build and run a real workflow from the editor
+  immediately.
 - **Runs on its own.** Cron schedules with a per-schedule timezone, error
   workflows that start when a run fails, execution retention, and a worker
   service that scales separately from the API.
@@ -118,7 +119,7 @@ flowos/
 | 5     | REST API, WebSockets, webhooks, audit, rate limit | ✅ Done |
 | 6     | Frontend                                        | ✅ Done |
 | 7     | Docs, examples, release                         | ✅ Done |
-| 8     | Production hardening: schedules, wait and resume, error workflows, retention, OAuth2, worker service | ✅ Done (0.2.0) |
+| 8     | Production hardening: schedules, wait and resume, error workflows, retention, OAuth2, worker service, durable cancel, sub-workflows, connectors | ✅ Done (0.2.0, 0.3.0) |
 
 Tracked live in [ROADMAP.md](ROADMAP.md).
 

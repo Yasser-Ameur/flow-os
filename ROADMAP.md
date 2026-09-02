@@ -148,12 +148,16 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] OAuth2 client credentials
 - [x] Redis-backed rate limiting across replicas
 - [x] Separate worker service, real readiness probe, one-command compose
-- [ ] Durable `cancel_requested` for a job whose worker died
-- [ ] Sub-workflows
-- [ ] OAuth2 authorization-code grant
+- [x] Durable `cancel_requested` for a job whose worker died (0.3.0)
+- [x] Sub-workflows (0.3.0)
+- [x] OAuth2 authorization-code grant (0.3.0)
+- [x] Wait node form mode (0.3.0)
+- [x] Real PostgreSQL and Redis in CI (0.3.0)
+- [x] First connectors: SMTP email, Set, credentials on HTTP request (0.3.0)
 - [ ] Integrations catalogue beyond the bundled and example nodes
+- [ ] Time-based resume modes on the wait node beyond the deadline
 
-**Status:** ⏳ 0.2.0 shipped the first eight; the rest are tracked here.
+**Status:** ⏳ 0.2.0 and 0.3.0 shipped all but the last two.
 
 ## Milestones
 
@@ -161,6 +165,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 | --------- | ---------- | ---------- |
 | v0.1.0    | 2026-08-08 | 0–7        |
 | v0.2.0    | 2026-09-02 | 8          |
+| v0.3.0    | 2026-09-02 | 8          |
 
 ## Contributing to the roadmap
 
