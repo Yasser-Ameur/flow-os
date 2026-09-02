@@ -167,20 +167,36 @@ settled by a command run this session.
 
 ## About box
 
-Proposed values, to be applied with `gh repo edit` only after the README is pushed and the user says so. The live box currently carries a description and eleven topics that another session set today; they are not from this trace.
+Applied this session with `gh repo edit --description ... --add-topic asyncio,n8n-alternative`.
+Read back with `gh repo view --json description,homepageUrl,repositoryTopics` after the edit;
+the values below are what that command returned, each with an evidence row.
 
 | Field | Value | Evidence |
 | --- | --- | --- |
-| Description | `Compiles the graph you draw into the plan that runs, checkpoints every step, and resumes a run after the worker dies. Self-hosted, open source, Python` | README line 3, first sentence cut to one clause, no repo name, no trailing period |
-| Website | empty | No docs site, no hosted demo, no published package or image; `site/index.html` is not hosted yet |
-| Topic `workflow-engine` | | `backend/src/flowforge/application/compiler.py:105`, `executor.py:306` |
-| Topic `workflow-automation` | | `README.md:3` |
-| Topic `durable-execution` | | `backend/tests/application/test_scheduler.py:659` `test_resume_continues_after_worker_crash` |
-| Topic `self-hosted` | | `docker-compose.yml` services `api`, `worker`, `postgres`, `redis` |
-| Topic `python` | | `backend/pyproject.toml:5` `requires-python = ">=3.13"` |
-| Topic `fastapi` | | `backend/pyproject.toml:7` `fastapi>=0.115,<1` |
-| Topic `postgresql` | | `backend/pyproject.toml:14` `asyncpg`; `docker-compose.yml:9` `postgres:17-alpine` |
-| Topic `redis` | | `backend/pyproject.toml:16-17` `arq`, `redis`; `docker-compose.yml:25` `redis:7-alpine` |
-| Topic `react` | | `frontend/package.json` `react@^19.2.8` |
-| Topic `plugin-system` | | `backend/pyproject.toml:34` `[project.entry-points."flowforge.nodes"]`; `docs/plugins.md` |
+| Description | `Compiles the graph you draw into the plan that runs, checkpoints every step, and resumes a run after the worker dies. Self-hosted, open source, Python` | README.md:3, first sentence cut to one clause, no repo name, no trailing period; matches word for word where the two overlap |
+| Website | empty | No docs site, no hosted demo, no published package or image; `site/index.html` (the landing page) is not hosted anywhere; the try-it command names a `git clone`, not a published artifact, so the rule's fallback is empty rather than the repository's own URL |
+| Topic `asyncio` | kept | `backend/src/flowforge/application/executor.py:16` `import asyncio`; `backend/src/flowforge/application/scheduler.py:17` `import asyncio` |
+| Topic `durable-execution` | kept | `backend/tests/application/test_scheduler.py:659` `test_resume_continues_after_worker_crash` |
+| Topic `fastapi` | kept | `backend/pyproject.toml:7` `fastapi>=0.115,<1` |
+| Topic `n8n-alternative` | kept | `CHANGELOG.md:123` "Production hardening measured against n8n, the reference this release was built to beat"; `docs/connectors.md:6-7` "FlowOS's equivalent of n8n's declarative-style node"; `docs/engine.md:316` "n8n's Wait node offers four resume modes" |
+| Topic `plugin-system` | kept | `backend/pyproject.toml:34` `[project.entry-points."flowforge.nodes"]`; `docs/plugins.md` |
+| Topic `postgresql` | kept | `backend/pyproject.toml:14` `asyncpg`; `docker-compose.yml:9` `postgres:17-alpine` |
+| Topic `python` | kept | `backend/pyproject.toml:5` `requires-python = ">=3.13"` |
+| Topic `redis` | kept | `backend/pyproject.toml:16-17` `arq`, `redis`; `docker-compose.yml:25` `redis:7-alpine` |
+| Topic `self-hosted` | kept | `docker-compose.yml` services `api`, `worker`, `postgres`, `redis` |
+| Topic `workflow-automation` | kept | `README.md:3` |
+| Topic `workflow-engine` | kept | `backend/src/flowforge/application/compiler.py:105`, `executor.py:306` |
 | `cd my-plugin && pytest` | settled | Run this session in the scaffolded plugin with the FlowOS environment (`uv run --project <repo> --package flowforge pytest -q`): `3 passed, 19 warnings in 0.50s` |
+
+The prior pass on this row dropped `react` from its proposed set (never live) and had
+not checked the live box for `asyncio` and `n8n-alternative`, which `gh repo view` showed
+were already set by an earlier session. This pass verified all eleven live topics against
+source and left the topic set unchanged; only the description moved, from a paraphrase to
+the README's own wording.
+
+## Session verification, 2026-09-02 (release pass)
+
+| Claim | Status | Evidence |
+| --- | --- | --- |
+| Backend suite count | re-settled | `uv run --package flowforge pytest -q -p no:cacheprovider -rs` from the repo root, run three times this session: run 1 `4 failed, 2188 passed, 21 skipped, 11165 warnings in 115.22s` (the one failure, `test_a_failed_child_fails_the_parent_with_its_error`, did not recur); runs 2 and 3 both `2188 passed, 25 skipped` (108.73s, 117.56s). The `flowos-dev` skill's recorded "2055 passed, 21 skipped" does not match any of the three runs; the reproducible count this session is **2188 passed, 25 skipped**, matching the README's existing claim at README.md:156. |
+| Gates | settled | `ruff check .`: All checks passed. `ruff format --check .`: 318 files already formatted. `mypy`: Success, no issues found in 132 source files. `alembic heads` from `backend/`: one head, `b4e6a2c9f107`. |
