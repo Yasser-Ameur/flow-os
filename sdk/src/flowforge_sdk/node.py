@@ -303,12 +303,16 @@ class NodeManifest:
 class NodeResult:
     """Outcome of a node run.
 
-    A result is either a success carrying ``outputs`` or a failure carrying an
-    ``error`` message. Use the :meth:`success` and :meth:`failure` factories.
+    A result is a success carrying ``outputs``, a failure carrying an
+    ``error`` message, or a suspension that pauses the run until a caller
+    resumes it with a payload. Use the :meth:`success`, :meth:`failure`, and
+    :meth:`suspend` factories.
     """
 
     outputs: Mapping[str, object] = field(default_factory=dict)
     error: str | None = None
+    reason: str | None = None
+    _suspended: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "outputs", MappingProxyType(dict(self.outputs)))
@@ -323,10 +327,36 @@ class NodeResult:
         """Build a failed result with the given error message."""
         return cls(error=error)
 
+    @classmethod
+    def suspend(cls, *, reason: str | None = None) -> NodeResult:
+        """Build a result that pauses the run until it is resumed with a payload.
+
+        The engine stops the run at this node, checkpoints it, and transitions
+        the execution to ``paused``. The run continues only when a caller
+        posts a decision to ``POST /executions/{execution_id}/resume`` — the
+        host, not this node, supplies the eventual output, so a suspended
+        result carries no ``outputs`` and no ``error``.
+
+        Args:
+            reason: Optional human-readable note about what the run is
+                waiting for, surfaced to operators.
+        """
+        return cls(reason=reason, _suspended=True)
+
     @property
     def succeeded(self) -> bool:
-        """Return ``True`` when the node completed without an error."""
+        """Return ``True`` when the node completed without an error.
+
+        Unrelated to :attr:`suspended`: a suspended result is neither a
+        reported success nor a reported failure, so callers that care about
+        pausing must check :attr:`suspended` first.
+        """
         return self.error is None
+
+    @property
+    def suspended(self) -> bool:
+        """Return ``True`` when this result pauses the run rather than ending it."""
+        return self._suspended
 
 
 @dataclass(frozen=True, slots=True)

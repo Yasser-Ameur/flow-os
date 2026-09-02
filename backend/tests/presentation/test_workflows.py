@@ -448,3 +448,109 @@ async def test_viewer_cannot_update_workflow(api: tuple[FastAPI, AsyncClient]) -
     response = await client.post("/workflows", json=_workflow_body(), headers=headers)
 
     assert response.status_code == 403
+
+
+async def test_create_workflow_rejects_self_referential_error_workflow_id(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A workflow cannot name itself as its own error workflow.
+
+    The id does not exist yet at creation time, so this can only be exercised
+    through an update that points a workflow at itself.
+    """
+    _, client = api
+    created = (await client.post("/workflows", json=_workflow_body(), headers=auth_headers)).json()
+
+    response = await client.put(
+        f"/workflows/{created['id']}",
+        json={
+            **_workflow_body(name="renamed"),
+            "expected_version": 1,
+            "error_workflow_id": created["id"],
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+
+
+async def test_create_workflow_rejects_unknown_error_workflow_id(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+
+    response = await client.post(
+        "/workflows",
+        json={**_workflow_body(), "error_workflow_id": str(uuid4())},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+
+
+async def test_create_workflow_accepts_an_existing_error_workflow_id(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    handler = (
+        await client.post("/workflows", json=_workflow_body(name="handler"), headers=auth_headers)
+    ).json()
+
+    response = await client.post(
+        "/workflows",
+        json={**_workflow_body(name="main"), "error_workflow_id": handler["id"]},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["error_workflow_id"] == handler["id"]
+
+
+async def test_delete_refuses_a_workflow_still_named_as_an_error_workflow(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    handler = (
+        await client.post("/workflows", json=_workflow_body(name="handler"), headers=auth_headers)
+    ).json()
+    main = (
+        await client.post(
+            "/workflows",
+            json={**_workflow_body(name="main"), "error_workflow_id": handler["id"]},
+            headers=auth_headers,
+        )
+    ).json()
+
+    response = await client.delete(f"/workflows/{handler['id']}", headers=auth_headers)
+
+    assert response.status_code == 409
+    assert main["name"] in response.json()["detail"]
+
+    # The referencing workflow is deletable first, then the handler is free.
+    await client.delete(f"/workflows/{main['id']}", headers=auth_headers)
+    response = await client.delete(f"/workflows/{handler['id']}", headers=auth_headers)
+    assert response.status_code == 204
+
+
+async def test_update_workflow_rejects_unknown_error_workflow_id(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+    created = (await client.post("/workflows", json=_workflow_body(), headers=auth_headers)).json()
+
+    response = await client.put(
+        f"/workflows/{created['id']}",
+        json={
+            **_workflow_body(name="renamed"),
+            "expected_version": 1,
+            "error_workflow_id": str(uuid4()),
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422

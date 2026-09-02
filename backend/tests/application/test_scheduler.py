@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from flowforge.application.events import (
+    KIND_EXECUTION_FAILED,
     KIND_JOB_FAILED,
     KIND_JOB_STARTED,
     KIND_JOB_SUCCEEDED,
@@ -140,6 +141,115 @@ def _make_scheduler(
         executions=executions,
         checkpoints=checkpoints,
     )
+
+
+async def _sequence_of(
+    workflow: DomainWorkflow,
+    registry: StubRegistry,
+    *,
+    kind: str,
+    node_id: str | None = None,
+    iteration: int | None = None,
+) -> int:
+    """Return the ``schedule_sequence`` of the first matching event.
+
+    Runs ``workflow`` once, disposably (its own queue/bus/registry, touching
+    none of the caller's state), to find exactly where a given event lands in
+    the publish order -- event ordering depends on the graph shape (edges add
+    a ``route.evaluated`` before their target's ``node.started``), so deriving
+    it here beats hand-counting and re-breaking every time the graph changes.
+    """
+    found: list[int] = []
+
+    async def watch(event: ExecutionEvent) -> None:
+        if found or event.kind != kind:
+            return
+        if node_id is not None and event.node_id != NodeId(node_id):
+            return
+        if iteration is not None and event.iteration != iteration:
+            return
+        found.append(event.schedule_sequence)
+
+    bus = EventBus()
+    bus.subscribe(watch)
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(), workflows={workflow.id: workflow}, registry=registry, bus=bus
+    )
+    await scheduler.submit(workflow_id=workflow.id)
+    await scheduler.run_one()
+    (sequence,) = found
+    return sequence
+
+
+async def _sequence_of_resume(
+    workflow: DomainWorkflow,
+    registry: StubRegistry,
+    checkpoint: ExecutionCheckpoint,
+    *,
+    kind: str,
+    node_id: str | None = None,
+) -> int:
+    """Like :func:`_sequence_of`, but for resuming ``checkpoint`` instead of a
+    fresh run -- numbering continues from the checkpoint's own high-water
+    mark, so a fresh run's sequence numbers do not apply.
+    """
+    found: list[int] = []
+
+    async def watch(event: ExecutionEvent) -> None:
+        if found or event.kind != kind:
+            return
+        if node_id is not None and event.node_id != NodeId(node_id):
+            return
+        found.append(event.schedule_sequence)
+
+    bus = EventBus()
+    bus.subscribe(watch)
+    disposable_checkpoints = InMemoryCheckpointStore()
+    await disposable_checkpoints.save(checkpoint)
+    scheduler = _make_scheduler(
+        queue=MemoryJobQueue(),
+        workflows={workflow.id: workflow},
+        registry=registry,
+        bus=bus,
+        checkpoints=disposable_checkpoints,
+    )
+    await scheduler.submit(workflow_id=workflow.id, resume_from=checkpoint.state.execution_id)
+    await scheduler.run_one()
+    (sequence,) = found
+    return sequence
+
+
+class _CrashAtSequence:
+    """A :class:`CheckpointStore` wrapper simulating a worker crash.
+
+    Raises once, from ``mark_sequence`` -- the durable ordering-mark write the
+    executor makes right before publishing each event (see
+    ``WorkflowExecutor._publish``) -- when the checkpoint's schedule sequence
+    reaches ``target``. This is the sanctioned crash point: unlike a raising
+    ``EventBus`` subscriber (isolated by design; see ``test_events.py``), an
+    exception here is not application code reacting to an event but the
+    scheduler's own durable write failing, so it genuinely propagates out of
+    the executor and the job, the same way a worker process dying would.
+    """
+
+    def __init__(self, inner: InMemoryCheckpointStore, *, target: int, message: str) -> None:
+        self._inner = inner
+        self._target = target
+        self._message = message
+
+    async def save(self, checkpoint: ExecutionCheckpoint) -> None:
+        await self._inner.save(checkpoint)
+
+    async def mark_sequence(self, checkpoint: ExecutionCheckpoint) -> None:
+        if checkpoint.state.schedule_sequence == self._target:
+            raise RuntimeError(self._message)
+        await self._inner.mark_sequence(checkpoint)
+
+    async def get(self, execution_id: ExecutionId) -> ExecutionCheckpoint:
+        return await self._inner.get(execution_id)
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        return await self._inner.ordering_floor(execution_id)
 
 
 async def test_submit_enqueues_job_and_returns_id() -> None:
@@ -293,6 +403,43 @@ async def test_node_failure_acks_job_and_publishes_failed() -> None:
     assert "boom" in failed.error.message
 
 
+async def test_a_raising_execution_failed_subscriber_does_not_prevent_the_failed_snapshot() -> None:
+    """A subscriber's own failure (e.g. the error-workflow trigger's submit
+    call blowing up) must not stop the run from ending FAILED: EventBus
+    isolates subscribers, so the executor's publish of `execution.failed`
+    returns normally regardless of what a subscriber does with it.
+    """
+
+    async def fail(context: NodeContext) -> NodeResult:
+        return NodeResult.failure("boom")
+
+    bus = EventBus()
+    recorder = EventRecorder(bus)
+
+    async def raising_subscriber(event: ExecutionEvent) -> None:
+        raise RuntimeError("simulated error-workflow submit failure")
+
+    bus.subscribe(raising_subscriber, kind=KIND_EXECUTION_FAILED)
+    queue = MemoryJobQueue()
+    workflow = _workflow([_node("a")], [])
+    executions = InMemoryExecutionRepository()
+    scheduler = _make_scheduler(
+        queue=queue,
+        workflows={workflow.id: workflow},
+        registry=StubRegistry({"a": fail}),
+        bus=bus,
+        executions=executions,
+    )
+    await scheduler.submit(workflow_id=workflow.id)
+
+    assert await scheduler.run_one() is True  # must not raise
+
+    failed = await _wait_for(recorder, KIND_JOB_FAILED)
+    assert failed.error is not None
+    (state,) = await executions.list()
+    assert state.status is ExecutionStatus.FAILED
+
+
 async def test_missing_workflow_acks_job_as_configuration_failure() -> None:
     bus = EventBus()
     recorder = EventRecorder(bus)
@@ -347,22 +494,20 @@ async def test_invalid_workflow_acks_job_as_configuration_failure() -> None:
 
 
 async def test_unexpected_error_nacks_job_and_reraises() -> None:
-    bus = EventBus()
-    queue = MemoryJobQueue()
     workflow = _workflow([_node("a")], [])
+    crash_sequence = await _sequence_of(
+        workflow, StubRegistry({"a": _noop([])}), kind=KIND_NODE_STARTED, node_id="a"
+    )
+    queue = MemoryJobQueue()
     scheduler = _make_scheduler(
         queue=queue,
         workflows={workflow.id: workflow},
         registry=StubRegistry({"a": _noop([])}),
-        bus=bus,
+        checkpoints=_CrashAtSequence(
+            InMemoryCheckpointStore(), target=crash_sequence, message="handler boom"
+        ),
     )
     await scheduler.submit(workflow_id=workflow.id)
-
-    async def exploding(event: ExecutionEvent) -> None:
-        if event.kind == KIND_NODE_STARTED:
-            raise RuntimeError("handler boom")
-
-    bus.subscribe(exploding)
 
     with pytest.raises(RuntimeError, match="handler boom"):
         await scheduler.run_one()
@@ -512,19 +657,20 @@ async def test_resume_continues_after_worker_crash() -> None:
     registry = StubRegistry({"a": _noop(seen_a), "b": _noop(seen_b)})
 
     execution_id = ExecutionId(uuid4())
+    crash_sequence = await _sequence_of(
+        workflow,
+        StubRegistry({"a": _noop([]), "b": _noop([])}),
+        kind=KIND_NODE_STARTED,
+        node_id="b",
+    )
 
-    async def crashing_b(event: ExecutionEvent) -> None:
-        if event.kind == KIND_NODE_STARTED and event.node_id == "b":
-            raise RuntimeError("worker died mid-run")
-
-    first_bus = EventBus()
-    first_bus.subscribe(crashing_b)
     first_scheduler = _make_scheduler(
         queue=MemoryJobQueue(),
         workflows={workflow.id: workflow},
         registry=registry,
-        bus=first_bus,
-        checkpoints=checkpoints,
+        checkpoints=_CrashAtSequence(
+            checkpoints, target=crash_sequence, message="worker died mid-run"
+        ),
     )
     await first_scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
 
@@ -563,29 +709,43 @@ async def test_repeated_resume_never_reuses_schedule_sequence() -> None:
     )
     execution_id = ExecutionId(uuid4())
 
+    probe_registry = StubRegistry(
+        {node_id: _recording_noop(node_id, []) for node_id in ("a", "b", "c")}
+    )
+
     async def run_until_crash(
         crash_node: str,
         *,
         resume: bool,
     ) -> None:
+        if resume:
+            crash_sequence = await _sequence_of_resume(
+                workflow,
+                probe_registry,
+                await checkpoints.get(execution_id),
+                kind=KIND_NODE_STARTED,
+                node_id=crash_node,
+            )
+        else:
+            crash_sequence = await _sequence_of(
+                workflow, probe_registry, kind=KIND_NODE_STARTED, node_id=crash_node
+            )
+
         bus = EventBus()
 
         async def record(event: ExecutionEvent) -> None:
             if event.schedule_sequence is not None:
                 sequences.append(event.schedule_sequence)
 
-        async def crash(event: ExecutionEvent) -> None:
-            if event.kind == KIND_NODE_STARTED and event.node_id == NodeId(crash_node):
-                raise RuntimeError(f"worker crashed at {crash_node}")
-
         bus.subscribe(record)
-        bus.subscribe(crash)
         scheduler = _make_scheduler(
             queue=MemoryJobQueue(),
             workflows={workflow.id: workflow},
             registry=registry,
             bus=bus,
-            checkpoints=checkpoints,
+            checkpoints=_CrashAtSequence(
+                checkpoints, target=crash_sequence, message=f"worker crashed at {crash_node}"
+            ),
         )
         await scheduler.submit(
             workflow_id=workflow.id,
@@ -705,22 +865,27 @@ async def test_bounded_loop_resume_after_crash_keeps_iteration_and_inputs() -> N
     )
     execution_id = ExecutionId(uuid4())
 
-    async def crash_on_third_iteration(event: ExecutionEvent) -> None:
-        if (
-            event.kind == KIND_NODE_STARTED
-            and event.node_id == NodeId("b")
-            and event.iteration == 3
-        ):
-            raise RuntimeError("crash during loop iteration three")
+    async def probe_a(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
 
-    first_bus = EventBus()
-    first_bus.subscribe(crash_on_third_iteration)
+    async def probe_b(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"again": True})
+
+    crash_sequence = await _sequence_of(
+        workflow,
+        StubRegistry({"a": probe_a, "b": probe_b}),
+        kind=KIND_NODE_STARTED,
+        node_id="b",
+        iteration=3,
+    )
+
     first = _make_scheduler(
         queue=MemoryJobQueue(),
         workflows={workflow.id: workflow},
         registry=StubRegistry({"a": node_a, "b": node_b}),
-        bus=first_bus,
-        checkpoints=checkpoints,
+        checkpoints=_CrashAtSequence(
+            checkpoints, target=crash_sequence, message="crash during loop iteration three"
+        ),
     )
     await first.submit(
         workflow_id=workflow.id,

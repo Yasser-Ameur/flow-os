@@ -13,7 +13,7 @@ from importlib.metadata import distribution
 from uuid import uuid4
 
 from flowforge_sdk import NodeContext, NodeResult
-from flowos_demo_nodes import CAPABILITY, SumNode, UppercaseNode
+from flowos_demo_nodes import CAPABILITY, SumNode, UppercaseNode, WaitNode
 
 DISTRIBUTION = "flowos-demo-nodes"
 
@@ -118,7 +118,11 @@ def test_capability_declares_exactly_the_implemented_node_types() -> None:
     """The manifest is derived from the nodes, so the two cannot drift."""
     declared = {node["node_type"] for node in CAPABILITY["nodes"]}  # type: ignore[union-attr]
 
-    assert declared == {SumNode.manifest.node_type, UppercaseNode.manifest.node_type}
+    assert declared == {
+        SumNode.manifest.node_type,
+        UppercaseNode.manifest.node_type,
+        WaitNode.manifest.node_type,
+    }
     assert CAPABILITY["id"] == "flowos.demo"
     assert CAPABILITY["namespace"] == "flowos.demo"
     # Ships as a genuine out-of-process plugin; see the package docstring.
@@ -146,4 +150,5 @@ def test_packaging_registers_the_capability_and_every_node() -> None:
     assert nodes == {
         "flowos_demo_nodes.nodes:SumNode",
         "flowos_demo_nodes.nodes:UppercaseNode",
+        "flowos_demo_nodes.nodes:WaitNode",
     }

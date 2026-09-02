@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -97,6 +98,23 @@ async def test_workflow_save_and_get_roundtrip() -> None:
     await repo.save(workflow)
 
     assert await repo.get(workflow.id) is workflow
+
+
+async def test_workflow_error_workflow_id_roundtrips() -> None:
+    repo = InMemoryWorkflowRepository()
+    handler = _workflow()
+    await repo.save(handler)
+    main = Workflow.create(
+        workflow_id=WorkflowId(uuid4()),
+        name="main",
+        nodes=[Node(id=NodeId("a"), node_type="a", name="a")],
+        edges=[],
+        error_workflow_id=handler.id,
+    )
+
+    await repo.save(main)
+
+    assert (await repo.get(main.id)).error_workflow_id == handler.id
 
 
 async def test_workflow_get_missing_raises_key_error() -> None:
@@ -209,6 +227,69 @@ async def test_execution_save_replaces_snapshot() -> None:
     assert await repo.get(running.execution_id) is finished
 
 
+async def test_execution_transition_succeeds_on_a_matching_status() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    assert await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+    )
+
+    assert (await repo.get(state.execution_id)).status is ExecutionStatus.PENDING
+
+
+async def test_execution_transition_fails_on_a_mismatched_status() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(state)
+
+    assert not await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+    )
+    assert (await repo.get(state.execution_id)).status is ExecutionStatus.RUNNING
+
+
+async def test_execution_transition_fails_for_an_unknown_execution() -> None:
+    repo = InMemoryExecutionRepository()
+
+    assert not await repo.transition(
+        ExecutionId(uuid4()), expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+    )
+
+
+async def test_execution_transition_only_one_of_two_racers_wins() -> None:
+    """The exact race two concurrent resume requests run against the row."""
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    results = await asyncio.gather(
+        repo.transition(
+            state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+        ),
+        repo.transition(
+            state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+        ),
+    )
+
+    assert sorted(results) == [False, True]
+
+
+async def test_execution_transition_to_cancelled_sets_finished_at() -> None:
+    repo = InMemoryExecutionRepository()
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    assert await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.CANCELLED
+    )
+
+    cancelled = await repo.get(state.execution_id)
+    assert cancelled.status is ExecutionStatus.CANCELLED
+    assert cancelled.finished_at is not None
+
+
 async def test_execution_list_is_newest_first_and_filters_by_workflow() -> None:
     repo = InMemoryExecutionRepository()
     workflow = WorkflowId(uuid4())
@@ -239,6 +320,53 @@ async def test_execution_event_records_are_bounded_and_report_drops() -> None:
     history = await repo.load_event_records(execution_id)
     assert history.records == tuple(records[1:])
     assert history.dropped == 1
+
+
+async def test_execution_prune_deletes_terminal_past_before_and_cascades_history() -> None:
+    repo = InMemoryExecutionRepository()
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    old = _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(days=40))
+    recent = _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(days=1))
+    await repo.save(old)
+    await repo.save(recent)
+    await repo.append_event_record(old.execution_id, {"kind": "execution.succeeded"}, limit=10)
+
+    deleted = await repo.prune(before=base - timedelta(days=30), keep_latest=None)
+
+    assert deleted == 1
+    remaining = {state.execution_id for state in await repo.list()}
+    assert remaining == {recent.execution_id}
+    history = await repo.load_event_records(old.execution_id)
+    assert history.records == ()
+
+
+async def test_execution_prune_keeps_only_keep_latest() -> None:
+    repo = InMemoryExecutionRepository()
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    states = [
+        _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(hours=i))
+        for i in range(4)
+    ]
+    for state in states:
+        await repo.save(state)
+
+    deleted = await repo.prune(before=None, keep_latest=1)
+
+    assert deleted == 3
+    remaining = {state.execution_id for state in await repo.list()}
+    assert remaining == {states[0].execution_id}
+
+
+async def test_execution_prune_never_touches_in_flight_statuses() -> None:
+    repo = InMemoryExecutionRepository()
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    for status in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING, ExecutionStatus.PAUSED):
+        await repo.save(_state(status=status, started_at=base - timedelta(days=100)))
+
+    deleted = await repo.prune(before=base, keep_latest=0)
+
+    assert deleted == 0
+    assert len(await repo.list()) == 3
 
 
 def _checkpoint(

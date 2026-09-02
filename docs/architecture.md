@@ -195,9 +195,12 @@ Runs are submitted through a `JobQueue` port:
 The `Scheduler` is the pull side: it claims a job, resolves the workflow,
 compiles it, runs it with a fresh executor, and `ack`s terminal outcomes.
 Unexpected failures are `nack`ed so the job becomes claimable again
-(at-least-once delivery). The API lifespan starts an in-process worker
-(`start_worker=True` on the module-level `app`) that polls the queue, so no
-separate worker process is required.
+(at-least-once delivery). The worker loop runs inside `create_app`'s lifespan
+whenever `start_worker` is true — the default, so a single API process still
+works out of the box — but `FLOWOS_START_WORKER=false` on the API plus a
+separately scaled `flowforge worker` process (same composition root, no HTTP)
+is how a self-hoster scales dispatch independently of request traffic; see
+`docs/deployment.md`.
 
 `Job` carries a `trigger` classification — `manual`, `cron`, or `webhook`.
 Today only `manual` and `webhook` triggers are submitted; recurring *cron*
@@ -276,13 +279,12 @@ These are honest gaps relative to the roadmap and are tracked as future work:
 
 - **Cron scheduling** — `trigger="cron"` is modeled in `Job` but no recurring
   enqueue backend exists yet (manual and webhook triggers only).
-- **Cancellation** — the executor supports cooperative cancellation
-  (`WorkflowExecutor.cancel`), but no REST endpoint or UI exposes it yet.
 - **Loops** — conditional branches exist; loop constructs remain planned.
-- **Frontend tests** — the React app has no vitest/Playwright suite. CI does
-  run its lint and build gates.
-- **Pagination** — list endpoints (`/workflows`, `/executions`, `/audit`,
-  `/credentials`, `/nodes`) return unbounded lists.
+- **Frontend tests** — vitest covers 88 cases of pure functions (no
+  React-renderer/Playwright suite yet). CI runs lint, test, and build gates.
+- **Pagination** — `/workflows`, `/executions`, and `/credentials` return
+  unbounded lists; `/nodes` is inherently small (registered node types); `/audit`
+  is bounded (`limit`, default 100, max 500).
 - **Production stack in CI** — the PostgreSQL/Redis path is covered by
   integration tests marked `integration` (Docker) but not exercised in the
   default CI run.

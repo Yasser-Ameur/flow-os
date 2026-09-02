@@ -58,10 +58,26 @@ def build_node_context(request: ExecuteRequest) -> NodeContext:
 def to_execute_result(
     request: ExecuteRequest, context: NodeContext, result: NodeResult
 ) -> ExecuteResult:
-    """Translate a node's outcome back into a protocol result."""
+    """Translate a node's outcome back into a protocol result.
+
+    ``suspended`` is checked before ``succeeded``: a suspended
+    :class:`NodeResult` has no error, so ``succeeded`` is also ``True`` for
+    it (see the SDK's own docstring on that property), and checking
+    ``succeeded`` first would report a process-hosted pause as a completed
+    result with empty outputs -- exactly the outcome
+    :class:`ExecutionStatus.SUSPENDED` exists to distinguish.
+    """
     from flowforge_contracts.protocol import ErrorCode, ExecuteResult, ExecutionStatus
 
     execution_id = request.execution_id or str(context.execution_id)
+    if result.suspended:
+        return ExecuteResult(
+            execution_id=execution_id,
+            status=ExecutionStatus.SUSPENDED,
+            sync=True,
+            outputs={},
+            extra={"reason": result.reason} if result.reason is not None else {},
+        )
     if result.succeeded:
         return ExecuteResult(
             execution_id=execution_id,

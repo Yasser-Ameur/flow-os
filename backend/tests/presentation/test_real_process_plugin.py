@@ -69,6 +69,7 @@ class TestPackagingAndDiscovery:
         assert {node.node_type for node in package.manifest.nodes} == {
             "flowos.demo.sum",
             "flowos.demo.uppercase",
+            "flowos.demo.wait",
         }
 
 
@@ -182,6 +183,29 @@ class TestWholeApplication:
         assert state.nodes[NodeId("sum")].output == {"total": 10}
         # ...and consumed by a built-in node running in this one.
         assert state.nodes[NodeId("shout")].status is NodeStatus.SUCCEEDED
+
+    async def test_a_process_hosted_wait_node_pauses_the_run(self) -> None:
+        """``NodeResult.suspend()`` from inside the subprocess must pause the
+        execution exactly like an in-process node does -- not report a
+        completed result with empty outputs (the bug this guards against)."""
+        app = create_app(hasher=_hasher())
+
+        async with app.router.lifespan_context(app):
+            workflow = Workflow.create(
+                workflow_id=WorkflowId(uuid4()),
+                name="demo pause",
+                nodes=[Node(id=NodeId("wait"), node_type="flowos.demo.wait", name="Wait")],
+                edges=[],
+            )
+            await app.state.workflows.save(workflow)
+            execution_id = ExecutionId(uuid4())
+            await app.state.scheduler.submit(workflow_id=workflow.id, execution_id=execution_id)
+            assert await app.state.scheduler.run_one() is True
+            state = await app.state.executions.get(execution_id)
+
+        assert state.status is ExecutionStatus.PAUSED
+        assert state.nodes[NodeId("wait")].status is NodeStatus.WAITING
+        assert state.waiting_node_id == NodeId("wait")
 
     async def test_the_plugin_process_is_reaped_on_shutdown(self) -> None:
         """No orphaned subprocess survives the application lifespan."""

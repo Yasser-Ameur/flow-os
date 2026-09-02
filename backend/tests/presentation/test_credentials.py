@@ -139,6 +139,85 @@ async def test_operator_can_delete_credential(api: tuple[FastAPI, AsyncClient]) 
     assert fetched.status_code == 404
 
 
+async def test_oauth2_credential_create_and_read_redacts_client_secret(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    created = await client.post(
+        "/credentials",
+        json={
+            "name": "stripe-oauth",
+            "credential_type": "oauth2_client_credentials",
+            "payload": {
+                "token_url": "https://auth.example.com/token",
+                "client_id": "id123",
+                "client_secret": "sh#-secret",
+                "scope": "read write",
+            },
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert created.status_code == 201
+    body = created.json()
+    assert body["credential_type"] == "oauth2_client_credentials"
+    assert body["payload"]["client_secret"] == "***"
+    assert "sh#-secret" not in created.text
+
+    fetched = await client.get(
+        f"/credentials/{body['credential_id']}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert fetched.json()["payload"]["client_secret"] == "***"
+
+
+async def test_oauth2_credential_requires_token_url_client_id_and_secret(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    response = await client.post(
+        "/credentials",
+        json={
+            "name": "stripe-oauth",
+            "credential_type": "oauth2_client_credentials",
+            "payload": {"token_url": "https://auth.example.com/token"},
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_oauth2_credential_rejects_unsafe_token_url(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    await _create_user(app, roles=[Role.OPERATOR])
+    token = await _token(client)
+
+    response = await client.post(
+        "/credentials",
+        json={
+            "name": "stripe-oauth",
+            "credential_type": "oauth2_client_credentials",
+            "payload": {
+                "token_url": "http://127.0.0.1/token",
+                "client_id": "id",
+                "client_secret": "secret",
+            },
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
 async def test_credential_delete_missing_returns_404(api: tuple[FastAPI, AsyncClient]) -> None:
     app, client = api
     await _create_user(app, roles=[Role.OPERATOR])

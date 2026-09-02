@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
-from datetime import UTC, datetime
+import secrets
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -37,6 +38,7 @@ from flowforge.domain.checkpoint import (
     CheckpointError,
     ExecutionCheckpoint,
 )
+from flowforge.domain.errors import InvalidTransitionError
 from flowforge.domain.execution import (
     ErrorKind,
     ExecutionError,
@@ -67,6 +69,14 @@ if TYPE_CHECKING:
 _TERMINAL_EXECUTION_STATUSES = frozenset(
     {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
 )
+
+#: :attr:`~flowforge.application.ports.Job.reason` sentinel the wait-deadline
+#: sweeper (:mod:`flowforge.application.wait_deadlines`) sets on a timed-out
+#: ``core.wait`` node configured ``on_timeout: "fail"``. Tells ``_run_job`` to
+#: conclude the waiting node as ``FAILED``/``ErrorKind.TIMEOUT`` instead of
+#: applying ``payload`` as its output, without needing a whole new trigger
+#: value -- the job is still, in every other respect, a resume.
+TIMEOUT_FAIL_REASON = "timeout_fail"
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,13 +154,15 @@ class Scheduler:
         trigger: str = "manual",
         execution_id: ExecutionId | None = None,
         resume_from: ExecutionId | None = None,
+        reason: str | None = None,
     ) -> str:
         """Enqueue a job for ``workflow_id`` and return its id.
 
         The workflow is resolved (and validated) only when the job is claimed,
         so unknown workflows fail at run time, not at submit time. When
         ``resume_from`` is given, the job continues that execution from its
-        latest checkpoint instead of starting fresh.
+        latest checkpoint instead of starting fresh. ``reason`` is an optional
+        machine flag carried alongside ``trigger`` -- see :attr:`Job.reason`.
         """
         job = Job(
             job_id=str(uuid4()),
@@ -159,6 +171,7 @@ class Scheduler:
             payload=payload or {},
             execution_id=execution_id,
             resume_from=resume_from,
+            reason=reason,
         )
         await self._queue.enqueue(job)
         if execution_id is not None:
@@ -166,6 +179,8 @@ class Scheduler:
                 execution_id=execution_id,
                 workflow_id=workflow_id,
                 status=ExecutionStatus.PENDING,
+                trigger=trigger,
+                inputs=job.payload,
             )
         return job.job_id
 
@@ -231,6 +246,29 @@ class Scheduler:
 
     async def _run_job(self, job: Job, execution_id: ExecutionId, delivery_id: UUID) -> None:
         await self._publish(KIND_JOB_STARTED, execution_id, job.workflow_id, delivery=delivery_id)
+        if job.resume_from is None:
+            # Record trigger/inputs before anything runs. `submit()` only does
+            # this when the caller hands it an `execution_id` up front; a job
+            # submitted without one (an internally triggered run, e.g. an
+            # error workflow) otherwise has no row at all until the run
+            # finishes -- and the executor publishes its events, including
+            # `execution.failed`, well before that. A subscriber reading this
+            # execution's trigger mid-run (the error-workflow recursion guard)
+            # must see it now, not later.
+            #
+            # Guarded to fresh runs only: a resume's `execution_id` names a
+            # row whose *status* is live fencing state (PAUSED/RUNNING, raced
+            # over by `_claim_resume`'s compare-and-swap below), not a fresh
+            # execution's lifecycle bookkeeping -- overwriting it here would
+            # let a losing racer's job see a PENDING row and wrongly believe
+            # it can claim it.
+            await self._record_snapshot(
+                execution_id=execution_id,
+                workflow_id=job.workflow_id,
+                status=ExecutionStatus.PENDING,
+                trigger=job.trigger,
+                inputs=job.payload,
+            )
         try:
             workflow = await self._provider.get(job.workflow_id)
             plan = compile_workflow(workflow)
@@ -242,6 +280,8 @@ class Scheduler:
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
+                trigger=job.trigger,
+                inputs=job.payload,
             )
             await self._publish(
                 KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
@@ -255,6 +295,8 @@ class Scheduler:
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
+                trigger=job.trigger,
+                inputs=job.payload,
             )
             await self._publish(
                 KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
@@ -271,11 +313,70 @@ class Scheduler:
                 workflow_id=job.workflow_id,
                 status=ExecutionStatus.FAILED,
                 error=error,
+                trigger=job.trigger,
+                inputs=job.payload,
             )
             await self._publish(
                 KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
             )
             return
+
+        if resume_state is not None and resume_state.waiting_node_id is not None:
+            if not await self._claim_resume(execution_id):
+                # Lost the race: another delivery (or a cancel) already moved
+                # this execution off PAUSED/PENDING. The row now belongs to
+                # whichever caller won, so this delivery must not touch it --
+                # it only reports that its own attempt did not run.
+                await self._ack(job, execution_id, delivery_id)
+                await self._publish(
+                    KIND_JOB_FAILED,
+                    execution_id,
+                    job.workflow_id,
+                    error=ExecutionError(
+                        ErrorKind.CONFIGURATION,
+                        f"execution {execution_id} is no longer paused; a concurrent "
+                        "resume or cancel already claimed it",
+                    ),
+                    delivery=delivery_id,
+                )
+                return
+            if job.reason == TIMEOUT_FAIL_REASON:
+                # The wait-deadline sweeper claimed this execution because its
+                # `core.wait` node's `timeout_seconds` passed with
+                # `on_timeout: "fail"` configured. No decision ever arrived,
+                # so the node concludes FAILED/TIMEOUT here instead of the
+                # payload (empty, for a timeout) being applied as its output
+                # -- the executor never runs for this job.
+                await self._finish_timeout_failure(job, execution_id, resume_state, delivery_id)
+                return
+            try:
+                resume_state = self._apply_resume_payload(resume_state, job.payload)
+            except InvalidTransitionError as exc:
+                error = ExecutionError(ErrorKind.CONFIGURATION, str(exc))
+                await self._ack(job, execution_id, delivery_id)
+                await self._record_snapshot(
+                    execution_id=execution_id,
+                    workflow_id=job.workflow_id,
+                    status=ExecutionStatus.FAILED,
+                    error=error,
+                    trigger=job.trigger,
+                    inputs=job.payload,
+                )
+                await self._publish(
+                    KIND_JOB_FAILED,
+                    execution_id,
+                    job.workflow_id,
+                    error=error,
+                    delivery=delivery_id,
+                )
+                return
+
+        # The run's inputs: what `workflow.*` expressions are evaluated
+        # against. A resume keeps the *original* run's inputs, restored from
+        # the checkpoint -- the payload posted to resume a waiting node is
+        # that node's output, not the execution's inputs (see
+        # `_apply_resume_payload`).
+        run_inputs = dict(resume_inputs) if resume_state is not None else dict(job.payload)
 
         executor = WorkflowExecutor(
             plan=plan,
@@ -291,14 +392,13 @@ class Scheduler:
         checkpoint_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         sequence_hook: Callable[[ExecutionState], Awaitable[object]] | None = None
         if self._checkpoints is not None:
-            payload = dict(resume_inputs) if resume_state is not None else dict(job.payload)
 
             async def save_progress(state: ExecutionState) -> None:
-                await self._save_checkpoint(job, state, workflow.version, payload)
+                await self._save_checkpoint(job, state, workflow.version, run_inputs)
 
             async def mark_progress(state: ExecutionState) -> None:
                 await self._save_checkpoint(
-                    job, state, workflow.version, payload, ordering_only=True
+                    job, state, workflow.version, run_inputs, ordering_only=True
                 )
 
             checkpoint_hook = save_progress
@@ -308,7 +408,7 @@ class Scheduler:
         try:
             state = await executor.execute(
                 execution_id=execution_id,
-                inputs=dict(resume_inputs) if resume_state is not None else dict(job.payload),
+                inputs=run_inputs,
                 resume_from=resume_state,
                 on_checkpoint=checkpoint_hook,
                 on_sequence_checkpoint=sequence_hook,
@@ -321,6 +421,12 @@ class Scheduler:
             # claim, leaving a live execution nothing can cancel.
             if self._active.get(execution_id) is run:
                 del self._active[execution_id]
+        # The executor knows nothing about trigger/inputs -- that is run
+        # metadata for the executions store, not engine state -- so it is
+        # stamped on here, right before the row a reader sees is written.
+        state = replace(state, trigger=job.trigger, inputs=run_inputs)
+        if state.status is ExecutionStatus.PAUSED:
+            state = self._prepare_pause(state, workflow)
         if self._executions is not None:
             await self._executions.save(state)
         await self._ack(job, execution_id, delivery_id)
@@ -328,6 +434,12 @@ class Scheduler:
             await self._publish(
                 KIND_JOB_SUCCEEDED, execution_id, job.workflow_id, delivery=delivery_id
             )
+        elif state.status is ExecutionStatus.PAUSED:
+            # A node suspended itself: the run finished this attempt cleanly
+            # and is waiting on an external decision, not on a retry. The job
+            # is done -- it is acked above -- and `execution.paused` (published
+            # by the executor) is the report, not `job.failed`.
+            pass
         else:
             error = state.error or ExecutionError(
                 ErrorKind.RUNTIME, f"execution {state.status.value}"
@@ -447,6 +559,164 @@ class Scheduler:
             )
         return checkpoint.state, checkpoint.inputs
 
+    async def _claim_resume(self, execution_id: ExecutionId) -> bool:
+        """Claim exclusive ownership of applying this execution's resume.
+
+        Two concurrent ``POST /executions/{id}/resume`` requests can each
+        enqueue a job before either is claimed; both would otherwise read the
+        same stale ``PAUSED`` checkpoint in ``_load_resume_state`` and both
+        apply the payload -- a real double execution. The checkpoint cannot
+        be the fence (it does not change until a resume actually runs), so
+        this fences on the executions row instead, the one thing both
+        deliveries can agree on.
+
+        Two compare-and-swaps are attempted because the row can legitimately
+        be in either state by the time a job runs: ``PENDING`` when the
+        resume route's own compare-and-swap (``PAUSED`` -> ``PENDING``) ran
+        first, or still ``PAUSED`` when a job was enqueued directly (a test,
+        or an internal caller, bypassing the route). Whichever the row's true
+        current status is, exactly one of the two ``transition`` calls can
+        match it, so at most one caller across any number of racing
+        deliveries ever sees ``True``.
+
+        Returns:
+            ``True`` once this call has taken over the row (moved it to
+            ``RUNNING``); ``False`` when a concurrent resume or cancel
+            already claimed it first, or no execution repository is wired.
+        """
+        if self._executions is None:
+            return False
+        if await self._executions.transition(
+            execution_id, expected=ExecutionStatus.PENDING, to=ExecutionStatus.RUNNING
+        ):
+            return True
+        return await self._executions.transition(
+            execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.RUNNING
+        )
+
+    def _apply_resume_payload(
+        self, resume_state: ExecutionState | None, payload: Mapping[str, object]
+    ) -> ExecutionState | None:
+        """Deliver a resume payload as the checkpoint's waiting node's output.
+
+        A checkpoint with a waiting node is a run ``core.wait`` paused: the
+        payload posted to ``POST /executions/{id}/resume`` *is* that node's
+        answer, so it becomes the node's output here, before the executor ever
+        sees the checkpoint -- the executor then just finds an ordinary
+        ``SUCCEEDED`` upstream node, no special casing required.
+
+        A checkpoint without a waiting node (the crash-resume case) is
+        returned unchanged: the historical behaviour -- restore the original
+        inputs, ignore any payload sent with ``resume_from`` -- is preserved.
+
+        Raises:
+            InvalidTransitionError: If the checkpoint has a waiting node but
+                the execution is not ``PAUSED``. A resume answers a specific
+                pause; resuming anything else (a run still going, one that
+                already finished, one already resumed) is refused rather than
+                silently re-applying a decision.
+        """
+        if resume_state is None:
+            return None
+        waiting_node_id = resume_state.waiting_node_id
+        if waiting_node_id is None:
+            return resume_state
+        if resume_state.status is not ExecutionStatus.PAUSED:
+            raise InvalidTransitionError(
+                f"cannot resume execution {resume_state.execution_id}: status is "
+                f"{resume_state.status.value}, not paused"
+            )
+        node = resume_state.nodes[waiting_node_id].resume_with_output(dict(payload))
+        return resume_state.with_node(node)
+
+    def _prepare_pause(self, state: ExecutionState, workflow: Workflow) -> ExecutionState:
+        """Stamp a freshly-``PAUSED`` state with a wait deadline and resume token.
+
+        Both are minted here, at the moment a run actually pauses, rather
+        than by the node itself: ``core.wait`` only knows it suspended, not
+        how long the platform should wait for an answer or how an operator
+        without a login should supply one. ``timeout_seconds`` is read from
+        the waiting node's own config in the *compiled* workflow -- the same
+        definition this run just executed against -- so a wait configured
+        with no timeout (``null``, the default) gets no deadline and is only
+        ever resolved by an explicit resume or cancel.
+
+        The token is minted unconditionally: n8n's Wait node has no answer
+        for a caller without a platform login, so every pause gets a
+        credential a caller can present instead of a JWT
+        (``X-FlowOS-Resume-Token``), not only ones with a deadline.
+        """
+        waiting_node_id = state.waiting_node_id
+        if waiting_node_id is None:
+            return state
+        node = workflow.nodes.get(waiting_node_id)
+        timeout_seconds: float | None = None
+        if node is not None:
+            raw = node.config.get("timeout_seconds")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                timeout_seconds = float(raw)
+        deadline = (
+            datetime.now(UTC) + timedelta(seconds=timeout_seconds)
+            if timeout_seconds is not None
+            else None
+        )
+        return replace(state, resume_deadline=deadline, resume_token=secrets.token_urlsafe(32))
+
+    async def _finish_timeout_failure(
+        self,
+        job: Job,
+        execution_id: ExecutionId,
+        resume_state: ExecutionState,
+        delivery_id: UUID,
+    ) -> None:
+        """Conclude a ``core.wait`` node's deadline as a failure, no executor run.
+
+        The wait-deadline sweeper claimed this execution (``PAUSED`` ->
+        ``PENDING`` -> here, ``RUNNING``, via ``_claim_resume``) because the
+        waiting node's ``on_timeout`` config is ``"fail"`` and no resume
+        arrived before its deadline. This finishes the run directly from the
+        checkpoint's state rather than handing it to
+        :class:`~flowforge.application.executor.WorkflowExecutor`: the
+        executor's failure propagation (skipping downstream nodes, retrying,
+        recomputing the frontier) exists to run nodes, and there is nothing
+        left to run here -- the node's outcome is the terminal decision this
+        job delivers.
+        """
+        waiting_node_id = resume_state.waiting_node_id
+        assert waiting_node_id is not None  # guarded by the caller
+        error = ExecutionError(
+            ErrorKind.TIMEOUT,
+            "core.wait node timed out waiting for resume",
+            node_id=waiting_node_id,
+        )
+        now = datetime.now(UTC)
+        failed_node = resume_state.nodes[waiting_node_id].fail_waiting(error, at=now)
+        final_state = (
+            resume_state.transition(ExecutionStatus.RUNNING)
+            .with_node(failed_node)
+            .transition(ExecutionStatus.FAILED, at=now)
+        )
+        # The checkpoint's own `schedule_sequence` can lag the store's
+        # ordering mark for the same reason a checkpoint-based cancel can
+        # (see `_cancel_paused_checkpoint` in the executions router): nothing
+        # here runs the executor to recompute it, so it is carried forward
+        # from the floor explicitly instead of risking a save that moves it
+        # backwards.
+        floor = await self._ordering_floor(execution_id)
+        final_state = replace(
+            final_state,
+            error=error,
+            trigger=job.trigger,
+            inputs=dict(resume_state.inputs),
+            schedule_sequence=max(final_state.schedule_sequence, floor),
+        )
+        if self._executions is not None:
+            await self._executions.save(final_state)
+        await self._ack(job, execution_id, delivery_id)
+        await self._publish(
+            KIND_JOB_FAILED, execution_id, job.workflow_id, error=error, delivery=delivery_id
+        )
+
     async def _record_snapshot(
         self,
         *,
@@ -454,6 +724,8 @@ class Scheduler:
         workflow_id: WorkflowId,
         status: ExecutionStatus,
         error: ExecutionError | None = None,
+        trigger: str = "manual",
+        inputs: Mapping[str, object] | None = None,
     ) -> None:
         """Persist a fresh snapshot of ``status`` for the execution, if wired.
 
@@ -499,6 +771,8 @@ class Scheduler:
                 finished_at=datetime.now(UTC) if status is ExecutionStatus.FAILED else None,
                 error=error,
                 schedule_sequence=schedule_sequence,
+                trigger=trigger,
+                inputs=inputs or {},
             )
         )
 

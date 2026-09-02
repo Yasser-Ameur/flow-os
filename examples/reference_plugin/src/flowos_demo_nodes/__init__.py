@@ -28,7 +28,7 @@ nodes appear under ``GET /nodes`` as ``flowos.demo.sum`` and
 from __future__ import annotations
 
 from flowforge_sdk import RUNTIME_PROCESS, capability_manifest
-from flowos_demo_nodes.nodes import SumNode, UppercaseNode
+from flowos_demo_nodes.nodes import SumNode, UppercaseNode, WaitNode
 
 #: The capability this distribution publishes.
 #:
@@ -48,7 +48,7 @@ CAPABILITY = capability_manifest(
     tags=("reference", "example"),
     categories=("demo",),
     supported_runtime=RUNTIME_PROCESS,
-    nodes=[SumNode.manifest, UppercaseNode.manifest],
+    nodes=[SumNode.manifest, UppercaseNode.manifest, WaitNode.manifest],
 )
 
-__all__ = ["CAPABILITY", "SumNode", "UppercaseNode"]
+__all__ = ["CAPABILITY", "SumNode", "UppercaseNode", "WaitNode"]

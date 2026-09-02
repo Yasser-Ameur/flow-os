@@ -33,7 +33,7 @@ from flowforge.domain.errors import IndeterminateOutcomeError
 from flowforge.domain.policies import NodeEffect, node_effect_from_wire
 from flowforge.domain.resources import PluginResourcePolicy
 from flowforge.infrastructure.protocol.client import RemoteError, RpcError
-from flowforge_contracts.protocol import ExecuteRequest, ExecuteResult
+from flowforge_contracts.protocol import ExecuteRequest, ExecuteResult, ExecutionStatus
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -156,7 +156,10 @@ class _HostRunner:
             async with self._admission():
                 dispatched = True
                 result = await self._dispatch(request)
-            outcome = "succeeded" if result.ok else "failed"
+            if result.status is ExecutionStatus.SUSPENDED:
+                outcome = "suspended"
+            else:
+                outcome = "succeeded" if result.ok else "failed"
         except asyncio.CancelledError:
             outcome = "cancelled"
             if dispatched:
@@ -198,6 +201,9 @@ class _HostRunner:
             ) from exc
         finally:
             self._observe(outcome, perf_counter() - started)
+        if result.status is ExecutionStatus.SUSPENDED:
+            reason = result.extra.get("reason") if result.extra else None
+            return NodeResult.suspend(reason=reason if isinstance(reason, str) else None)
         if result.ok:
             return NodeResult.success(result.outputs)
         detail = result.error or (

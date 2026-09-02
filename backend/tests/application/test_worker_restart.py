@@ -133,28 +133,87 @@ class _World:
         self.executions = InMemoryExecutionRepository()
         self.workflow = _workflow()
 
-    def boot(self, counting: _Counting, bus: EventBus) -> Scheduler:
+    def boot(self, counting: _Counting, bus: EventBus, *, checkpoints: object = None) -> Scheduler:
         """Start a worker process over the shared durable state."""
         return Scheduler(
             queue=self.queue,
             provider=_Provider(self.workflow),
             registry=_Registry(counting),
             bus=bus,
-            checkpoints=self.checkpoints,
+            checkpoints=checkpoints if checkpoints is not None else self.checkpoints,
             executions=self.executions,
         )
 
 
+class _CrashAtSequence:
+    """A :class:`CheckpointStore` wrapper simulating a worker crash.
+
+    Raises once, from ``mark_sequence`` -- the durable ordering-mark write the
+    executor makes right before publishing each event -- when the checkpoint's
+    schedule sequence reaches ``target``. This is the sanctioned crash point:
+    unlike a raising ``EventBus`` subscriber (isolated by design, so it no
+    longer aborts the run it is watching), an exception here is the
+    scheduler's own durable write failing, so it genuinely propagates out of
+    the executor and the job the way a worker process dying would.
+    """
+
+    def __init__(self, inner: InMemoryCheckpointStore, *, target: int, message: str) -> None:
+        self._inner = inner
+        self._target = target
+        self._message = message
+
+    async def save(self, checkpoint: object) -> None:
+        await self._inner.save(checkpoint)  # type: ignore[arg-type]
+
+    async def mark_sequence(self, checkpoint: object) -> None:
+        if checkpoint.state.schedule_sequence == self._target:  # type: ignore[attr-defined]
+            raise RuntimeError(self._message)
+        await self._inner.mark_sequence(checkpoint)  # type: ignore[arg-type]
+
+    async def get(self, execution_id: ExecutionId) -> object:
+        return await self._inner.get(execution_id)
+
+    async def ordering_floor(self, execution_id: ExecutionId) -> int:
+        return await self._inner.ordering_floor(execution_id)
+
+
+async def _sequence_of_second_node_start(workflow: Workflow) -> int:
+    """Run ``workflow`` once, disposably, to find where ``second`` starts.
+
+    Event ordering depends on the graph shape (an edge adds a
+    ``route.evaluated`` before its target's ``node.started``), so deriving it
+    here beats hand-counting.
+    """
+    found: list[int] = []
+
+    async def watch(event: ExecutionEvent) -> None:
+        if not found and event.kind == KIND_NODE_STARTED and event.node_id == NodeId("second"):
+            found.append(event.schedule_sequence)
+
+    bus = EventBus()
+    bus.subscribe(watch)
+    scheduler = Scheduler(
+        queue=MemoryJobQueue(),
+        provider=_Provider(workflow),
+        registry=_Registry(_Counting()),
+        bus=bus,
+    )
+    await scheduler.submit(workflow_id=workflow.id)
+    await scheduler.run_one()
+    (sequence,) = found
+    return sequence
+
+
 async def _crash_after_the_first_node(world: _World, counting: _Counting) -> ExecutionId:
     """Run a worker that dies between the two nodes, leaving a frontier."""
-    bus = EventBus()
-
-    async def die_on_the_second_node(event: ExecutionEvent) -> None:
-        if event.kind == KIND_NODE_STARTED and event.node_id == NodeId("second"):
-            raise RuntimeError("worker process died")
-
-    bus.subscribe(die_on_the_second_node)
-    worker = world.boot(counting, bus)
+    crash_sequence = await _sequence_of_second_node_start(world.workflow)
+    worker = world.boot(
+        counting,
+        EventBus(),
+        checkpoints=_CrashAtSequence(
+            world.checkpoints, target=crash_sequence, message="worker process died"
+        ),
+    )
     execution_id = ExecutionId(uuid4())
     await worker.submit(workflow_id=world.workflow.id, execution_id=execution_id)
 

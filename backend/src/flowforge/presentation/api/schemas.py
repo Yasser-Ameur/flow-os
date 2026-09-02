@@ -4,10 +4,13 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from flowforge.domain.credentials import CredentialType
 from flowforge.domain.identity import Role
+from flowforge.infrastructure.ssrf_guard import assert_safe_url
+
+_OAUTH2_REQUIRED_KEYS = ("token_url", "client_id", "client_secret")
 
 
 class WorkflowSummary(BaseModel):
@@ -63,6 +66,12 @@ class WorkflowCreate(BaseModel):
     nodes: list[NodeModel] = Field(min_length=1)
     edges: list[EdgeModel] = Field(default_factory=list)
     webhook_secret: str | None = Field(default=None, min_length=1)
+    error_workflow_id: UUID | None = Field(default=None)
+    """Workflow started automatically when a run of this workflow fails.
+
+    Must reference an existing workflow and must not be this workflow's own
+    id; both are enforced by the endpoint, not by this schema.
+    """
     max_duration_seconds: float | None = Field(default=None, gt=0)
     """Wall-clock budget for one run attempt; node timeouts do not bound a graph."""
 
@@ -87,6 +96,7 @@ class WorkflowRead(BaseModel):
     nodes: list[NodeModel]
     edges: list[EdgeModel]
     webhook_enabled: bool = False
+    error_workflow_id: UUID | None = None
     max_duration_seconds: float | None = None
 
 
@@ -110,6 +120,31 @@ class ExecutionRead(BaseModel):
     started_at: datetime
     finished_at: datetime | None = None
     error: ErrorRead | None = None
+    trigger: str = "manual"
+    payload: dict[str, Any] = Field(default_factory=dict)
+    resume_token: str | None = Field(
+        default=None,
+        description=(
+            "Single-use bearer credential for POST .../resume via "
+            "X-FlowOS-Resume-Token, shown only while status is paused and "
+            "only to a caller holding the execute permission."
+        ),
+    )
+    resume_url: str | None = Field(
+        default=None,
+        description=(
+            "POST target to resume this execution, present under the same "
+            "conditions as resume_token."
+        ),
+    )
+    resume_deadline: datetime | None = Field(
+        default=None,
+        description=(
+            "UTC instant past which a paused execution's wait is resumed or "
+            "failed by the platform, per the wait node's on_timeout; null when "
+            "the wait has no timeout or the execution is not paused."
+        ),
+    )
 
 
 class RunRequest(BaseModel):
@@ -144,6 +179,21 @@ class CredentialCreate(BaseModel):
     name: str = Field(min_length=1)
     credential_type: CredentialType
     payload: dict[str, str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_oauth2_payload(self) -> "CredentialCreate":
+        if self.credential_type is not CredentialType.OAUTH2_CLIENT_CREDENTIALS:
+            return self
+        missing = [key for key in _OAUTH2_REQUIRED_KEYS if not self.payload.get(key, "").strip()]
+        if missing:
+            raise ValueError(
+                f"oauth2_client_credentials payload missing required keys: {', '.join(missing)}"
+            )
+        try:
+            assert_safe_url(self.payload["token_url"])
+        except ValueError as exc:
+            raise ValueError(f"invalid token_url: {exc}") from exc
+        return self
 
 
 class CredentialSummary(BaseModel):

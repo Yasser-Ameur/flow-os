@@ -1,6 +1,6 @@
 [project]
 name = "flowforge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Production-grade workflow automation platform backend."
 requires-python = ">=3.13"
 dependencies = [
@@ -24,6 +24,8 @@ dependencies = [
   "opentelemetry-api>=1.27,<2",
   "opentelemetry-sdk>=1.27,<2",
   "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
+  "croniter>=6.2.4",
+  "tzdata>=2026.3 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -37,6 +39,7 @@ flowforge = "flowforge.cli:main"
 "core.template" = "flowforge.infrastructure.nodes.template:TemplateNode"
 "core.condition" = "flowforge.infrastructure.nodes.condition:ConditionNode"
 "core.fail" = "flowforge.infrastructure.nodes.fail:FailNode"
+"core.wait" = "flowforge.infrastructure.nodes.wait:WaitNode"
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }
@@ -52,6 +55,7 @@ dev = [
   "pytest-asyncio>=0.25,<1",
   "pytest-cov>=6,<7",
   "ruff>=0.9,<1",
+  "types-croniter>=6.2.4.20260711",
   "types-grpcio>=1.70,<2",
 ]
 

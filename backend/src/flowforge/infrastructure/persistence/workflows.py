@@ -188,6 +188,9 @@ def _deserialize_workflow(row: WorkflowRow) -> Workflow:
         default_retry_policy=_deserialize_retry(graph.get("default_retry_policy")),
         default_timeout_policy=_deserialize_timeout(graph.get("default_timeout_policy")),
         webhook_secret=row.webhook_secret,
+        error_workflow_id=(
+            WorkflowId(row.error_workflow_id) if row.error_workflow_id is not None else None
+        ),
         # Rows written before the budget existed have no deadline.
         max_duration_seconds=_as_optional_float(graph.get("max_duration_seconds")),
     )
@@ -222,6 +225,7 @@ class SqlWorkflowRepository:
                             version=workflow.version,
                             description=workflow.description,
                             webhook_secret=workflow.webhook_secret,
+                            error_workflow_id=workflow.error_workflow_id,
                             graph=_serialize_workflow(workflow),
                         )
                     ),
@@ -251,6 +255,7 @@ class SqlWorkflowRepository:
                         version=workflow.version,
                         description=workflow.description,
                         webhook_secret=workflow.webhook_secret,
+                        error_workflow_id=workflow.error_workflow_id,
                         graph=_serialize_workflow(workflow),
                         created_at=datetime.now(UTC),
                     )
@@ -260,6 +265,7 @@ class SqlWorkflowRepository:
                 existing.version = workflow.version
                 existing.description = workflow.description
                 existing.webhook_secret = workflow.webhook_secret
+                existing.error_workflow_id = workflow.error_workflow_id
                 existing.graph = _serialize_workflow(workflow)
             await session.commit()
 

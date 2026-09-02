@@ -106,6 +106,21 @@ class NodeStatus(StrEnum):
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
 
+    WAITING = "waiting"
+    """The node suspended itself, pausing the run for an external decision.
+
+    Reached when a node returns ``NodeResult.suspend(...)`` (see
+    ``core.wait``). Unlike every other non-terminal status this one does not
+    resolve by the executor running more attempts: it resolves when a caller
+    posts a payload to ``POST /executions/{execution_id}/resume``, which the
+    executor delivers as this node's output, transitioning it straight to
+    ``SUCCEEDED`` -- or when ``POST /executions/{execution_id}/cancel`` is
+    called on the paused execution, transitioning it to ``CANCELLED`` instead,
+    since there is no active worker to ask for a cooperative cancel.
+    Deliberately not in :data:`TERMINAL_NODE_STATUSES` — the node has not
+    finished, it is waiting to be told how to.
+    """
+
     UNKNOWN = "unknown"
     """The attempt's outcome is not knowable.
 
@@ -172,7 +187,9 @@ TERMINAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
 )
 
 _NODE_TRANSITIONS: dict[NodeStatus, frozenset[NodeStatus]] = {
-    NodeStatus.PENDING: frozenset({NodeStatus.RUNNING, NodeStatus.SKIPPED, NodeStatus.CANCELLED}),
+    NodeStatus.PENDING: frozenset(
+        {NodeStatus.RUNNING, NodeStatus.SKIPPED, NodeStatus.CANCELLED, NodeStatus.WAITING}
+    ),
     NodeStatus.RUNNING: frozenset(
         {
             NodeStatus.SUCCEEDED,
@@ -180,8 +197,10 @@ _NODE_TRANSITIONS: dict[NodeStatus, frozenset[NodeStatus]] = {
             NodeStatus.TIMED_OUT,
             NodeStatus.CANCELLED,
             NodeStatus.UNKNOWN,
+            NodeStatus.WAITING,
         }
     ),
+    NodeStatus.WAITING: frozenset({NodeStatus.SUCCEEDED, NodeStatus.CANCELLED, NodeStatus.FAILED}),
 }
 
 _EXECUTION_TRANSITIONS: dict[ExecutionStatus, frozenset[ExecutionStatus]] = {
@@ -320,6 +339,67 @@ class NodeExecution:
         )
         return replace(self, status=status, attempts=(*self.attempts[:-1], finished))
 
+    def suspend(self, *, at: datetime | None = None) -> NodeExecution:
+        """Suspend the running attempt, pausing the run for a decision.
+
+        The attempt is left open (no ``finished_at``, no terminal attempt
+        status) because it has not concluded — it is waiting on
+        :meth:`resume_with_output` to conclude it. Only a ``RUNNING`` node can
+        suspend, mirroring :meth:`finish`.
+
+        Raises:
+            InvalidTransitionError: If the node is not currently ``RUNNING``.
+        """
+        if self.status is not NodeStatus.RUNNING:
+            raise InvalidTransitionError(f"cannot suspend node from status {self.status.value}")
+        current = self.attempts[-1]
+        waiting = replace(current, status=NodeStatus.WAITING)
+        return replace(self, status=NodeStatus.WAITING, attempts=(*self.attempts[:-1], waiting))
+
+    def resume_with_output(self, output: object, *, at: datetime | None = None) -> NodeExecution:
+        """Complete a waiting node with the payload supplied to resume it.
+
+        The executor, not the node, supplies ``output`` here: a resume posts a
+        decision to ``POST /executions/{execution_id}/resume``, and that
+        payload becomes this node's output as though the node itself had
+        returned it.
+
+        Raises:
+            InvalidTransitionError: If the node is not currently ``WAITING``.
+        """
+        if self.status is not NodeStatus.WAITING:
+            raise InvalidTransitionError(f"cannot resume node from status {self.status.value}")
+        current = self.attempts[-1]
+        finished = replace(
+            current, status=NodeStatus.SUCCEEDED, finished_at=at or datetime.now(UTC)
+        )
+        return replace(
+            self,
+            status=NodeStatus.SUCCEEDED,
+            attempts=(*self.attempts[:-1], finished),
+            output=output,
+        )
+
+    def fail_waiting(self, error: ExecutionError, *, at: datetime | None = None) -> NodeExecution:
+        """Fail a waiting node whose wait deadline passed with ``on_timeout: "fail"``.
+
+        Mirrors :meth:`resume_with_output`, but concludes the open attempt as
+        ``FAILED`` instead of delivering an external payload as success --
+        the timeout sweeper's answer to a decision that never arrived.
+
+        Raises:
+            InvalidTransitionError: If the node is not currently ``WAITING``.
+        """
+        if self.status is not NodeStatus.WAITING:
+            raise InvalidTransitionError(
+                f"cannot fail waiting node from status {self.status.value}"
+            )
+        current = self.attempts[-1]
+        finished = replace(
+            current, status=NodeStatus.FAILED, finished_at=at or datetime.now(UTC), error=error
+        )
+        return replace(self, status=NodeStatus.FAILED, attempts=(*self.attempts[:-1], finished))
+
     def skip(self) -> NodeExecution:
         """Mark a node that will not run (branch not taken, etc.).
 
@@ -394,6 +474,24 @@ class ExecutionState:
             cannot mutate execution history by aliasing nested config values.
         schedule_sequence: Durable high-water mark of emitted execution event
             ordering. A resumed executor starts after this value.
+        trigger: How the run that produced this snapshot was started
+            (``"manual"``, ``"cron"``, ``"webhook"``, ``"resume"``). Defaults
+            to ``"manual"`` for legacy snapshots that predate this field.
+        inputs: The run's payload -- what ``workflow.*`` expressions were
+            evaluated against. A resume keeps the *original* run's inputs
+            here; the payload posted to resume a waiting node is that node's
+            output, not the execution's inputs. Frozen like ``nodes`` and
+            ``loop_iterations``.
+        resume_deadline: UTC deadline past which a ``PAUSED`` execution's wait
+            is swept by :class:`~flowforge.application.wait_deadlines.WaitDeadlineSweeper`,
+            derived from the waiting ``core.wait`` node's ``timeout_seconds``
+            config. ``None`` means the wait never expires on its own. Set only
+            while pausing; cleared whenever the execution leaves ``PAUSED``.
+        resume_token: Single-use bearer credential minted when the execution
+            pauses, letting a caller without a platform login resume it via
+            ``X-FlowOS-Resume-Token`` instead of a JWT. Cleared whenever the
+            execution leaves ``PAUSED`` (resumed, timed out, or cancelled), so
+            a stale token never resumes anything.
     """
 
     execution_id: ExecutionId
@@ -407,6 +505,10 @@ class ExecutionState:
     workflow_version: int | None = None
     workflow_snapshot: Mapping[str, object] = field(default_factory=dict)
     schedule_sequence: int = 0
+    trigger: str = "manual"
+    inputs: Mapping[str, object] = field(default_factory=dict)
+    resume_deadline: datetime | None = None
+    resume_token: str | None = None
 
     def __post_init__(self) -> None:
         if self.workflow_version is not None and self.workflow_version < 1:
@@ -418,6 +520,7 @@ class ExecutionState:
                 raise ValueError(f"node key {node_id} does not match node.node_id {node.node_id}")
         object.__setattr__(self, "nodes", MappingProxyType(dict(self.nodes)))
         object.__setattr__(self, "loop_iterations", MappingProxyType(dict(self.loop_iterations)))
+        object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
         frozen_snapshot = _freeze_snapshot(self.workflow_snapshot)
         if not isinstance(frozen_snapshot, Mapping):  # pragma: no cover - field typing guards this
             raise ValueError("workflow_snapshot must be a mapping")
@@ -454,6 +557,25 @@ class ExecutionState:
         nodes = dict(self.nodes)
         nodes[node.node_id] = node
         return replace(self, nodes=nodes)
+
+    @property
+    def waiting_node_id(self) -> NodeId | None:
+        """Return the id of the node currently ``WAITING``, if any.
+
+        Derived from node status rather than stored separately, so it needs no
+        extra field to round-trip through a checkpoint or the executions
+        store: ``NodeStatus.WAITING`` already does, like every other status.
+
+        Only one ``core.wait`` node is supported at a pause point. Two nodes
+        suspending in the same batch is possible in principle but a resume
+        payload can only answer one decision, so this returns the first found
+        in (arbitrary) mapping order; workflows should not rely on more than
+        one concurrently waiting node.
+        """
+        for node_id, node in self.nodes.items():
+            if node.status is NodeStatus.WAITING:
+                return node_id
+        return None
 
     def with_loop_iteration(self, edge_id: EdgeId, iteration: int) -> ExecutionState:
         """Record the durable one-based completed iteration for a loop."""

@@ -20,6 +20,7 @@ dependencies = ["flowforge-sdk"]
 [project.entry-points."flowforge.nodes"]
 "flowos.demo.sum" = "flowos_demo_nodes.nodes:SumNode"
 "flowos.demo.uppercase" = "flowos_demo_nodes.nodes:UppercaseNode"
+"flowos.demo.wait" = "flowos_demo_nodes.nodes:WaitNode"
 
 [tool.uv.sources]
 flowforge-sdk = { workspace = true }

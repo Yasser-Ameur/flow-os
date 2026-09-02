@@ -194,6 +194,14 @@ class ExecutionStatus(StrEnum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"
+    SUSPENDED = "suspended"
+    """The node paused itself (``NodeResult.suspend()``) rather than finishing.
+
+    Mirrors :attr:`flowforge_sdk.NodeResult.suspended` across the wire: a
+    process-hosted node that suspends must be reported as suspended, not as a
+    completed result with empty outputs. ``ok`` is ``False`` for this status
+    -- a suspension is neither success nor failure -- so callers must check
+    for it explicitly before falling back to the ``ok`` check."""
 
 
 @dataclass(frozen=True, slots=True)

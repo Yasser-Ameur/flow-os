@@ -169,7 +169,7 @@ def rate_limited(*, limit: int, window_seconds: float) -> Callable[..., Awaitabl
         audit: AuditService = Depends(get_audit_service),
     ) -> None:
         key = _client_key(request)
-        if not limiter.allow(key, limit=limit, window_seconds=window_seconds):
+        if not await limiter.allow(key, limit=limit, window_seconds=window_seconds):
             await audit.record(
                 action=AuditAction.RATE_LIMITED,
                 resource_type="endpoint",

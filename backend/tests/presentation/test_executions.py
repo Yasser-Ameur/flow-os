@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+import pytest
+
+from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
 from flowforge.domain.execution import (
     ErrorKind,
     ExecutionError,
     ExecutionState,
     ExecutionStatus,
+    NodeExecution,
+    NodeStatus,
 )
+from flowforge.domain.identity import Role
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
+from flowforge.presentation.api.executions import RESUME_TOKEN_HEADER
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -42,6 +51,8 @@ def _state(
     error: ExecutionError | None = None,
     workflow_version: int | None = None,
     workflow_snapshot: dict[str, object] | None = None,
+    trigger: str = "manual",
+    inputs: dict[str, object] | None = None,
 ) -> ExecutionState:
     return ExecutionState(
         execution_id=ExecutionId(uuid4()),
@@ -52,6 +63,8 @@ def _state(
         error=error,
         workflow_version=workflow_version,
         workflow_snapshot=workflow_snapshot or {},
+        trigger=trigger,
+        inputs=inputs or {},
     )
 
 
@@ -126,6 +139,39 @@ async def test_get_execution_returns_snapshot(
     assert payload["workflow_snapshot"]["name"] == "historical"
     assert payload["error"]["kind"] == "runtime"
     assert payload["error"]["message"] == "boom"
+
+
+async def test_get_execution_shows_trigger_and_payload(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(trigger="cron", inputs={"order_id": "o-1"})
+    await executions.save(state)
+
+    response = await client.get(f"/executions/{state.execution_id}", headers=auth_headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["trigger"] == "cron"
+    assert payload["payload"] == {"order_id": "o-1"}
+
+
+async def test_get_execution_defaults_trigger_to_manual(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state()
+    await executions.save(state)
+
+    response = await client.get(f"/executions/{state.execution_id}", headers=auth_headers)
+
+    payload = response.json()
+    assert payload["trigger"] == "manual"
+    assert payload["payload"] == {}
 
 
 async def test_get_unknown_execution_returns_404(
@@ -215,6 +261,221 @@ async def test_cancel_execution_reports_a_worker_that_cannot_act(
     assert "worker" in response.json()["detail"]
 
 
+async def test_cancel_a_paused_execution_needs_no_worker(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A ``paused`` execution has no active executor to ask cooperatively, so
+    cancel is handled entirely here: compare-and-swap the row, mark the
+    checkpoint's waiting node cancelled, publish ``execution.cancelled``."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+    waiting_node = NodeExecution(NodeId("wait")).start(1).suspend()
+    checkpoint_state = ExecutionState(
+        execution_id=state.execution_id,
+        workflow_id=state.workflow_id,
+        status=ExecutionStatus.PAUSED,
+        started_at=state.started_at,
+        nodes={NodeId("wait"): waiting_node},
+    )
+    await app.state.checkpoints.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION, workflow_version=1, state=checkpoint_state
+        )
+    )
+
+    events: list[str] = []
+
+    async def record(event: object) -> None:
+        events.append(event.kind)  # type: ignore[attr-defined]
+
+    app.state.bus.subscribe(record)
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 202
+    cancelled = await executions.get(state.execution_id)
+    assert cancelled.status is ExecutionStatus.CANCELLED
+    assert "execution.cancelled" in events
+
+    checkpoint = await app.state.checkpoints.get(state.execution_id)
+    assert checkpoint.state.status is ExecutionStatus.CANCELLED
+    assert checkpoint.state.nodes[NodeId("wait")].status is NodeStatus.CANCELLED
+
+
+async def test_a_resume_racing_a_cancel_of_a_paused_execution_gets_409(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    cancel_response = await client.post(
+        f"/executions/{state.execution_id}/cancel", headers=auth_headers
+    )
+    assert cancel_response.status_code == 202
+
+    resume_response = await client.post(
+        f"/executions/{state.execution_id}/resume", headers=auth_headers
+    )
+
+    assert resume_response.status_code == 409
+    assert resume_response.json()["detail"]["code"] == "not_paused"
+
+
+async def test_resume_execution_submits_a_job(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    class RecordingScheduler:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def submit(self, **kwargs: object) -> str:
+            self.calls.append(kwargs)
+            return "job-1"
+
+    scheduler = RecordingScheduler()
+    app.state.scheduler = scheduler
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume",
+        json={"payload": {"decision": "approved"}},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body == {"execution_id": str(state.execution_id), "job_id": "job-1"}
+    assert scheduler.calls == [
+        {
+            "workflow_id": state.workflow_id,
+            "payload": {"decision": "approved"},
+            "trigger": "resume",
+            "resume_from": state.execution_id,
+        }
+    ]
+
+
+async def test_resume_execution_defaults_payload_to_empty(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    class RecordingScheduler:
+        async def submit(self, **kwargs: object) -> str:
+            return "job-1"
+
+    app.state.scheduler = RecordingScheduler()
+
+    response = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+
+    assert response.status_code == 202
+
+
+async def test_resume_unknown_execution_returns_404(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+
+    response = await client.post(f"/executions/{uuid4()}/resume", headers=auth_headers)
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ExecutionStatus.PENDING,
+        ExecutionStatus.RUNNING,
+        ExecutionStatus.SUCCEEDED,
+        ExecutionStatus.FAILED,
+        ExecutionStatus.CANCELLED,
+    ],
+)
+async def test_resume_rejects_a_non_paused_execution(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+    status: ExecutionStatus,
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=status)
+    await executions.save(state)
+
+    response = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "not_paused"
+
+
+async def test_second_resume_of_an_already_resumed_run_is_refused(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """The first resume's job runs and the execution is no longer paused, so a
+    second resume request finds it no longer paused and is refused."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    class RunsTheJobImmediately:
+        async def submit(self, **kwargs: object) -> str:
+            await executions.save(replace(state, status=ExecutionStatus.SUCCEEDED))
+            return "job-1"
+
+    app.state.scheduler = RunsTheJobImmediately()
+
+    first = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+    second = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+
+    assert first.status_code == 202
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "not_paused"
+
+
+async def test_concurrent_resumes_only_one_wins(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """Two ``POST .../resume`` calls before either job is claimed: exactly one
+    202. This is the fence for the double-execution bug -- the checkpoint a
+    resume applies its payload against does not change until a resume job
+    actually runs, so without a live compare-and-swap on the row both
+    requests would be accepted."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    first, second = await asyncio.gather(
+        client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers),
+        client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers),
+    )
+
+    statuses = sorted([first.status_code, second.status_code])
+    assert statuses == [202, 409], (
+        f"expected exactly one 202 and one 409, got {[first.status_code, second.status_code]}"
+    )
+    refused = second if first.status_code == 202 else first
+    assert refused.json()["detail"]["code"] == "not_paused"
+
+
 async def test_workflow_executions_lists_history(
     api: tuple[FastAPI, AsyncClient],
     auth_headers: dict[str, str],
@@ -260,3 +521,127 @@ async def test_executions_denied_without_any_role(api: tuple[FastAPI, AsyncClien
     response = await client.get("/executions", headers=headers)
 
     assert response.status_code == 403
+
+
+async def test_resume_with_valid_token_succeeds_without_a_bearer_token(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    """A caller without a platform login resumes with the header alone."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-valid")
+    await executions.save(state)
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume", headers={RESUME_TOKEN_HEADER: "tok-valid"}
+    )
+
+    assert response.status_code == 202
+
+
+async def test_resume_with_wrong_token_is_refused(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-correct")
+    await executions.save(state)
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume", headers={RESUME_TOKEN_HEADER: "wrong"}
+    )
+
+    assert response.status_code == 401
+    still_paused = await executions.get(state.execution_id)
+    assert still_paused.status is ExecutionStatus.PAUSED
+
+
+async def test_resume_with_no_credentials_at_all_is_refused(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-present")
+    await executions.save(state)
+
+    response = await client.post(f"/executions/{state.execution_id}/resume")
+
+    assert response.status_code == 401
+
+
+async def test_resume_token_is_single_use(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-once")
+    await executions.save(state)
+    headers = {RESUME_TOKEN_HEADER: "tok-once"}
+
+    first = await client.post(f"/executions/{state.execution_id}/resume", headers=headers)
+    assert first.status_code == 202
+
+    second = await client.post(f"/executions/{state.execution_id}/resume", headers=headers)
+    assert second.status_code == 401
+
+
+async def test_resume_token_is_refused_after_cancel(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-cancel")
+    await executions.save(state)
+
+    admin = app.state.auth
+    user = await admin.create_user(
+        email="op@example.com", password="s3cret-password", roles=[Role.ADMIN]
+    )
+    admin_headers = {"Authorization": f"Bearer {admin.issue_token(user_id=user.id)}"}
+    cancel = await client.post(f"/executions/{state.execution_id}/cancel", headers=admin_headers)
+    assert cancel.status_code == 202
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume",
+        headers={RESUME_TOKEN_HEADER: "tok-cancel"},
+    )
+    assert response.status_code == 401
+
+
+async def test_execution_read_shows_resume_token_only_while_paused(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    paused = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-visible")
+    await executions.save(paused)
+    succeeded = _state(status=ExecutionStatus.SUCCEEDED)
+    await executions.save(succeeded)
+
+    paused_read = (
+        await client.get(f"/executions/{paused.execution_id}", headers=auth_headers)
+    ).json()
+    assert paused_read["resume_token"] == "tok-visible"
+    assert paused_read["resume_url"] == (f"http://test/executions/{paused.execution_id}/resume")
+
+    succeeded_read = (
+        await client.get(f"/executions/{succeeded.execution_id}", headers=auth_headers)
+    ).json()
+    assert succeeded_read["resume_token"] is None
+    assert succeeded_read["resume_url"] is None
+
+
+async def test_execution_read_hides_resume_token_without_execute_permission(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    paused = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-secret")
+    await executions.save(paused)
+
+    auth = app.state.auth
+    viewer = await auth.create_user(
+        email="viewer@example.com", password="s3cret-password", roles=[Role.VIEWER]
+    )
+    viewer_headers = {"Authorization": f"Bearer {auth.issue_token(user_id=viewer.id)}"}
+
+    response = await client.get(f"/executions/{paused.execution_id}", headers=viewer_headers)
+
+    assert response.status_code == 200
+    assert response.json()["resume_token"] is None
+    assert response.json()["resume_url"] is None

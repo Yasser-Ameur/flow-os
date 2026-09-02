@@ -12,12 +12,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from copy import deepcopy
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
-from flowforge.application.events import StoredEventRecords
+from flowforge.application.events import StoredEventRecords, safe_debug_value
 from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionState, ExecutionStatus
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.infrastructure.db import ensure_utc
@@ -25,8 +26,17 @@ from flowforge.infrastructure.models import ExecutionEventHistoryRow, ExecutionR
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from uuid import UUID
 
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+#: Statuses eligible for retention pruning; in-flight executions are never
+#: deleted regardless of age or count.
+_PRUNABLE_STATUSES = (
+    ExecutionStatus.SUCCEEDED.value,
+    ExecutionStatus.FAILED.value,
+    ExecutionStatus.CANCELLED.value,
+)
 
 
 def _serialize_error(error: ExecutionError | None) -> dict[str, object] | None:
@@ -62,6 +72,14 @@ def _deserialize_state(row: ExecutionRow) -> ExecutionState:
         started_at=ensure_utc(row.started_at),
         finished_at=ensure_utc(row.finished_at) if row.finished_at is not None else None,
         error=_deserialize_error(row.error),
+        # A row written before these columns existed reads back as the
+        # documented default for each: "manual" trigger, no inputs.
+        trigger=row.trigger if row.trigger is not None else "manual",
+        inputs=row.inputs or {},
+        resume_deadline=(
+            ensure_utc(row.resume_deadline) if row.resume_deadline is not None else None
+        ),
+        resume_token=row.resume_token,
     )
 
 
@@ -77,6 +95,19 @@ def _json_safe(value: object) -> object:
 
 def _snapshot_json(state: ExecutionState) -> dict[str, object]:
     return {str(key): _json_safe(value) for key, value in state.workflow_snapshot.items()}
+
+
+def _inputs_json(state: ExecutionState) -> dict[str, object]:
+    """Return the run's inputs, redacted and bounded like a node output.
+
+    The same observability boundary applies here as to node outputs in event
+    history (``event_to_record`` in ``application/events.py``): this column
+    is read back through the executions API for humans to look at, so a
+    credential accidentally passed in the run payload must not round-trip in
+    the clear.
+    """
+    redacted = safe_debug_value(dict(state.inputs))
+    return cast("dict[str, object]", redacted) if isinstance(redacted, dict) else {}
 
 
 class SqlExecutionRepository:
@@ -124,6 +155,10 @@ class SqlExecutionRepository:
                     started_at=state.started_at,
                     finished_at=state.finished_at,
                     error=_serialize_error(state.error),
+                    trigger=state.trigger,
+                    inputs=_inputs_json(state) or None,
+                    resume_deadline=state.resume_deadline,
+                    resume_token=state.resume_token,
                 )
             )
             try:
@@ -159,11 +194,27 @@ class SqlExecutionRepository:
                 "started_at": state.started_at,
                 "finished_at": state.finished_at,
                 "error": _serialize_error(state.error),
+                # Unlike inputs, the trigger names *this* run of the
+                # execution -- a resume overwrites it to "resume" even though
+                # the row already exists, so it is last-write-wins like status.
+                "trigger": state.trigger,
+                # Last-write-wins, like status: set on the state that just
+                # paused, absent (``None``) on every other state a save ever
+                # writes, which is exactly how a wait's deadline and token
+                # are meant to disappear the moment the run leaves PAUSED.
+                "resume_deadline": state.resume_deadline,
+                "resume_token": state.resume_token,
             }
             if row.workflow_version is None:
                 values["workflow_version"] = state.workflow_version
             if row.workflow_snapshot is None and snapshot:
                 values["workflow_snapshot"] = snapshot
+            inputs = _inputs_json(state)
+            if row.inputs is None and inputs:
+                # First-write-wins, like workflow_version/snapshot: the
+                # inputs are the *original* run's payload, and a resume's own
+                # payload (the waiting node's answer) must never overwrite it.
+                values["inputs"] = inputs
             # The status is last-write-wins between duplicate runs, and
             # documented as such. The ordering mark is not this store's to
             # decide: the comparison above was made against a row that may
@@ -206,6 +257,103 @@ class SqlExecutionRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(query)).scalars()
             return tuple(_deserialize_state(row) for row in rows)
+
+    async def list_expired_waits(self, now: datetime) -> Sequence[ExecutionState]:
+        """Return ``PAUSED`` rows whose ``resume_deadline`` is at or before ``now``."""
+        query = select(ExecutionRow).where(
+            ExecutionRow.status == ExecutionStatus.PAUSED.value,
+            ExecutionRow.resume_deadline.is_not(None),
+            ExecutionRow.resume_deadline <= now,
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(query)).scalars()
+            return tuple(_deserialize_state(row) for row in rows)
+
+    async def transition(
+        self, execution_id: ExecutionId, *, expected: ExecutionStatus, to: ExecutionStatus
+    ) -> bool:
+        """Compare-and-swap the stored status via a single predicated UPDATE.
+
+        ``rowcount`` is the whole mechanism: the UPDATE either matches one row
+        (this call performed the transition) or zero (the row is missing or
+        its status was not ``expected``), and the database, not a prior
+        SELECT, is what decides which. Two concurrent callers racing the same
+        ``expected`` therefore cannot both succeed.
+
+        This is also where ``resume_deadline`` and ``resume_token`` are
+        cleared: every caller of this method (the resume route, the cancel
+        route, the wait-deadline sweeper) is moving a row *off* ``PAUSED``,
+        and a stale token or deadline must not survive that move -- a token
+        already used to resume, or one for a run that was cancelled, must
+        refuse the next presenter rather than accept it.
+        """
+        finished_at = datetime.now(UTC) if to is ExecutionStatus.CANCELLED else None
+        values: dict[str, object] = {
+            "status": to.value,
+            "resume_deadline": None,
+            "resume_token": None,
+        }
+        if finished_at is not None:
+            values["finished_at"] = finished_at
+        async with self._session_factory() as session:
+            result = await session.execute(
+                update(ExecutionRow)
+                .where(
+                    ExecutionRow.execution_id == execution_id,
+                    ExecutionRow.status == expected.value,
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+            rowcount = cast("int", getattr(result, "rowcount", 0))
+            return rowcount > 0
+
+    async def prune(self, *, before: datetime | None, keep_latest: int | None) -> int:
+        """Delete terminal executions past ``before`` or ``keep_latest``.
+
+        Both passes only ever consider ``_PRUNABLE_STATUSES``; an in-flight
+        execution's id never enters ``ids``. Deleting an execution's event
+        history alongside its row, in the same transaction, is what keeps
+        history from outliving the execution it replays.
+        """
+        async with self._session_factory() as session:
+            ids: set[UUID] = set()
+            if before is not None:
+                aged = (
+                    await session.execute(
+                        select(ExecutionRow.execution_id).where(
+                            ExecutionRow.status.in_(_PRUNABLE_STATUSES),
+                            ExecutionRow.started_at < before,
+                        )
+                    )
+                ).scalars()
+                ids.update(aged)
+            if keep_latest is not None:
+                # The "keep the newest N" slice is done by the database via
+                # OFFSET rather than by pulling every prunable id into memory
+                # and slicing a Python list -- a deployment with hundreds of
+                # thousands of terminal executions would otherwise load every
+                # one of their ids just to prune a few.
+                excess = (
+                    await session.execute(
+                        select(ExecutionRow.execution_id)
+                        .where(ExecutionRow.status.in_(_PRUNABLE_STATUSES))
+                        .order_by(ExecutionRow.started_at.desc(), ExecutionRow.execution_id.desc())
+                        .offset(keep_latest)
+                    )
+                ).scalars()
+                ids.update(excess)
+            if not ids:
+                return 0
+            await session.execute(
+                delete(ExecutionEventHistoryRow).where(
+                    ExecutionEventHistoryRow.execution_id.in_(ids)
+                )
+            )
+            await session.execute(delete(ExecutionRow).where(ExecutionRow.execution_id.in_(ids)))
+            await session.commit()
+            return len(ids)
 
     async def append_event_record(
         self,

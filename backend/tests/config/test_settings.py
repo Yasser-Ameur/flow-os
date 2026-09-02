@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 
 from flowforge.config import ENV_DEVELOPMENT, Settings
 
@@ -35,6 +36,71 @@ def test_from_env_reads_environment(monkeypatch: object) -> None:
     assert settings.otel_endpoint == "http://collector:4318/v1/traces"
     assert settings.otel_service_name == "flowos-test"
     assert settings.plugin_directories == ("/plugins/a", "/plugins/b")
+
+
+def test_start_worker_defaults_true(monkeypatch: object) -> None:
+    monkeypatch.delenv("FLOWOS_START_WORKER", raising=False)
+    monkeypatch.delenv("FLOWFORGE_START_WORKER", raising=False)
+
+    assert Settings.from_env().start_worker is True
+
+
+def test_start_worker_false_disables_the_in_process_worker(monkeypatch: object) -> None:
+    monkeypatch.setenv("FLOWOS_START_WORKER", "false")
+
+    assert Settings.from_env().start_worker is False
+
+
+def test_start_worker_accepts_common_falsy_and_truthy_spellings(monkeypatch: object) -> None:
+    for value in ("0", "no", "off", "False", "FALSE"):
+        monkeypatch.setenv("FLOWOS_START_WORKER", value)
+        assert Settings.from_env().start_worker is False
+
+    for value in ("1", "yes", "on", "True", "true"):
+        monkeypatch.setenv("FLOWOS_START_WORKER", value)
+        assert Settings.from_env().start_worker is True
+
+
+def test_execution_retention_defaults(monkeypatch: object) -> None:
+    monkeypatch.delenv("FLOWOS_EXECUTION_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("FLOWOS_EXECUTION_RETENTION_MAX", raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.execution_retention_days == 30
+    assert settings.execution_retention_max == 10000
+    assert settings.execution_retention_max_age == timedelta(days=30)
+    assert settings.execution_retention_max_count == 10000
+
+
+def test_execution_retention_reads_environment(monkeypatch: object) -> None:
+    monkeypatch.setenv("FLOWOS_EXECUTION_RETENTION_DAYS", "7")
+    monkeypatch.setenv("FLOWOS_EXECUTION_RETENTION_MAX", "500")
+
+    settings = Settings.from_env()
+
+    assert settings.execution_retention_days == 7
+    assert settings.execution_retention_max == 500
+    assert settings.execution_retention_max_age == timedelta(days=7)
+    assert settings.execution_retention_max_count == 500
+
+
+def test_execution_retention_zero_disables_each_bound(monkeypatch: object) -> None:
+    monkeypatch.setenv("FLOWOS_EXECUTION_RETENTION_DAYS", "0")
+    monkeypatch.setenv("FLOWOS_EXECUTION_RETENTION_MAX", "0")
+
+    settings = Settings.from_env()
+
+    assert settings.execution_retention_max_age is None
+    assert settings.execution_retention_max_count is None
+
+
+def test_execution_retention_falls_back_to_default_on_garbage(monkeypatch: object) -> None:
+    monkeypatch.setenv("FLOWOS_EXECUTION_RETENTION_DAYS", "not-a-number")
+
+    settings = Settings.from_env()
+
+    assert settings.execution_retention_days == 30
 
 
 def test_from_env_falls_back_to_legacy_names(monkeypatch: object) -> None:

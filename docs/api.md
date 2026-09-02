@@ -77,7 +77,8 @@ A workflow definition:
     { "id": "e5", "source": "n4", "target": "n6", "condition": "output.result == false" },
     { "id": "e6", "source": "n1", "target": "n5", "data_key": "amount" }
   ],
-  "webhook_secret": "optional-shared-secret"
+  "webhook_secret": "optional-shared-secret",
+  "error_workflow_id": "optional-uuid-of-another-workflow"
 }
 ```
 
@@ -87,6 +88,13 @@ field to the target. Validation failures answer `422` with a structured detail
 list (`severity`, `code`, `message`, `node_id`, `edge_id`). The response never
 contains `webhook_secret`; it reports `webhook_enabled` instead.
 
+`error_workflow_id` names a workflow to start automatically whenever a run of
+*this* workflow fails (see [error workflows](engine.md#error-workflows)). It
+must reference an existing workflow and must not be the workflow's own id;
+either violation answers `422`. Omitting it on `PUT` clears it, the same null
+semantics as every other optional field on the replacement payload — the
+caller must resend the current value to keep it.
+
 ## Executions
 
 | Method | Path                      | Permission      | Notes |
@@ -94,6 +102,7 @@ contains `webhook_secret`; it reports `webhook_enabled` instead.
 | GET    | `/executions`             | `execution.read`| List, newest first; optional `?workflow_id=` filter |
 | GET    | `/executions/{execution_id}` | `execution.read` | Latest snapshot |
 | POST   | `/executions/{execution_id}/cancel` | `workflow.execute` | Ask the owning worker to stop the run (202) |
+| POST   | `/executions/{execution_id}/resume` | `workflow.execute` | Resume a `paused` run with a decision payload (202) |
 
 A snapshot:
 
@@ -104,13 +113,24 @@ A snapshot:
   "status": "succeeded",
   "started_at": "2026-01-01T00:00:00Z",
   "finished_at": "2026-01-01T00:00:05Z",
-  "error": null
+  "error": null,
+  "resume_token": null,
+  "resume_url": null
 }
 ```
 
 `status` is one of `pending | running | paused | succeeded | failed |
 cancelled`. `error` is `{ "kind", "message", "node_id", "attempt" }` where
 `kind` is `configuration | timeout | retry_exhausted | runtime | cancelled`.
+
+`resume_token` and `resume_url` are populated only while `status` is `paused`
+*and* the caller holds `workflow.execute` — a read-only `execution.read`
+viewer never sees the token. `resume_token` is the single-use bearer
+credential a caller without a platform login presents to
+`POST /executions/{execution_id}/resume` (see below); `resume_url` is that
+same route's absolute URL for convenience. Both go back to `null` the moment
+the run leaves `paused` — resumed, timed out, or cancelled — so a captured
+token cannot be replayed.
 
 ### Cancelling a run
 
@@ -126,6 +146,43 @@ Cancellation is cooperative and reaches a run through the worker executing it,
 and is not durable: nothing records "cancel requested" for a job that is
 waiting or whose worker has died. See
 [failure semantics §9](failure-semantics.md).
+
+### Resuming a paused run
+
+A `core.wait` node pauses a run — see [the engine guide](engine.md#pause-and-resume).
+`POST /executions/{execution_id}/resume` with body `{ "payload": { ... } }`
+(defaults to `{}`) delivers `payload` as that node's output and continues the
+run. Response:
+
+```json
+{ "execution_id": "...", "job_id": "..." }
+```
+
+`404` means no such execution. `409` (`{ "code": "not_paused", "message":
+"..." }`) means the execution's stored status is not `paused` right now —
+still running, already finished, or already resumed. A second resume of an
+already-resumed run gets the same `409`; see
+[failure semantics: pause and resume](failure-semantics.md#pause-and-resume)
+for the exact race this check does and does not close.
+
+**Resuming without a platform login.** The route accepts either the usual
+`Authorization: Bearer` JWT (`workflow.execute`, same as above) or, with no
+`Authorization` header at all, the header `X-FlowOS-Resume-Token` carrying
+the execution's `resume_token` (see the snapshot fields above). This lets an
+operator who approves or rejects a wait — an email link, a Slack button —
+resume the run without ever holding platform credentials, mirroring n8n's
+Wait node. A wrong or missing token on this path is `401`; the path is rate
+limited by client IP with the same budget as `POST /webhooks/{workflow_id}`.
+The token is single-use: it is cleared the moment the row leaves `paused`, so
+a second presentation of the same token — resumed, timed out, or cancelled —
+also gets `401`.
+
+**Wait deadlines.** `core.wait`'s `timeout_seconds` config (default `null`,
+unlimited) bounds how long a pause may sit unanswered; see
+[the engine guide](engine.md#pause-and-resume) for `on_timeout`'s two
+policies and [failure semantics](failure-semantics.md#pause-and-resume) for
+what a timeout resume looks like on the wire (a `job.failed` or
+`job.succeeded` event with `trigger: "timeout"`, same as any other resume).
 
 ## Runs
 
@@ -143,6 +200,51 @@ id>"`. The original run's payload is restored from the checkpoint, so any
 ```json
 { "job_id": "…", "workflow_id": "…", "execution_id": "…", "status": "queued" }
 ```
+
+## Schedules
+
+| Method | Path                                   | Permission        | Notes |
+| ------ | --------------------------------------- | ----------------- | ----- |
+| GET    | `/workflows/{workflow_id}/schedules`    | `workflow.read`   | List schedules attached to a workflow |
+| POST   | `/workflows/{workflow_id}/schedules`    | `workflow.write`  | Attach a new cron schedule (201) |
+| GET    | `/schedules/{schedule_id}`              | `workflow.read`   | Fetch one schedule |
+| PUT    | `/schedules/{schedule_id}`              | `workflow.write`  | Replace a schedule's definition |
+| DELETE | `/schedules/{schedule_id}`              | `workflow.write`  | (204) |
+
+A schedule attaches a cron expression to a workflow so runs start on their own:
+a background dispatcher polls for schedules whose `next_run_at` has passed and
+submits a job for each, with `trigger` set to `"cron"`. Body:
+
+```json
+{ "cron": "*/5 * * * *", "timezone": "UTC", "enabled": true, "payload": {} }
+```
+
+`timezone` is an IANA zone name (default `UTC`); the cron fields are evaluated
+in that zone, including across daylight-saving transitions. `payload` is
+merged into every job this schedule submits, together with `schedule_id` and
+`scheduled_for` (the ISO timestamp of the occurrence that fired). An invalid
+cron expression or timezone answers `422` with the parse error as the message.
+
+Response (`ScheduleRead`) adds `id`, `workflow_id`, `next_run_at`,
+`last_run_at`, `last_error`, `last_failure_at`, `created_at`, and `updated_at`
+to the request body's fields. `next_run_at` is recomputed whenever a schedule
+is created or updated while `enabled`, and cleared to `null` when disabled.
+Missed-fire policy: a schedule that falls due fires once per dispatcher poll
+no matter how many occurrences were missed while nothing was polling it — a
+dispatcher that was down for an hour fires the schedule once on its next
+poll, not once per missed occurrence. Several dispatcher replicas can poll
+the same store concurrently; each due schedule is claimed by exactly one of
+them.
+
+If a fire's job submission fails (a misconfigured workflow, a queue outage),
+the schedule's own `next_run_at` has already advanced by the time the failure
+happens, so the failure is recorded on the schedule rather than only logged:
+`last_error` holds the failure message (truncated to 500 characters, and
+built only from the exception, never from the schedule's payload, so a
+credential in the payload cannot leak into it) and `last_failure_at` records
+when. The next fire that submits successfully clears `last_error`, but
+`last_failure_at` is left in place as the schedule's history of ever having
+failed.
 
 ## Webhooks
 
@@ -173,9 +275,33 @@ manual runs.
 { "name": "stripe", "credential_type": "api_key", "payload": { "key": "sk_live_…" } }
 ```
 
-`credential_type` is one of `api_key | bearer | basic`. Every response returns
-the payload **masked** (values replaced with `***`); plaintext is accepted only
-on create.
+`credential_type` is one of `api_key | bearer | basic | oauth2_client_credentials`.
+Every response returns the payload **masked** (values replaced with `***`);
+plaintext is accepted only on create.
+
+`oauth2_client_credentials` implements the RFC 6749 client-credentials grant
+only — the authorization-code grant (browser redirect) is out of scope, since
+FlowOS has no callback endpoint for it. Its payload:
+
+```json
+{
+  "name": "stripe-oauth",
+  "credential_type": "oauth2_client_credentials",
+  "payload": {
+    "token_url": "https://auth.example.com/token",
+    "client_id": "id123",
+    "client_secret": "sh#-secret",
+    "scope": "read write",
+    "audience": "https://api.example.com"
+  }
+}
+```
+
+`token_url`, `client_id`, and `client_secret` are required; `scope` (space
+separated) and `audience` are optional. `token_url` must be `http` or `https`
+and passes the same SSRF guard as `core.http.request`. At resolution time the
+node receives the stored payload minus `client_secret`, plus `access_token`
+and `token_type` obtained by exchanging the client id/secret for a token.
 
 ## Node registry
 

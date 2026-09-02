@@ -59,7 +59,12 @@ def test_credential_is_frozen() -> None:
 
 
 def test_credential_type_values() -> None:
-    assert [member.value for member in CredentialType] == ["api_key", "bearer", "basic"]
+    assert [member.value for member in CredentialType] == [
+        "api_key",
+        "bearer",
+        "basic",
+        "oauth2_client_credentials",
+    ]
 
 
 def test_mask_preserves_keys_and_hides_values() -> None:

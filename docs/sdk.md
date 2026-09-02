@@ -69,15 +69,19 @@ declared credential requirements receive an empty `credentials` mapping.
 
 ### `NodeResult`
 
-The outcome of a single run. Either a success with outputs or a failure with an
-error message:
+The outcome of a single run: a success with outputs, a failure with an error
+message, or a suspension that pauses the run until a caller resumes it:
 
 ```python
 NodeResult.success({"total": 42})
 NodeResult.failure("upstream service unreachable")
+NodeResult.suspend(reason="waiting for manager approval")
 ```
 
-`NodeResult.succeeded` is `True` when there is no error.
+`NodeResult.succeeded` is `True` when there is no error — unrelated to
+`suspended`, which is `True` only for a result built with `suspend()`. A
+suspended result carries no `outputs` and no `error`; see `core.wait` below
+and [the engine guide](engine.md#pause-and-resume) for what happens to the run.
 
 ## Writing a node
 
@@ -171,6 +175,7 @@ reference implementations for plugin authors.
 | `core.template`     | Renders a string with `$name` / `$path.to.value` substitutions against merged inputs + payload.     |
 | `core.condition`    | Evaluates an expression with the same engine as conditional edges; emits `result` (bool) and `value`. |
 | `core.fail`         | Always fails with a configured `message`.                                                          |
+| `core.wait`         | Pauses the run until a caller posts a decision to `POST /executions/{id}/resume`.                  |
 
 ### Input conventions
 

@@ -65,6 +65,13 @@ class SumNode(BaseNode):
         return NodeResult.success({"sum": sum(context.inputs.get("values", []))})
 
 
+class WaitPluginNode(BaseNode):
+    manifest = NodeManifest(node_type="acme.wait", display_name="Wait")
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.suspend(reason="needs a decision")
+
+
 class FailNode(BaseNode):
     manifest = NodeManifest(node_type="acme.fail", display_name="Fail")
 
@@ -221,6 +228,22 @@ async def test_execute_runs_node_and_returns_sync_result() -> None:
     assert executed.ok
     assert executed.sync
     assert executed.outputs == {"sum": 6}
+
+
+async def test_execute_translates_a_suspended_result() -> None:
+    """A process-hosted node calling ``NodeResult.suspend()`` must be reported
+    as suspended, never as a completed result with empty outputs."""
+    from flowforge_contracts.protocol import ExecutionStatus
+
+    result = await _handler(WaitPluginNode()).handle(
+        RpcMethod.EXECUTE.value, _execute_params("acme.wait")
+    )
+    executed = ExecuteResult.from_mapping(result)
+
+    assert executed.status is ExecutionStatus.SUSPENDED
+    assert not executed.ok
+    assert executed.outputs == {}
+    assert executed.extra.get("reason") == "needs a decision"
 
 
 async def test_execute_preserves_client_execution_id() -> None:

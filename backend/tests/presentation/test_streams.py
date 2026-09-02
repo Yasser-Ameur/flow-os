@@ -12,10 +12,12 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from flowforge.application.events import (
+    KIND_EXECUTION_PAUSED,
     KIND_EXECUTION_SUCCEEDED,
     KIND_LOOP_ITERATION_COMPLETED,
     KIND_NODE_STARTED,
     KIND_NODE_SUCCEEDED,
+    KIND_NODE_WAITING,
     KIND_ROUTE_EVALUATED,
     EventBus,
     ExecutionEvent,
@@ -227,6 +229,48 @@ def test_stream_relays_live_events_and_closes_on_terminal() -> None:
         assert node_frame["type"] == "event"
         assert node_frame["event"]["kind"] == "node.started"
         assert node_frame["event"]["node_id"] == "a"
+
+        asyncio.run(bus.publish(_event(state, KIND_EXECUTION_SUCCEEDED)))
+        terminal_frame = ws.receive_json()
+        assert terminal_frame["event"]["kind"] == "execution.succeeded"
+
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
+def test_stream_stays_open_across_a_pause_and_closes_on_the_eventual_terminal_status() -> None:
+    """``paused`` is not terminal: a core.wait pause must not close the stream.
+
+    A client watching a run that pauses keeps receiving frames -- node.waiting,
+    execution.paused -- and the connection only closes once the resumed run
+    reaches a real terminal status.
+    """
+    app = _app()
+    state = _state(status=ExecutionStatus.RUNNING)
+    asyncio.run(app.state.executions.save(state))
+    bus = app.state.bus
+    token = _token(app, roles=[Role.ADMIN])
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            f"/ws/executions/{state.execution_id}", headers=_auth_headers(token)
+        ) as ws,
+    ):
+        ws.receive_json()
+
+        asyncio.run(bus.publish(_event(state, KIND_NODE_WAITING, node_id="wait")))
+        waiting_frame = ws.receive_json()
+        assert waiting_frame["event"]["kind"] == "node.waiting"
+
+        asyncio.run(bus.publish(_event(state, KIND_EXECUTION_PAUSED)))
+        paused_frame = ws.receive_json()
+        assert paused_frame["event"]["kind"] == "execution.paused"
+
+        # Still open: another live event is delivered rather than a disconnect.
+        asyncio.run(bus.publish(_event(state, KIND_NODE_STARTED, node_id="after")))
+        resumed_frame = ws.receive_json()
+        assert resumed_frame["event"]["kind"] == "node.started"
 
         asyncio.run(bus.publish(_event(state, KIND_EXECUTION_SUCCEEDED)))
         terminal_frame = ws.receive_json()

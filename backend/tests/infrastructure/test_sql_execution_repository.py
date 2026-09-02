@@ -8,6 +8,7 @@ read because SQLite drops timezone information.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -19,6 +20,7 @@ from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionState
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.infrastructure.jobs import MemoryJobQueue
+from flowforge.infrastructure.models import ExecutionRow
 from flowforge.infrastructure.persistence import SqlExecutionRepository
 from flowforge.infrastructure.persistence.workflows import SqlWorkflowRepository
 from flowforge_sdk import NodeContext, NodeResult
@@ -58,6 +60,8 @@ def _state(
     workflow_version: int | None = None,
     workflow_snapshot: dict[str, object] | None = None,
     schedule_sequence: int = 0,
+    trigger: str = "manual",
+    inputs: dict[str, object] | None = None,
 ) -> ExecutionState:
     return ExecutionState(
         execution_id=execution_id or ExecutionId(uuid4()),
@@ -69,6 +73,8 @@ def _state(
         workflow_version=workflow_version,
         workflow_snapshot=workflow_snapshot or {},
         schedule_sequence=schedule_sequence,
+        trigger=trigger,
+        inputs=inputs or {},
     )
 
 
@@ -127,6 +133,139 @@ async def test_execution_get_missing_raises_key_error(
 
     with pytest.raises(KeyError):
         await repo.get(ExecutionId(uuid4()))
+
+
+async def test_execution_trigger_and_inputs_round_trip(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(trigger="cron", inputs={"order_id": "o-1"})
+
+    await repo.save(state)
+
+    restored = await repo.get(state.execution_id)
+    assert restored.trigger == "cron"
+    assert restored.inputs == {"order_id": "o-1"}
+
+
+async def test_execution_inputs_are_immutable_once_recorded(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A resume's own payload must not replace the run's original inputs."""
+    repo = SqlExecutionRepository(session_factory)
+    first = _state(status=ExecutionStatus.PAUSED, trigger="webhook", inputs={"customer": "acme"})
+    resumed = _state(
+        execution_id=first.execution_id,
+        workflow_id=first.workflow_id,
+        status=ExecutionStatus.SUCCEEDED,
+        trigger="resume",
+        inputs={"decision": "approved"},
+    )
+
+    await repo.save(first)
+    await repo.save(resumed)
+
+    restored = await repo.get(first.execution_id)
+    assert restored.trigger == "resume"
+    assert restored.inputs == {"customer": "acme"}
+
+
+async def test_execution_inputs_are_redacted_before_storage(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(inputs={"api_key": "sk-super-secret", "amount": 5})
+
+    await repo.save(state)
+
+    restored = await repo.get(state.execution_id)
+    assert restored.inputs["api_key"] == "[REDACTED]"
+    assert restored.inputs["amount"] == 5
+
+
+async def test_execution_row_predating_the_columns_reads_back_as_manual_and_empty(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A row written before ``trigger``/``inputs`` existed is not corrupt data."""
+    execution_id = ExecutionId(uuid4())
+    async with session_factory() as session:
+        session.add(
+            ExecutionRow(
+                execution_id=execution_id,
+                workflow_id=WorkflowId(uuid4()),
+                status=ExecutionStatus.SUCCEEDED.value,
+                started_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+
+    repo = SqlExecutionRepository(session_factory)
+    restored = await repo.get(execution_id)
+
+    assert restored.trigger == "manual"
+    assert restored.inputs == {}
+
+
+async def test_execution_transition_succeeds_on_a_matching_status(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    assert await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+    )
+    assert (await repo.get(state.execution_id)).status is ExecutionStatus.PENDING
+
+
+async def test_execution_transition_fails_on_a_mismatched_status(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.RUNNING)
+    await repo.save(state)
+
+    assert not await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+    )
+    assert (await repo.get(state.execution_id)).status is ExecutionStatus.RUNNING
+
+
+async def test_execution_transition_only_one_of_two_racers_wins(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The exact race two concurrent resume requests run against the row: a
+    single ``UPDATE ... WHERE status = :expected`` admits only one writer."""
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    results = await asyncio.gather(
+        repo.transition(
+            state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+        ),
+        repo.transition(
+            state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.PENDING
+        ),
+    )
+
+    assert sorted(results) == [False, True]
+
+
+async def test_execution_transition_to_cancelled_sets_finished_at(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    state = _state(status=ExecutionStatus.PAUSED)
+    await repo.save(state)
+
+    assert await repo.transition(
+        state.execution_id, expected=ExecutionStatus.PAUSED, to=ExecutionStatus.CANCELLED
+    )
+    cancelled = await repo.get(state.execution_id)
+    assert cancelled.status is ExecutionStatus.CANCELLED
+    assert cancelled.finished_at is not None
 
 
 async def test_execution_save_replaces_snapshot(
@@ -235,3 +374,76 @@ async def test_execution_event_records_survive_repository_restart_and_remain_bou
 
     assert history.records == tuple(records[1:])
     assert history.dropped == 1
+
+
+async def test_prune_deletes_terminal_executions_past_before(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    old = _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(days=40))
+    recent = _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(days=1))
+    await repo.save(old)
+    await repo.save(recent)
+
+    deleted = await repo.prune(before=base - timedelta(days=30), keep_latest=None)
+
+    assert deleted == 1
+    remaining = {state.execution_id for state in await repo.list()}
+    assert remaining == {recent.execution_id}
+
+
+async def test_prune_keeps_only_keep_latest_newest_terminal_executions(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    states = [
+        _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(hours=i))
+        for i in range(5)
+    ]
+    for state in states:
+        await repo.save(state)
+
+    deleted = await repo.prune(before=None, keep_latest=2)
+
+    assert deleted == 3
+    remaining = {state.execution_id for state in await repo.list()}
+    assert remaining == {states[0].execution_id, states[1].execution_id}
+
+
+async def test_prune_never_deletes_in_flight_executions(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    running = _state(status=ExecutionStatus.RUNNING, started_at=base - timedelta(days=100))
+    paused = _state(status=ExecutionStatus.PAUSED, started_at=base - timedelta(days=100))
+    await repo.save(running)
+    await repo.save(paused)
+
+    deleted = await repo.prune(before=base, keep_latest=0)
+
+    assert deleted == 0
+    remaining = {state.execution_id for state in await repo.list()}
+    assert remaining == {running.execution_id, paused.execution_id}
+
+
+async def test_prune_cascades_event_history(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlExecutionRepository(session_factory)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    state = _state(status=ExecutionStatus.SUCCEEDED, started_at=base - timedelta(days=40))
+    await repo.save(state)
+    await repo.append_event_record(
+        state.execution_id, {"event_id": str(uuid4()), "kind": "execution.succeeded"}, limit=10
+    )
+
+    deleted = await repo.prune(before=base - timedelta(days=30), keep_latest=None)
+
+    assert deleted == 1
+    with pytest.raises(KeyError):
+        await repo.get(state.execution_id)
+    history = await repo.load_event_records(state.execution_id)
+    assert history.records == ()

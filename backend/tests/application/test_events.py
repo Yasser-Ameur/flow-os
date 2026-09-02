@@ -107,15 +107,20 @@ async def test_unsubscribe_missing_raises() -> None:
         bus.unsubscribe(handler, kind=KIND_EXECUTION_STARTED)
 
 
-async def test_failing_handler_propagates() -> None:
+async def test_failing_handler_is_isolated_and_does_not_propagate() -> None:
+    """A subscriber's own failure must never escape ``publish``.
+
+    Handlers are isolated from each other and from the publisher (the
+    executor, most critically) -- see ``test_publish_isolates_a_raising_subscriber_from_the_rest``
+    below for the case where a second handler must still run.
+    """
     bus = EventBus()
 
     async def boom(event: ExecutionEvent) -> None:
         raise RuntimeError("handler failed")
 
     bus.subscribe(boom)
-    with pytest.raises(RuntimeError, match="handler failed"):
-        await bus.publish(_event())
+    await bus.publish(_event())  # must not raise
 
 
 def test_event_defaults() -> None:
@@ -256,3 +261,39 @@ async def test_durable_store_replays_across_bus_restart_with_drop_metadata() -> 
     assert [event.event_id for event in replay.events] == [second.event_id, third.event_id]
     assert replay.retained == 2
     assert replay.dropped == 1
+
+
+async def test_publish_isolates_a_raising_subscriber_from_the_rest(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A subscriber's own failure must not stop other subscribers or `publish`."""
+    bus = EventBus()
+    called: list[str] = []
+
+    async def failing(event: ExecutionEvent) -> None:
+        raise RuntimeError("submit failed")
+
+    async def other(event: ExecutionEvent) -> None:
+        called.append("other")
+
+    bus.subscribe(failing)
+    bus.subscribe(other)
+    event = _event()
+
+    with caplog.at_level("ERROR", logger="flowforge.application.events"):
+        await bus.publish(event)  # must not raise
+
+    assert called == ["other"]
+    assert "failing" in caplog.text
+    assert event.kind in caplog.text
+
+
+async def test_publish_never_raises_out_of_a_single_failing_subscriber() -> None:
+    bus = EventBus()
+
+    async def failing(event: ExecutionEvent) -> None:
+        raise RuntimeError("boom")
+
+    bus.subscribe(failing)
+
+    await bus.publish(_event())  # must not raise

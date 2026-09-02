@@ -88,3 +88,6 @@ junit.xml
 # produced while benchmarking. It is scratch, not product, and must not be
 # linted, type-checked, or committed.
 tmp/
+
+# Local SQLite databases (development default and reproducer runs)
+*.db

@@ -25,6 +25,7 @@ from redis.asyncio import ConnectionPool
 from flowforge import __version__
 from flowforge.application.audit import AuditService
 from flowforge.application.auth import AuthService
+from flowforge.application.error_workflows import ErrorWorkflowTrigger
 from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
@@ -38,7 +39,14 @@ from flowforge.application.events import (
     safe_debug_value,
 )
 from flowforge.application.lifecycle import PluginLifecycleService
+from flowforge.application.oauth2 import (
+    ClientCredentialsExchanger,
+    OAuth2ResolvingCredentialProvider,
+)
+from flowforge.application.retention import ExecutionRetention
 from flowforge.application.scheduler import Scheduler
+from flowforge.application.schedules import ScheduleDispatcher
+from flowforge.application.wait_deadlines import WaitDeadlineSweeper
 from flowforge.config import Settings
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.resources import ConcurrencyLimits, PluginResourcePolicy
@@ -49,6 +57,7 @@ from flowforge.infrastructure.persistence import (
     SqlCheckpointStore,
     SqlCredentialRepository,
     SqlExecutionRepository,
+    SqlScheduleRepository,
     SqlUserRepository,
     SqlWorkflowRepository,
 )
@@ -60,13 +69,15 @@ from flowforge.infrastructure.plugins.process_host import ProcessPluginHost
 from flowforge.infrastructure.plugins.registry import CapabilityRegistry
 from flowforge.infrastructure.plugins.routing import RuntimeRoutingPluginHost
 from flowforge.infrastructure.queue_arq import ArqJobQueue
-from flowforge.infrastructure.rate_limit import SlidingWindowRateLimiter
+from flowforge.infrastructure.rate_limit import RedisRateLimiter, SlidingWindowRateLimiter
+from flowforge.infrastructure.readiness import database_probe, redis_probe
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
 from flowforge.infrastructure.repositories import (
     InMemoryAuditLogRepository,
     InMemoryCheckpointStore,
     InMemoryCredentialRepository,
     InMemoryExecutionRepository,
+    InMemoryScheduleRepository,
     InMemoryUserRepository,
     InMemoryWorkflowRepository,
     StoredCredentialProvider,
@@ -90,13 +101,14 @@ from flowforge.presentation.api.nodes import router as nodes_router
 from flowforge.presentation.api.observability import router as observability_router
 from flowforge.presentation.api.plugins import router as plugins_router
 from flowforge.presentation.api.runs import router as runs_router
+from flowforge.presentation.api.schedules import router as schedules_router
 from flowforge.presentation.api.streams import router as streams_router
 from flowforge.presentation.api.webhooks import router as webhooks_router
 from flowforge.presentation.api.workflows import router as workflows_router
 from flowforge_contracts.capability import RuntimeKind
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     from flowforge.application.ports import (
         AuditLogRepository,
@@ -111,6 +123,7 @@ if TYPE_CHECKING:
         UserRepository,
         WorkflowRepository,
     )
+    from flowforge.application.schedules import ScheduleRepository
     from flowforge.domain.ids import PluginId
     from flowforge.domain.policies import RestartPolicy
 
@@ -347,6 +360,7 @@ def create_app(
     audit_log: AuditLogRepository
     credential_repository: CredentialRepository
     checkpoint_store: CheckpointStore
+    schedule_repository: ScheduleRepository
     if settings.use_production_infrastructure:
         resources = _ProductionResources(settings, queue)
         session_factory = resources.session_factory
@@ -356,6 +370,7 @@ def create_app(
         user_repository = SqlUserRepository(session_factory)
         audit_log = SqlAuditLogRepository(session_factory)
         credential_repository = SqlCredentialRepository(session_factory, resources.secret_cipher)
+        schedule_repository = SqlScheduleRepository(session_factory)
         job_queue = resources.queue
     else:
         workflow_repository = workflows or InMemoryWorkflowRepository()
@@ -364,6 +379,7 @@ def create_app(
         user_repository = InMemoryUserRepository()
         audit_log = InMemoryAuditLogRepository()
         credential_repository = InMemoryCredentialRepository()
+        schedule_repository = InMemoryScheduleRepository()
         job_queue = queue if queue is not None else MemoryJobQueue()
     event_store = (
         execution_repository if isinstance(execution_repository, EventHistoryStore) else None
@@ -390,21 +406,43 @@ def create_app(
         executions=execution_repository,
         checkpoints=checkpoint_store,
         bus=event_bus,
-        credential_provider=StoredCredentialProvider(credential_repository),
+        credential_provider=OAuth2ResolvingCredentialProvider(
+            StoredCredentialProvider(credential_repository),
+            credential_repository,
+            ClientCredentialsExchanger(),
+        ),
         tracer=OtelNodeTracer(tracer),
         concurrency=concurrency or ConcurrencyLimits(),
     )
+    # Failure has somewhere to go: a workflow may name an error workflow that
+    # starts on execution.failed. A subscriber, not executor code.
+    error_workflows = ErrorWorkflowTrigger(workflow_repository, app_scheduler, execution_repository)
+    event_bus.subscribe(error_workflows.handle, kind=KIND_EXECUTION_FAILED)
     auth_service = AuthService(
         users=user_repository,
         hasher=hasher or Argon2PasswordHasher(),
         tokens=JwtTokenService(secret=settings.token_secret),
     )
     audit_service = AuditService(log=audit_log)
-    rate_limiter = SlidingWindowRateLimiter()
+    # Limits are per replica unless they live in Redis; with Redis every API
+    # replica shares one count, which is what docs/api.md promises.
+    rate_limiter = (
+        RedisRateLimiter(resources._redis)
+        if resources is not None and resources._redis is not None
+        else SlidingWindowRateLimiter()
+    )
+    readiness_checks: list[Callable[[], Awaitable[None]]] = []
+    if resources is not None:
+        readiness_checks.append(database_probe(resources._engine))
+        if resources._redis is not None:
+            readiness_checks.append(redis_probe(resources._redis))
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         worker_task: asyncio.Task[None] | None = None
+        dispatcher_task: asyncio.Task[None] | None = None
+        retention_task: asyncio.Task[None] | None = None
+        sweeper_task: asyncio.Task[None] | None = None
         try:
             identities = await plugin_lifecycle.discover(resolved_plugin_directories)
             if identities:
@@ -418,19 +456,42 @@ def create_app(
                 app_scheduler.run_forever(poll_interval=WORKER_POLL_INTERVAL_SECONDS),
                 name="flowos-job-worker",
             )
+            # Cron fires wherever a worker runs; claim_due is a compare-and-swap
+            # on next_run_at, so N workers fire each schedule once, not N times.
+            dispatcher_task = asyncio.create_task(
+                ScheduleDispatcher(schedule_repository, app_scheduler).run_forever(),
+                name="flowos-schedule-dispatcher",
+            )
+            retention_task = asyncio.create_task(
+                ExecutionRetention(
+                    execution_repository,
+                    max_age=settings.execution_retention_max_age,
+                    max_count=settings.execution_retention_max_count,
+                ).run_forever(),
+                name="flowos-execution-retention",
+            )
+            # A wait with a deadline is resumed or failed by whichever worker
+            # claims it first; the claim is the same row compare-and-swap the
+            # resume route uses, so a deadline fires once.
+            sweeper_task = asyncio.create_task(
+                WaitDeadlineSweeper(execution_repository, app_scheduler).run_forever(),
+                name="flowos-wait-deadline-sweeper",
+            )
         try:
             yield
         finally:
-            if worker_task is not None:
-                worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await worker_task
+            for task in (sweeper_task, retention_task, dispatcher_task, worker_task):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
             await plugin_lifecycle.shutdown_all()
             if resources is not None:
                 await resources.close()
 
     app = FastAPI(title="FlowOS API", version=__version__, lifespan=_lifespan)
     app.state.workflows = workflow_repository
+    app.state.schedules = schedule_repository
     app.state.executions = execution_repository
     app.state.checkpoints = checkpoint_store
     app.state.registry = authoritative_registry
@@ -445,6 +506,7 @@ def create_app(
     app.state.audit_log = audit_log
     app.state.credentials = credential_repository
     app.state.rate_limiter = rate_limiter
+    app.state.readiness_checks = tuple(readiness_checks)
     app.state.metrics = metrics
     app.state.tracer = tracer
     app.add_middleware(TracingMiddleware, tracer=tracer)
@@ -455,6 +517,7 @@ def create_app(
     app.include_router(audit_router)
     app.include_router(credentials_router)
     app.include_router(workflows_router)
+    app.include_router(schedules_router)
     app.include_router(executions_router)
     app.include_router(runs_router)
     app.include_router(nodes_router)
@@ -472,4 +535,4 @@ def _capability_of(lifecycle: PluginLifecycleService, plugin_id: PluginId) -> st
     return "unknown"
 
 
-app = create_app(start_worker=True)
+app = create_app(start_worker=Settings.from_env().start_worker)

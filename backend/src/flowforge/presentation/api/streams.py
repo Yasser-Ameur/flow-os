@@ -5,6 +5,14 @@ frame with the current execution state, then a stream of ``event`` frames as
 the engine publishes node and execution lifecycle events. The server closes
 the connection after the execution reaches a terminal state.
 
+``paused`` is deliberately not terminal here, the same as in the domain's own
+transition table: a node suspended by ``core.wait`` is waiting on a decision,
+not finished. The connection stays open across a pause, delivering
+``node.waiting`` and ``execution.paused`` like any other event, and closes
+only once the resumed run reaches a real terminal status (or the client
+disconnects). A client that wants to react to a pause watches for
+``execution.paused`` rather than for the stream closing.
+
 Events are relayed through a thread-safe queue: the endpoint polls it with a
 short sleep so it stays loop-safe and never leaks executor threads, and
 subscriptions are always torn down when the client disconnects.

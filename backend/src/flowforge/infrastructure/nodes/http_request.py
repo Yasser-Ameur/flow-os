@@ -14,14 +14,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from ipaddress import ip_address
-from urllib.parse import urlparse
 
 import httpx
 
+from flowforge.infrastructure.ssrf_guard import assert_safe_url
 from flowforge_sdk import BaseNode, NodeContext, NodeEffect, NodeManifest, NodeResult
 
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_TIMEOUT = 10.0
 _HEADER_NAMES_TO_DROP = frozenset(
     {
@@ -130,7 +128,7 @@ class HttpRequestNode(BaseNode):
 
     def _request_from_config(self, config: Mapping[str, object]) -> _RequestSpec:
         url = str(config["url"]).strip()
-        _assert_safe_url(url)
+        assert_safe_url(url)
 
         raw_method = config.get("method", "GET")
         method = str(raw_method).upper() if isinstance(raw_method, str) else "GET"
@@ -175,29 +173,3 @@ def _parse_body(response: httpx.Response) -> object:
         return json.loads(response.text)
     except (json.JSONDecodeError, ValueError):
         return response.text
-
-
-def _assert_safe_url(url: str) -> None:
-    """Reject URLs that could target non-public network ranges (SSRF guard)."""
-    parsed = urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in _ALLOWED_SCHEMES:
-        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
-    host = (parsed.hostname or "").rstrip(".").lower()
-    if not host:
-        raise ValueError("URL must include a host")
-    if host == "localhost" or host.endswith(".localhost"):
-        raise ValueError("loopback hostnames are not allowed")
-    try:
-        address = ip_address(host)
-    except ValueError:
-        return
-    if (
-        address.is_loopback
-        or address.is_link_local
-        or address.is_private
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
-    ):
-        raise ValueError(f"non-public address not allowed: {host}")

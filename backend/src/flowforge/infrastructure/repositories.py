@@ -11,10 +11,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from flowforge.application.events import StoredEventRecords
 from flowforge.domain.errors import WorkflowVersionMismatchError
+from flowforge.domain.execution import ExecutionStatus
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -25,7 +27,8 @@ if TYPE_CHECKING:
     from flowforge.domain.credentials import Credential
     from flowforge.domain.execution import ExecutionState
     from flowforge.domain.identity import User
-    from flowforge.domain.ids import CredentialId, ExecutionId, UserId, WorkflowId
+    from flowforge.domain.ids import CredentialId, ExecutionId, ScheduleId, UserId, WorkflowId
+    from flowforge.domain.schedule import Schedule
     from flowforge.domain.workflow import Workflow
 
 
@@ -126,6 +129,75 @@ class InMemoryExecutionRepository:
         return tuple(
             sorted(self._states.values(), key=lambda state: state.started_at, reverse=True)
         )
+
+    async def transition(
+        self, execution_id: ExecutionId, *, expected: ExecutionStatus, to: ExecutionStatus
+    ) -> bool:
+        """Compare-and-swap the stored status, mirroring the SQL adapter.
+
+        This store has no concurrent writers of its own -- it is a plain
+        dict -- but callers (the resume and cancel routes) share the same
+        code path against both adapters, so the check-then-set here has to
+        report the same outcome a real UPDATE ... WHERE would: exactly one
+        caller sees ``True`` for a given ``expected`` value, and the way that
+        holds under this adapter's own concurrent test suite is that no
+        ``await`` happens between the read and the write.
+
+        Also mirrors the SQL adapter in clearing ``resume_deadline`` and
+        ``resume_token``: every caller of this method is moving the row off
+        ``PAUSED``, and a stale token or deadline must not survive that move.
+        """
+        existing = self._states.get(execution_id)
+        if existing is None or existing.status is not expected:
+            return False
+        finished_at = datetime.now(UTC) if to is ExecutionStatus.CANCELLED else existing.finished_at
+        self._states[execution_id] = replace(
+            existing,
+            status=to,
+            finished_at=finished_at,
+            resume_deadline=None,
+            resume_token=None,
+        )
+        return True
+
+    async def list_expired_waits(self, now: datetime) -> Sequence[ExecutionState]:
+        """Return ``PAUSED`` states whose ``resume_deadline`` is at or before ``now``."""
+        return tuple(
+            state
+            for state in self._states.values()
+            if state.status is ExecutionStatus.PAUSED
+            and state.resume_deadline is not None
+            and state.resume_deadline <= now
+        )
+
+    async def prune(self, *, before: datetime | None, keep_latest: int | None) -> int:
+        """Delete terminal executions past ``before`` or ``keep_latest``."""
+        prunable_statuses = frozenset(
+            {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED}
+        )
+        ids: set[ExecutionId] = set()
+        if before is not None:
+            ids.update(
+                execution_id
+                for execution_id, state in self._states.items()
+                if state.status in prunable_statuses and state.started_at < before
+            )
+        if keep_latest is not None:
+            ordered = sorted(
+                (
+                    execution_id
+                    for execution_id, state in self._states.items()
+                    if state.status in prunable_statuses
+                ),
+                key=lambda execution_id: self._states[execution_id].started_at,
+                reverse=True,
+            )
+            ids.update(ordered[keep_latest:])
+        for execution_id in ids:
+            del self._states[execution_id]
+            self._event_records.pop(execution_id, None)
+            self._event_dropped.pop(execution_id, None)
+        return len(ids)
 
     async def append_event_record(
         self,
@@ -387,3 +459,59 @@ class InMemoryCheckpointStore:
     async def ordering_floor(self, execution_id: ExecutionId) -> int:
         """Return the ordering mark recorded for ``execution_id``, or zero."""
         return self._marks.get(execution_id, 0)
+
+
+class InMemoryScheduleRepository:
+    """A dict-backed store of cron schedules.
+
+    Implements :class:`ScheduleRepository`. ``get`` and ``delete`` raise
+    ``KeyError`` for unknown ids. ``claim_due`` performs the same
+    compare-and-swap on ``next_run_at`` the SQL adapter performs -- reading a
+    schedule's current value and only advancing it if nothing else has
+    already moved it -- so this store exercises the same claiming semantics a
+    deployment relies on to keep two replicas from double-firing one row.
+    """
+
+    def __init__(self) -> None:
+        self._schedules: dict[ScheduleId, Schedule] = {}
+
+    async def save(self, schedule: Schedule) -> None:
+        """Upsert ``schedule``."""
+        self._schedules[schedule.id] = schedule
+
+    async def get(self, schedule_id: ScheduleId) -> Schedule:
+        """Return the schedule with the given id, or raise ``KeyError``."""
+        return self._schedules[schedule_id]
+
+    async def list(self, *, workflow_id: WorkflowId | None = None) -> Sequence[Schedule]:
+        """Return every stored schedule, optionally filtered by workflow."""
+        schedules: Sequence[Schedule] = tuple(self._schedules.values())
+        if workflow_id is not None:
+            schedules = tuple(s for s in schedules if s.workflow_id == workflow_id)
+        return schedules
+
+    async def delete(self, schedule_id: ScheduleId) -> None:
+        """Remove the schedule with the given id, or raise ``KeyError``."""
+        del self._schedules[schedule_id]
+
+    async def claim_due(self, *, now: datetime) -> Sequence[Schedule]:
+        """Claim and advance every enabled schedule due at or before ``now``."""
+        claimed: list[Schedule] = []
+        for schedule_id, schedule in list(self._schedules.items()):
+            if not schedule.enabled or schedule.next_run_at is None:
+                continue
+            if schedule.next_run_at > now:
+                continue
+            seen = schedule.next_run_at
+            current = self._schedules.get(schedule_id)
+            if current is None or current.next_run_at != seen:
+                continue  # another caller already advanced this schedule
+            new_next_run_at = schedule.next_fire(now)
+            self._schedules[schedule_id] = replace(
+                schedule,
+                next_run_at=new_next_run_at,
+                last_run_at=seen,
+                updated_at=now,
+            )
+            claimed.append(replace(schedule, last_run_at=seen, updated_at=now))
+        return tuple(claimed)

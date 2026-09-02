@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta
 
 ENV_DEVELOPMENT = "development"
 
@@ -42,6 +43,16 @@ class Settings:
         plugin_directories: Filesystem directories scanned for plugin
             distributions at startup (an :class:`os.pathsep`-separated list in
             the ``PLUGIN_DIRECTORIES`` environment variable).
+        start_worker: Whether the API process should run the job worker in
+            its own lifespan (``START_WORKER``, default ``True``). Set to
+            ``False`` when the worker runs as its own scaled-out process
+            (``flowforge worker``) so the API does not also poll the queue.
+        execution_retention_days: How many days of terminal execution history
+            to keep (``EXECUTION_RETENTION_DAYS``, default ``30``); ``0``
+            disables age-based pruning entirely.
+        execution_retention_max: How many terminal executions to keep, oldest
+            pruned first (``EXECUTION_RETENTION_MAX``, default ``10000``);
+            ``0`` disables count-based pruning entirely.
     """
 
     env: str = ENV_DEVELOPMENT
@@ -54,6 +65,9 @@ class Settings:
     otel_endpoint: str | None = None
     otel_service_name: str = "flowos-api"
     plugin_directories: tuple[str, ...] = ()
+    start_worker: bool = True
+    execution_retention_days: int = 30
+    execution_retention_max: int = 10000
 
     @property
     def use_production_infrastructure(self) -> bool:
@@ -64,6 +78,18 @@ class Settings:
     def json_logs(self) -> bool:
         """Return whether logs should be rendered as structured JSON."""
         return self.log_format.lower() == "json"
+
+    @property
+    def execution_retention_max_age(self) -> timedelta | None:
+        """Return the age bound for execution pruning, or ``None`` if disabled."""
+        if self.execution_retention_days <= 0:
+            return None
+        return timedelta(days=self.execution_retention_days)
+
+    @property
+    def execution_retention_max_count(self) -> int | None:
+        """Return the count bound for execution pruning, or ``None`` if disabled."""
+        return self.execution_retention_max if self.execution_retention_max > 0 else None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -88,7 +114,37 @@ class Settings:
             plugin_directories=tuple(
                 part for part in (env_value("PLUGIN_DIRECTORIES") or "").split(os.pathsep) if part
             ),
+            start_worker=_env_bool("START_WORKER", default=True),
+            execution_retention_days=_env_int("EXECUTION_RETENTION_DAYS", default=30),
+            execution_retention_max=_env_int("EXECUTION_RETENTION_MAX", default=10000),
         )
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    """Parse a boolean ``FLOWOS_*`` environment variable.
+
+    Accepts ``true``/``false`` case-insensitively, plus ``1``/``0``; any
+    other value falls back to *default*.
+    """
+    raw = env_value(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("false", "0", "no", "off")
+
+
+def _env_int(name: str, *, default: int) -> int:
+    """Parse an integer ``FLOWOS_*`` environment variable.
+
+    Falls back to *default* when unset or unparseable, so a malformed value
+    degrades to the documented default rather than crashing startup.
+    """
+    raw = env_value(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
 
 
 def env_value(name: str, default: str | None = None) -> str | None:

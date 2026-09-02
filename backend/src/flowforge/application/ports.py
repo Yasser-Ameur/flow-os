@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from flowforge.domain.audit import AuditAction, AuditEvent
     from flowforge.domain.checkpoint import ExecutionCheckpoint
     from flowforge.domain.credentials import Credential
-    from flowforge.domain.execution import ExecutionState
+    from flowforge.domain.execution import ExecutionState, ExecutionStatus
     from flowforge.domain.identity import User
     from flowforge.domain.ids import (
         CredentialId,
@@ -257,6 +257,58 @@ class ExecutionRepository(Protocol):
         """Return snapshots, newest first, optionally filtered by workflow."""
         ...
 
+    async def transition(
+        self, execution_id: ExecutionId, *, expected: ExecutionStatus, to: ExecutionStatus
+    ) -> bool:
+        """Atomically move the stored status from ``expected`` to ``to``.
+
+        A compare-and-swap on the row itself (``UPDATE ... WHERE status =
+        :expected``), not a read-then-write: two concurrent callers race the
+        same predicate, so at most one of them ever sees ``True``. This is
+        the fence a ``PAUSED`` execution needs, because unlike a running one
+        there is no in-memory worker holding a claim to fence on -- the
+        stored row is the only shared truth two concurrent requests (two
+        resumes, or a resume racing a cancel) can agree on.
+
+        Only the ``status`` column moves; callers that also need to update
+        other fields (timestamps, node state in a checkpoint) do so
+        separately once they hold the ``True`` result, which is their proof
+        of exclusive ownership of this transition.
+
+        Returns:
+            ``True`` if this call performed the transition; ``False`` when
+            the execution does not exist or its stored status was not
+            ``expected``.
+        """
+        ...
+
+    async def list_expired_waits(self, now: datetime) -> Sequence[ExecutionState]:
+        """Return ``PAUSED`` executions whose ``resume_deadline`` has passed.
+
+        Only executions with a set ``resume_deadline`` at or before ``now``
+        qualify; a wait with no deadline (``timeout_seconds`` unset) never
+        appears here. Consumed by
+        :class:`~flowforge.application.wait_deadlines.WaitDeadlineSweeper`,
+        which claims each returned execution with :meth:`transition`
+        (``PAUSED`` -> ``PENDING``) before acting on it, so that N sweepers
+        polling the same store act on each expired wait exactly once.
+        """
+        ...
+
+    async def prune(self, *, before: datetime | None, keep_latest: int | None) -> int:
+        """Delete terminal executions matching either bound and return the count.
+
+        Only ``SUCCEEDED``, ``FAILED``, and ``CANCELLED`` executions are ever
+        eligible; ``PENDING``, ``RUNNING``, and ``PAUSED`` runs are never
+        deleted regardless of age or count. ``before`` deletes terminal
+        executions whose ``started_at`` predates it; ``keep_latest`` then
+        deletes the oldest remaining terminal executions beyond that many,
+        newest-first. Either bound may be ``None`` to skip that pass. Deleting
+        an execution also deletes its durable event history and checkpoint in
+        the same operation, so nothing outlives the row it was written for.
+        """
+        ...
+
 
 class CheckpointStore(Protocol):
     """Durable storage of execution checkpoints for resume.
@@ -427,7 +479,7 @@ class RateLimiter(Protocol):
     share across concurrent requests.
     """
 
-    def allow(self, key: str, *, limit: int, window_seconds: float) -> bool:
+    async def allow(self, key: str, *, limit: int, window_seconds: float) -> bool:
         """Return whether ``key`` may act now under the given policy.
 
         A ``True`` result consumes one hit from the caller's budget; a
@@ -675,13 +727,20 @@ class Job:
     Attributes:
         job_id: Stable identifier used for acknowledgment.
         workflow_id: Workflow to execute.
-        trigger: How the job was scheduled (``manual``, ``cron``, ``webhook``).
+        trigger: How the job was scheduled (``manual``, ``cron``, ``webhook``,
+            ``resume``, ``error``).
         payload: JSON-like inputs to the workflow.
         execution_id: Client-assigned identifier for the resulting execution;
             when omitted the scheduler generates one at run time.
         resume_from: Execution to resume from its latest checkpoint instead of
             starting fresh; when set, ``execution_id`` must reference the same
             execution.
+        reason: Optional machine flag carried alongside ``trigger``, for cases
+            ``trigger`` alone cannot distinguish. The only current use is the
+            wait-deadline sweeper's ``"timeout_fail"``, which tells the
+            scheduler to conclude the waiting node as ``FAILED`` with
+            ``ErrorKind.TIMEOUT`` instead of applying ``payload`` as its
+            output -- see :mod:`flowforge.application.wait_deadlines`.
         created_at: When the job was enqueued.
         lease: Proof that the holder currently owns this job, minted afresh by
             every :meth:`JobQueue.claim` and ``None`` on a job that has not
@@ -701,5 +760,6 @@ class Job:
     payload: Mapping[str, object] = field(default_factory=dict)
     execution_id: ExecutionId | None = None
     resume_from: ExecutionId | None = None
+    reason: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     lease: str | None = field(default=None, compare=False)

@@ -143,8 +143,11 @@ cancelled`, `paused → running | cancelled`. Terminal statuses stamp
 `finished_at`.
 
 **Node:** `pending → running | skipped | cancelled`,
-`running → succeeded | failed | timed_out | cancelled`. A failed/timed-out node
-may start again (retry), appending a new attempt to its append-only history.
+`running → succeeded | failed | timed_out | cancelled | waiting`,
+`waiting → succeeded`. A failed/timed-out node may start again (retry),
+appending a new attempt to its append-only history. `waiting` resolves only
+through a resume payload (see [Pause and resume](#pause-and-resume)), never
+through another attempt.
 
 Those tables govern a state object held in one worker's memory. The *stored*
 status is written through `ExecutionRepository.save`, an upsert with no notion
@@ -182,6 +185,88 @@ frontier so a resumed run re-attempts it. Terminal states are recorded by the
 executions store, not as checkpoints — resuming a finished execution is a
 no-op. A resume is refused (configuration error) if the checkpoint's
 `workflow_version` no longer matches the stored workflow definition.
+
+## Pause and resume
+
+`core.wait` (see the [SDK guide](sdk.md)) suspends a run for an external
+decision — FlowOS's equivalent of n8n's Wait node or Windmill's approval step.
+
+1. The node returns `NodeResult.suspend(reason=...)`. The executor marks it
+   `NodeStatus.WAITING` — a status the domain's own transition table treats as
+   non-terminal, reachable from `RUNNING` and resolving only to `SUCCEEDED`
+   (never retried, never timed out: it is not attempting anything).
+2. The batch containing it still runs its other nodes to completion (they are
+   concurrent), but the execution does not advance past that batch. It
+   publishes `node.waiting`, checkpoints the frontier with the node recorded
+   as waiting, transitions to `ExecutionStatus.PAUSED`, and publishes
+   `execution.paused`.
+3. The scheduler acks the job. This is a clean stop, not a failure: nothing is
+   retried, and `job.failed` is not published for a paused run.
+4. A caller resumes the run with `POST /executions/{execution_id}/resume`
+   (`{"payload": {...}}`). The scheduler loads the checkpoint, and — because
+   it carries a waiting node — treats `payload` as *that node's output*
+   directly (`NodeExecution.resume_with_output`), transitioning it straight to
+   `SUCCEEDED` before the executor ever runs. No wrapping key: the payload
+   mapping becomes the node's `output` mapping as-is, the same shape any other
+   node's output takes. The executor then sees an ordinary succeeded upstream
+   node and continues the plan from there, publishing `execution.resumed` and
+   letting downstream nodes read the payload the same way they would read any
+   other node's output.
+5. A resume targeting an execution that is not currently `paused` is refused
+   (an `InvalidTransitionError`, surfaced as a `configuration` error and, at
+   the REST layer, `409 not_paused`) — see
+   [failure semantics](failure-semantics.md#pause-and-resume).
+
+Only one waiting node is supported per pause. Two `core.wait` nodes suspending
+in the same batch both reach `WAITING`, but a single resume payload can only
+answer one decision (`ExecutionState.waiting_node_id` picks whichever is found
+first); workflows should not rely on more than one concurrently waiting node.
+
+### Wait deadlines
+
+A blind critic comparing `core.wait` against n8n's Wait node named two gaps:
+no limit on how long a run may wait, and no way for a party without a
+platform login to resume it. Both are closed at pause time, not by the node
+itself — `core.wait` only knows that it suspended, not how long the platform
+should wait for an answer or how an outside caller should authenticate.
+
+**Deadline.** `core.wait`'s config gains `timeout_seconds` (`number | null`,
+default `null` — unlimited) and `on_timeout` (`"fail" | "continue"`, default
+`"fail"`). When step 2 above pauses the run, the scheduler additionally reads
+`timeout_seconds` off the waiting node's *compiled* config and, if set,
+stamps `ExecutionState.resume_deadline` (UTC) as `now + timeout_seconds`;
+`null` leaves it unset and the wait is only ever resolved by an explicit
+resume or cancel. `WaitDeadlineSweeper`
+(`flowforge.application.wait_deadlines`) polls `ExecutionRepository
+.list_expired_waits`, mirroring `ScheduleDispatcher`'s poll-and-claim shape:
+it claims each expired execution with `transition(PAUSED -> PENDING)` — the
+same compare-and-swap the resume route itself uses — so N sweepers polling
+the same store act on one expired wait exactly once, then submits a job
+(`trigger="timeout"`) through the ordinary `Scheduler.submit(resume_from=...)`
+path. What that job does depends on the waiting node's `on_timeout`, read
+from the execution's own `workflow_snapshot`:
+
+* `"continue"` resumes exactly like an ordinary `POST .../resume` with an
+  empty payload — the node succeeds with `output: {}` and the run continues
+  downstream.
+* `"fail"` (the default) never reaches the executor: the scheduler concludes
+  the waiting node `FAILED` with `ErrorKind.TIMEOUT` directly from the
+  checkpoint state and finishes the execution `FAILED` — there is nothing
+  left to run once the terminal decision is a failure the platform itself
+  made, not a node.
+
+**Resume token.** At the same pause point the scheduler mints
+`ExecutionState.resume_token` (`secrets.token_urlsafe(32)`), a single-use
+bearer credential distinct from a platform login. `ExecutionRead` exposes it
+(and a matching `resume_url`) only while `status` is `paused` and only to a
+caller holding `workflow.execute`. `POST /executions/{execution_id}/resume`
+accepts it via the `X-FlowOS-Resume-Token` header when no `Authorization`
+header is present at all, compared in constant time — see
+[the API reference](api.md#resuming-a-paused-run) for the wire contract and
+[failure semantics](failure-semantics.md#pause-and-resume) for what makes it
+single-use. Both the deadline and the token are cleared the instant the
+execution leaves `PAUSED`, by whichever path gets there first (resume,
+timeout, or cancel).
 
 ## The event stream
 
@@ -232,3 +317,52 @@ redelivered run numbers its events after the durable ordering mark rather than
 from zero, so the two deliveries do not fight over a monotone value that has
 nothing to do with which of them owns the job. See
 [failure semantics §9](failure-semantics.md) for the whole contract.
+
+## Error workflows
+
+The executor only ever publishes events; everything downstream of a run's
+outcome — including what happens *after* a failure — is a subscriber, not
+executor code. `ErrorWorkflowTrigger`
+(`flowforge.application.error_workflows`) is one such subscriber: it is
+subscribed to `execution.failed` and, when the failed workflow declares an
+`error_workflow_id` (see [API reference](api.md#workflows)), submits that
+workflow as a fresh job (`trigger="error"`) carrying:
+
+```json
+{
+  "failed_execution_id": "...",
+  "failed_workflow_id": "...",
+  "failed_workflow_name": "Order gate",
+  "node_id": "n4",
+  "error": { "kind": "runtime", "message": "..." }
+}
+```
+
+Two guards keep this from cascading. A run whose own `trigger` was `"error"`
+never triggers another error workflow — otherwise an error workflow that
+itself fails, or that names itself (or a cycle of workflows naming each
+other), would fire forever; the guard is a single hop, not a cycle detector,
+because it only ever needs to ask "was *this* run itself an error handler."
+And an `error_workflow_id` that no longer resolves (the target workflow was
+deleted) is logged at warning and skipped rather than raised, since a missing
+error handler must not make the original failure noisier or the executor's
+own bookkeeping fail.
+
+This is the same shape as n8n's per-workflow error workflow setting
+(https://docs.n8n.io/flow-logic/error-handling/).
+
+## Execution retention
+
+Execution history grows without bound unless something prunes it —
+`ExecutionRetention` (`flowforge.application.retention`) is that something,
+mirroring n8n's `EXECUTIONS_DATA_MAX_AGE` /
+`EXECUTIONS_DATA_PRUNE_MAX_COUNT`
+(https://docs.n8n.io/hosting/scaling/execution-data/). On an interval
+(`run_forever`, default one hour) it calls
+`ExecutionRepository.prune(before=..., keep_latest=...)`, which deletes
+**terminal** executions (`SUCCEEDED`, `FAILED`, `CANCELLED`) — first those
+older than `FLOWOS_EXECUTION_RETENTION_DAYS`, then the oldest remainder beyond
+`FLOWOS_EXECUTION_RETENTION_MAX` — deleting each execution's durable event
+history in the same operation. `PENDING`, `RUNNING`, and `PAUSED` executions
+are never eligible, regardless of age or count: retention prunes history, not
+work in flight.

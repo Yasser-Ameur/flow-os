@@ -182,6 +182,10 @@ class Workflow:
         webhook_secret: Optional shared secret that gates the public webhook
             trigger; when set, the workflow can be started by external callers
             who present the matching header value. Never serialized.
+        error_workflow_id: Optional workflow started automatically when a run
+            of this workflow fails. Referential validity (the target exists,
+            and is not this workflow) is enforced at the API layer, not here:
+            the aggregate only carries the id.
         max_duration_seconds: Optional wall-clock budget for one run attempt.
             Node timeouts bound a single node; they do not bound a graph. A
             loop declaring ``max_iterations=1000`` over nodes with the default
@@ -201,6 +205,7 @@ class Workflow:
     default_retry_policy: RetryPolicy | None = None
     default_timeout_policy: TimeoutPolicy | None = None
     webhook_secret: str | None = None
+    error_workflow_id: WorkflowId | None = None
     max_duration_seconds: float | None = None
 
     def __post_init__(self) -> None:
@@ -220,6 +225,7 @@ class Workflow:
         default_retry_policy: RetryPolicy | None = None,
         default_timeout_policy: TimeoutPolicy | None = None,
         webhook_secret: str | None = None,
+        error_workflow_id: WorkflowId | None = None,
         max_duration_seconds: float | None = None,
     ) -> Workflow:
         """Build and validate a new workflow.
@@ -235,6 +241,9 @@ class Workflow:
             default_timeout_policy: Workflow-wide default timeout policy.
             webhook_secret: Optional shared secret enabling the public webhook
                 trigger.
+            error_workflow_id: Optional workflow to start when a run of this
+                workflow fails; existence and non-self-reference are checked
+                by the API layer, not here.
 
         Raises:
             WorkflowValidationError: If the graph violates any structural
@@ -261,6 +270,7 @@ class Workflow:
             default_retry_policy=default_retry_policy,
             default_timeout_policy=default_timeout_policy,
             webhook_secret=webhook_secret,
+            error_workflow_id=error_workflow_id,
             max_duration_seconds=max_duration_seconds,
         )
         issues = workflow.validate()
@@ -561,4 +571,5 @@ class Workflow:
             default_retry_policy=self.default_retry_policy,
             default_timeout_policy=self.default_timeout_policy,
             webhook_secret=self.webhook_secret,
+            error_workflow_id=self.error_workflow_id,
         )

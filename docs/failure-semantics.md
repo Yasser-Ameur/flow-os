@@ -154,6 +154,16 @@ A per-attempt timeout means different things either side of dispatch:
 Without that distinction the runtime would have to treat every timeout as
 ambiguous and would strand runs that provably did nothing.
 
+An `oauth2_client_credentials` credential adds one more thing that happens
+"before dispatch": the access token is cached in-process, keyed by credential
+id, and reused until it is within 30 seconds of the issuer's `expires_in` (or
+for 60 seconds when the issuer omits `expires_in`). There is no proactive
+revocation — FlowOS has no way to learn that a token was revoked out of band.
+If the issuer revokes a cached token early, the node's HTTP call fails with
+whatever the downstream service returns for an invalid token; the next
+resolution after the cache entry expires re-exchanges the client id/secret for
+a fresh token, so the workflow recovers on its own without operator action.
+
 ---
 
 ## 5. Identity and idempotency
@@ -387,7 +397,90 @@ plugin under the same `execution_id`; cancelling by execution would fail the
 whole batch. A whole-execution cancellation still reaches every node, because
 the executor cancels each attempt in turn.
 
+#### Cancelling a paused run needs no worker
+
+The three-case ambiguity above is specifically about a `running` execution,
+because cancellation is ordinarily mediated by whichever worker holds the
+job's claim -- and a `paused` execution has none. A run suspended by
+`core.wait` (see [pause and resume](#pause-and-resume)) is not "in flight"
+anywhere; it is a row sitting in storage waiting for
+`POST /executions/{id}/resume`. Cancelling it is therefore handled entirely at
+the API layer, with the same compare-and-swap the resume route uses to fence
+itself: `PAUSED` -> `CANCELLED` on the executions row, succeeding for exactly
+one caller. There is nothing cooperative about it and nothing to wait for,
+which is also why it answers `202` synchronously rather than merely
+requesting a stop. A resume racing this cancel loses the compare-and-swap on
+its own side (`PAUSED` -> `PENDING`) and answers `409 not_paused`, the same as
+if it had arrived after the cancel completed.
+
 ---
+
+## Pause and resume
+
+`core.wait` pauses a run for an external decision (see
+[the engine guide](engine.md#pause-and-resume)). The promise a resume makes is
+narrower than "continue the run":
+
+* **A resume answers one specific pause.** It is refused — a `configuration`
+  error, `409 not_paused` at the REST layer — for any execution whose stored
+  status is not `paused` at request time: still running, already finished, or
+  already resumed. This is deliberate, not incidental: a resume payload is a
+  decision, and applying it to a run that already moved on would silently
+  answer a question nobody is asking any more.
+* **A second resume of an already-resumed run is refused.** Once the first
+  resume's job has run, the execution is no longer `paused`, so a second
+  `POST .../resume` gets `409 not_paused` rather than re-applying (or
+  double-applying) a decision.
+* **The fence is a compare-and-swap on the row, not a read-then-write.**
+  Reading the stored status and then enqueueing a job is not enough on its
+  own: the checkpoint a resume applies its payload against does not change
+  until a resume actually *runs*, so two `POST .../resume` calls arriving
+  before either job is claimed would otherwise both read the same stale
+  `paused` checkpoint and both apply the payload -- a genuine double
+  execution, not merely a duplicated read. The resume route instead performs
+  `ExecutionRepository.transition(execution_id, expected=PAUSED,
+  to=PENDING)`, an atomic `UPDATE ... WHERE status = 'paused'`; only one
+  concurrent caller's update can match the row, so only one gets `202` and
+  the rest get `409 not_paused` immediately, before anything is enqueued.
+  `Scheduler._run_job` repeats the same compare-and-swap
+  (`_claim_resume`, `PENDING`/`PAUSED` -> `RUNNING`) immediately before
+  applying the payload, so a job that reaches the scheduler despite losing
+  the race at the API layer -- enqueued directly, or redelivered -- still
+  cannot apply a payload the row no longer says is waiting for one; it fails
+  its own delivery with `job.failed` instead. Cancelling a paused run (see
+  above) uses the identical mechanism (`PAUSED` -> `CANCELLED`), so a resume
+  racing a cancel loses whichever of the two compare-and-swaps runs second.
+* **The payload is not validated against anything the node declared.**
+  `core.wait` has no schema for the answer beyond "a JSON object"; a workflow
+  author who wants a shape checked reads it downstream (`core.condition`, a
+  template) and fails there.
+* **Existing crash-resume is unaffected.** A checkpoint with no waiting node
+  resumes exactly as before this feature existed: the original inputs are
+  restored, and any payload posted with `resume_from` is ignored. Only a
+  checkpoint whose frontier has a `WAITING` node treats the posted payload as
+  that node's answer.
+* **A wait deadline expiring races the same fence, not a new one.**
+  `WaitDeadlineSweeper` claims an expired pause with the identical
+  `transition(PAUSED -> PENDING)` the resume route uses, so an operator's
+  `POST .../resume` and the sweeper noticing the deadline pass at the same
+  moment resolve exactly like two concurrent resumes: one compare-and-swap
+  wins, the other gets `409 not_paused` (the operator's request) or silently
+  skips this tick (a losing sweeper, or a second sweeper replica). Whichever
+  won decides the outcome — an operator's real answer if they won, `output:
+  {}` or a `TIMEOUT` failure if the sweeper won — never both.
+* **The resume token is a second, narrower credential, not a second fence.**
+  `X-FlowOS-Resume-Token` authenticates a caller in place of a JWT; it does
+  not bypass any of the above. A request presenting it still has to win the
+  same `PAUSED -> PENDING` compare-and-swap to actually resume, and the token
+  itself is cleared the instant the row leaves `PAUSED` — by a resume, a
+  timeout, or a cancel, whichever gets there first — so a token captured from
+  an old notification cannot be replayed once the wait it named is over. A
+  wrong token, a missing token, or a token presented for an execution that
+  is not currently `paused` are all the same `401` — a stored token exists
+  only while `paused`, so "not paused" and "no valid token to check against"
+  collapse into one answer on this path. The unauthenticated path is rate
+  limited by client IP like `POST /webhooks/{workflow_id}`, so guessing
+  tokens is bounded the same way guessing webhook secrets is.
 
 ## 10. What this does not solve
 
@@ -433,3 +526,30 @@ the executor cancels each attempt in turn.
   flakier one. What remains unsolved is the model: those runs check invariants
   this document states, not agreement with an independent implementation of
   what the lifecycle should do.
+
+## 11. Rate limiting across replicas
+
+The login and webhook endpoints are throttled through the `RateLimiter` port
+(`application/ports.py`). `SlidingWindowRateLimiter`
+(`infrastructure/rate_limit.py`) keeps its budget in an in-process deque, so
+it is correct for a single replica but not for the deployment that §10
+already describes, where N API replicas sit behind a load balancer, each
+enforcing the documented limit independently, letting a caller through N
+times over. Wiring that picks Redis when it is configured swaps in
+`RedisRateLimiter`, which keeps the count in a
+`flowos:ratelimit:{key}:{window_start}` key shared by every replica pointed
+at the same Redis, using one MULTI/EXEC pipeline of INCR plus EXPIRE per
+call.
+
+That algorithm is a fixed window, not the in-memory limiter's sliding one, so
+a caller can spend its full budget in the last instant of one window and its
+full budget again in the first instant of the next, admitting up to
+`2 * limit` requests across the boundary even though neither window alone
+went over. This is a known, accepted property of the tradeoff, not a bug.
+
+`RedisRateLimiter` fails closed. If Redis is unreachable or the pipeline
+raises, `allow` logs a warning and returns `False` rather than falling back to
+allowing the request. Login and webhook ingestion are exactly the endpoints
+where an unbounded flood on top of a broken dependency is worse than an
+outage that visibly denies requests, so the failure mode here is the loud
+one, not the silent one.

@@ -65,6 +65,47 @@ async def test_save_and_get_round_trips(
     assert row.schedule_sequence == 0
 
 
+async def test_a_waiting_node_round_trips(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A ``core.wait`` pause is durable: the WAITING status and the execution's
+    ``paused`` status both round-trip through the SQL-backed store like any
+    other status, with no schema change needed."""
+    store = SqlCheckpointStore(session_factory)
+    waiting_node = NodeExecution(NodeId("wait")).start(1).suspend()
+    execution_id = ExecutionId(uuid4())
+    workflow_id = WorkflowId(uuid4())
+    state = ExecutionState(
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        workflow_version=1,
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        nodes={waiting_node.node_id: waiting_node},
+    )
+    checkpoint = ExecutionCheckpoint(
+        schema_version=CHECKPOINT_SCHEMA_VERSION, workflow_version=1, state=state
+    )
+
+    await store.save(checkpoint)
+    restored = await store.get(execution_id)
+
+    assert restored.state.status is ExecutionStatus.PAUSED
+    assert restored.state.nodes[NodeId("wait")].status is NodeStatus.WAITING
+    assert restored.state.waiting_node_id == NodeId("wait")
+
+    resumed_node = restored.state.nodes[NodeId("wait")].resume_with_output({"decision": "yes"})
+    resumed_state = restored.state.with_node(resumed_node)
+    await store.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION, workflow_version=1, state=resumed_state
+        )
+    )
+    reread = await store.get(execution_id)
+    assert reread.state.waiting_node_id is None
+    assert reread.state.nodes[NodeId("wait")].output == {"decision": "yes"}
+
+
 async def test_get_missing_raises_key_error(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

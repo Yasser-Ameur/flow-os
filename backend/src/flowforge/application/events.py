@@ -55,6 +55,13 @@ KIND_NODE_FAILED = "node.failed"
 KIND_NODE_TIMED_OUT = "node.timed_out"
 KIND_NODE_SKIPPED = "node.skipped"
 KIND_NODE_CANCELLED = "node.cancelled"
+KIND_NODE_WAITING = "node.waiting"
+"""A node suspended itself (``core.wait``), pausing the run for a decision.
+
+Published once the node's attempt is marked ``WAITING``; the enclosing
+execution then publishes ``execution.paused``. The run resumes when a caller
+posts a payload to ``POST /executions/{execution_id}/resume``.
+"""
 #: A node whose outcome was lost rather than reported, and whose declared
 #: effect makes repeating it unsafe. Operators should treat the node's
 #: external side effect as *possibly applied*.
@@ -482,7 +489,16 @@ class EventBus:
                 del self._by_execution[execution_id]
 
     async def publish(self, event: ExecutionEvent) -> None:
-        """Dispatch ``event`` to every matching handler, awaiting all of them."""
+        """Dispatch ``event`` to every matching handler, awaiting all of them.
+
+        A handler's own failure never propagates out of ``publish``: handlers
+        are isolated from each other and from the publisher. A subscriber
+        (a notification, a metric, an error-workflow trigger) that raises must
+        not take down whatever published the event -- most critically the
+        executor, which reports a run's outcome right after publishing its
+        terminal event. Each failure is logged with the event kind and the
+        handler that raised, and every other handler still runs.
+        """
         if self._history_store is not None:
             try:
                 await self._history_store.append_event_record(
@@ -513,4 +529,15 @@ class EventBus:
                 *self._by_execution.get(event.execution_id, ()),
             ]
         if handlers:
-            await asyncio.gather(*(handler(event) for handler in handlers))
+            results = await asyncio.gather(
+                *(handler(event) for handler in handlers), return_exceptions=True
+            )
+            for handler, result in zip(handlers, results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.error(
+                        "event handler %s failed for %s event on execution %s",
+                        getattr(handler, "__qualname__", repr(handler)),
+                        event.kind,
+                        event.execution_id,
+                        exc_info=result,
+                    )

@@ -104,6 +104,38 @@ async def test_workflow_save_and_get_roundtrip(
     assert await repo.get(workflow.id) == workflow
 
 
+async def test_workflow_error_workflow_id_roundtrips(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlWorkflowRepository(session_factory)
+    handler = _workflow()
+    await repo.save(handler)
+    main = Workflow.create(
+        workflow_id=WorkflowId(uuid4()),
+        name="main",
+        nodes=[Node(id=NodeId("a"), node_type="a", name="a")],
+        edges=[],
+        error_workflow_id=handler.id,
+    )
+
+    await repo.save(main)
+
+    restored = await repo.get(main.id)
+    assert restored.error_workflow_id == handler.id
+    assert restored == main
+
+
+async def test_workflow_without_error_workflow_id_roundtrips_as_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlWorkflowRepository(session_factory)
+    workflow = _workflow()
+
+    await repo.save(workflow)
+
+    assert (await repo.get(workflow.id)).error_workflow_id is None
+
+
 async def test_workflow_graph_with_edges_roundtrips(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

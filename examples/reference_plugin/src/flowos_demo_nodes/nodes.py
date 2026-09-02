@@ -51,6 +51,29 @@ class SumNode(BaseNode):
         return NodeResult.success({"total": sum(values)})
 
 
+class WaitNode(BaseNode):
+    """Pauses the run until resumed with an external payload.
+
+    Demonstrates that ``NodeResult.suspend()`` behaves identically whether a
+    node runs in-process or, as this reference plugin does, in a separate OS
+    process: the host must report the pause as a pause, not as a completed
+    result with empty outputs.
+    """
+
+    manifest = NodeManifest(
+        node_type="flowos.demo.wait",
+        display_name="Wait",
+        description="Pauses the run here until resumed with a payload.",
+        category="demo",
+        icon="wait",
+        version="1.0.0",
+        effect=NodeEffect.PURE,
+    )
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.suspend(reason="demo pause")
+
+
 class UppercaseNode(BaseNode):
     """Uppercases a string delivered through an upstream output."""
 

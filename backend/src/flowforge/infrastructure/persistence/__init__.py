@@ -10,6 +10,7 @@ from flowforge.infrastructure.persistence.audit import SqlAuditLogRepository
 from flowforge.infrastructure.persistence.checkpoints import SqlCheckpointStore
 from flowforge.infrastructure.persistence.credentials import SqlCredentialRepository
 from flowforge.infrastructure.persistence.executions import SqlExecutionRepository
+from flowforge.infrastructure.persistence.schedules import SqlScheduleRepository
 from flowforge.infrastructure.persistence.users import SqlUserRepository
 from flowforge.infrastructure.persistence.workflows import SqlWorkflowRepository
 
@@ -18,6 +19,7 @@ __all__ = [
     "SqlCheckpointStore",
     "SqlCredentialRepository",
     "SqlExecutionRepository",
+    "SqlScheduleRepository",
     "SqlUserRepository",
     "SqlWorkflowRepository",
 ]

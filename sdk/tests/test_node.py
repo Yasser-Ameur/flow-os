@@ -190,6 +190,25 @@ def test_result_failure() -> None:
     assert result.outputs == {}
 
 
+def test_result_suspend() -> None:
+    result = NodeResult.suspend(reason="waiting for approval")
+    assert result.suspended
+    assert result.reason == "waiting for approval"
+    assert result.outputs == {}
+    assert result.error is None
+
+
+def test_result_suspend_without_reason() -> None:
+    result = NodeResult.suspend()
+    assert result.suspended
+    assert result.reason is None
+
+
+def test_result_success_and_failure_are_not_suspended() -> None:
+    assert not NodeResult.success({"a": 1}).suspended
+    assert not NodeResult.failure("boom").suspended
+
+
 def test_result_outputs_are_read_only() -> None:
     result = NodeResult.success({"a": 1})
     with pytest.raises(TypeError):

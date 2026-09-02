@@ -17,6 +17,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Index,
     Integer,
     String,
     Text,
@@ -38,6 +39,7 @@ class WorkflowRow(Base):
     version: Mapped[int] = mapped_column(nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     webhook_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_workflow_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
     graph: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -57,6 +59,10 @@ class ExecutionRow(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     checkpoint: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    trigger: Mapped[str] = mapped_column(String(32), nullable=False, server_default="manual")
+    inputs: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    resume_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resume_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class ExecutionEventHistoryRow(Base):
@@ -90,6 +96,26 @@ class CredentialRow(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     credential_type: Mapped[str] = mapped_column(String(32), nullable=False)
     payload: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ScheduleRow(Base):
+    """A stored cron schedule bound to a workflow."""
+
+    __tablename__ = "schedules"
+    __table_args__ = (Index("ix_schedules_enabled_next_run_at", "enabled", "next_run_at"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    workflow_id: Mapped[UUID] = mapped_column(Uuid, nullable=False, index=True)
+    cron: Mapped[str] = mapped_column(String(255), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

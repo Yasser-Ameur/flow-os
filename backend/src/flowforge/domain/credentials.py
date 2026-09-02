@@ -26,6 +26,7 @@ class CredentialType(StrEnum):
     API_KEY = "api_key"
     BEARER = "bearer"
     BASIC = "basic"
+    OAUTH2_CLIENT_CREDENTIALS = "oauth2_client_credentials"
 
 
 def mask(payload: Mapping[str, str]) -> dict[str, str]:

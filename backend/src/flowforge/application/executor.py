@@ -29,6 +29,7 @@ from flowforge.application.credentials import (
 from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
     KIND_EXECUTION_FAILED,
+    KIND_EXECUTION_PAUSED,
     KIND_EXECUTION_RESUMED,
     KIND_EXECUTION_STARTED,
     KIND_EXECUTION_SUCCEEDED,
@@ -43,6 +44,7 @@ from flowforge.application.events import (
     KIND_NODE_SUCCEEDED,
     KIND_NODE_TIMED_OUT,
     KIND_NODE_UNKNOWN,
+    KIND_NODE_WAITING,
     KIND_ROUTE_EVALUATED,
     EventBus,
     ExecutionEvent,
@@ -287,6 +289,7 @@ class WorkflowExecutor:
             await self._publish(KIND_EXECUTION_STARTED)
 
         cancelled = False
+        paused = False
         failure: ExecutionError | None = None
         try:
             for batch in self._plan.batches:
@@ -301,15 +304,21 @@ class WorkflowExecutor:
                     state = self._remember_state(state)
                 if failure is not None:
                     break
+                if state.waiting_node_id is not None:
+                    paused = True
+                    break
                 state, failure = await self._run_loops_after_batch(
                     batch,
                     state,
                     workflow_inputs,
                     on_checkpoint=on_checkpoint,
                 )
-                if failure is None:
+                if failure is None and state.waiting_node_id is None:
                     state = await self._checkpoint_frontier(state, on_checkpoint)
                 if failure is not None:
+                    break
+                if state.waiting_node_id is not None:
+                    paused = True
                     break
                 if self._cancel_event.is_set():
                     cancelled = True
@@ -328,6 +337,17 @@ class WorkflowExecutor:
         if cancelled:
             state = state.transition(ExecutionStatus.CANCELLED)
             await self._publish(KIND_EXECUTION_CANCELLED)
+        elif paused:
+            # A suspended node is a clean pause, not a failure: the run
+            # finished this attempt normally and is waiting on a decision
+            # rather than on more attempts. Checkpointed here (after the
+            # PAUSED transition) so the durable frontier reflects the status
+            # a resume will find, not the RUNNING status batches checkpoint
+            # under.
+            state = state.transition(ExecutionStatus.PAUSED)
+            state = self._remember_state(state)
+            state = await self._checkpoint_frontier(state, on_checkpoint)
+            await self._publish(KIND_EXECUTION_PAUSED)
         elif failure is not None:
             state = state.transition(ExecutionStatus.FAILED)
             state = replace(state, error=failure)
@@ -552,7 +572,8 @@ class WorkflowExecutor:
                 completed=completed,
                 on_checkpoint=on_checkpoint,
             )
-            if failure is not None or self._cancel_event.is_set():
+            paused = state.waiting_node_id is not None
+            if failure is not None or self._cancel_event.is_set() or paused:
                 return state, failure
         return state, None
 
@@ -676,7 +697,8 @@ class WorkflowExecutor:
                 )
                 if failure is None:
                     state = self._remember_state(state)
-                if failure is not None or self._cancel_event.is_set():
+                paused = state.waiting_node_id is not None
+                if failure is not None or self._cancel_event.is_set() or paused:
                     return state, failure
             completed = next_iteration
             state = state.with_loop_iteration(edge.edge_id, completed)
@@ -769,6 +791,15 @@ class WorkflowExecutor:
                 compiled, inputs, workflow_inputs, attempt, timeout_policy, iteration=iteration
             )
 
+            if outcome.kind == "suspended":
+                node_exec = node_exec.suspend(at=datetime.now(UTC))
+                await self._publish(
+                    KIND_NODE_WAITING,
+                    node_exec=node_exec,
+                    attempt=attempt,
+                    iteration=iteration,
+                )
+                return node_exec
             if outcome.kind == "succeeded":
                 assert outcome.result is not None
                 node_exec = replace(node_exec, output=dict(outcome.result.outputs))
@@ -973,6 +1004,8 @@ class WorkflowExecutor:
                         attempt=attempt,
                     ),
                 )
+            if result.suspended:
+                return _AttemptOutcome("suspended", result=result)
             if result.succeeded:
                 return _AttemptOutcome("succeeded", result=result)
             return _AttemptOutcome(

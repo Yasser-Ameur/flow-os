@@ -151,6 +151,64 @@ def test_cancel_rejects_terminal_node() -> None:
         done.cancel(at=_at())
 
 
+def test_suspend_marks_running_node_waiting() -> None:
+    running = _node().start(1, at=_at())
+    waiting = running.suspend(at=_at())
+    assert waiting.status is NodeStatus.WAITING
+    assert waiting.last_attempt is not None
+    assert waiting.last_attempt.status is NodeStatus.WAITING
+    assert waiting.last_attempt.finished_at is None
+
+
+def test_suspend_rejects_pending_node() -> None:
+    with pytest.raises(InvalidTransitionError, match="suspend"):
+        _node().suspend(at=_at())
+
+
+def test_suspend_rejects_already_waiting_node() -> None:
+    waiting = _node().start(1, at=_at()).suspend(at=_at())
+    with pytest.raises(InvalidTransitionError, match="suspend"):
+        waiting.suspend(at=_at())
+
+
+def test_resume_with_output_completes_a_waiting_node() -> None:
+    waiting = _node().start(1, at=_at()).suspend(at=_at())
+    resumed = waiting.resume_with_output({"decision": "approve"}, at=_at())
+    assert resumed.status is NodeStatus.SUCCEEDED
+    assert resumed.output == {"decision": "approve"}
+    assert resumed.last_attempt is not None
+    assert resumed.last_attempt.status is NodeStatus.SUCCEEDED
+    assert resumed.last_attempt.finished_at == _at()
+
+
+def test_resume_with_output_rejects_non_waiting_node() -> None:
+    running = _node().start(1, at=_at())
+    with pytest.raises(InvalidTransitionError, match="resume"):
+        running.resume_with_output({"a": 1}, at=_at())
+
+
+def test_cancel_a_waiting_node() -> None:
+    """A paused run's cancel route marks the waiting node CANCELLED directly
+    -- there is no active attempt to cancel cooperatively."""
+    waiting = _node().start(1, at=_at()).suspend(at=_at())
+    cancelled = waiting.cancel(at=_at())
+    assert cancelled.status is NodeStatus.CANCELLED
+    assert cancelled.last_attempt is not None
+    assert cancelled.last_attempt.status is NodeStatus.CANCELLED
+    assert cancelled.last_attempt.finished_at == _at()
+
+
+def test_waiting_node_id_finds_the_suspended_node() -> None:
+    waiting = _node("b").start(1, at=_at()).suspend(at=_at())
+    state = _execution_state().with_node(_node("a")).with_node(waiting)
+    assert state.waiting_node_id == NodeId("b")
+
+
+def test_waiting_node_id_is_none_without_a_waiting_node() -> None:
+    state = _execution_state().with_node(_node("a"))
+    assert state.waiting_node_id is None
+
+
 def test_last_attempt_is_none_before_start() -> None:
     assert _node().last_attempt is None
 
@@ -172,6 +230,31 @@ def test_execution_state_defaults_to_empty_nodes() -> None:
     assert state.nodes == {}
     assert state.finished_at is None
     assert state.error is None
+
+
+def test_trigger_and_inputs_default() -> None:
+    state = _execution_state()
+    assert state.trigger == "manual"
+    assert state.inputs == {}
+
+
+def test_trigger_and_inputs_round_trip() -> None:
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PENDING,
+        started_at=_at(),
+        trigger="cron",
+        inputs={"amount": 42, "nested": {"a": 1}},
+    )
+    assert state.trigger == "cron"
+    assert state.inputs == {"amount": 42, "nested": {"a": 1}}
+
+
+def test_inputs_are_read_only() -> None:
+    state = _execution_state()
+    with pytest.raises(TypeError):
+        state.inputs["a"] = 1  # type: ignore[index]
 
 
 def test_execution_transition_pending_to_running() -> None:

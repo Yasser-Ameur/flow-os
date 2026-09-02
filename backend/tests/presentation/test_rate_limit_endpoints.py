@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from flowforge.domain.execution import ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role
-from flowforge.domain.ids import NodeId, WorkflowId
+from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.presentation.api.auth import (
     LOGIN_RATE_LIMIT,
     LOGIN_RATE_WINDOW_SECONDS,
+)
+from flowforge.presentation.api.executions import (
+    RESUME_TOKEN_HEADER,
+    RESUME_TOKEN_RATE_LIMIT,
+    RESUME_TOKEN_RATE_WINDOW_SECONDS,
 )
 from flowforge.presentation.api.webhooks import (
     WEBHOOK_RATE_LIMIT,
@@ -140,3 +147,66 @@ async def test_webhook_throttled_past_limit(api: tuple[FastAPI, AsyncClient]) ->
     assert response.status_code == 429
     assert response.json()["detail"] == "rate limit exceeded"
     assert response.headers["retry-after"] == str(int(WEBHOOK_RATE_WINDOW_SECONDS))
+
+
+def _paused_state() -> ExecutionState:
+    return ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        resume_token="tok-rate-limit",
+    )
+
+
+async def test_unauthenticated_resume_accepted_up_to_limit(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    for _ in range(RESUME_TOKEN_RATE_LIMIT):
+        state = _paused_state()
+        await app.state.executions.save(state)
+        response = await client.post(
+            f"/executions/{state.execution_id}/resume",
+            headers={RESUME_TOKEN_HEADER: "tok-rate-limit"},
+        )
+        assert response.status_code == 202
+
+
+async def test_unauthenticated_resume_throttled_past_limit(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    for _ in range(RESUME_TOKEN_RATE_LIMIT):
+        state = _paused_state()
+        await app.state.executions.save(state)
+        await client.post(
+            f"/executions/{state.execution_id}/resume",
+            headers={RESUME_TOKEN_HEADER: "tok-rate-limit"},
+        )
+
+    extra = _paused_state()
+    await app.state.executions.save(extra)
+    response = await client.post(
+        f"/executions/{extra.execution_id}/resume",
+        headers={RESUME_TOKEN_HEADER: "tok-rate-limit"},
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "rate limit exceeded"
+    assert response.headers["retry-after"] == str(int(RESUME_TOKEN_RATE_WINDOW_SECONDS))
+
+
+async def test_authenticated_resume_is_not_rate_limited_by_the_token_budget(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """A JWT-authenticated resume never touches the unauthenticated budget."""
+    app, client = api
+    for _ in range(RESUME_TOKEN_RATE_LIMIT + 2):
+        state = _paused_state()
+        await app.state.executions.save(state)
+        response = await client.post(
+            f"/executions/{state.execution_id}/resume", headers=auth_headers
+        )
+        assert response.status_code == 202

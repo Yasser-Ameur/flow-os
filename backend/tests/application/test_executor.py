@@ -8,17 +8,17 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-import pytest
-
 from flowforge.application.compiler import compile_workflow
 from flowforge.application.events import (
     KIND_EXECUTION_CANCELLED,
+    KIND_EXECUTION_PAUSED,
     KIND_EXECUTION_RESUMED,
     KIND_EXECUTION_STARTED,
     KIND_EXECUTION_SUCCEEDED,
     KIND_NODE_FAILED,
     KIND_NODE_STARTED,
     KIND_NODE_SUCCEEDED,
+    KIND_NODE_WAITING,
     EventBus,
     ExecutionEvent,
 )
@@ -820,7 +820,125 @@ async def test_resume_failed_node_without_retry_does_not_rerun() -> None:
     assert len(state.nodes[NodeId("b")].attempts) == 1
 
 
-async def test_failing_event_handler_aborts_execution() -> None:
+async def test_suspended_node_pauses_execution() -> None:
+    calls: list[str] = []
+
+    async def a(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"x": 1})
+
+    async def wait(context: NodeContext) -> NodeResult:
+        return NodeResult.suspend(reason="need a decision")
+
+    async def c(context: NodeContext) -> NodeResult:
+        calls.append("c")
+        return NodeResult.success()
+
+    plan = _plan([_node("a"), _node("wait"), _node("c")], [_edge("a", "wait"), _edge("wait", "c")])
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    checkpoints: list[ExecutionState] = []
+
+    async def on_checkpoint(state: ExecutionState) -> None:
+        checkpoints.append(state)
+
+    state = await WorkflowExecutor(
+        plan=plan, registry=FakeRegistry({"a": a, "wait": wait, "c": c}), bus=bus
+    ).execute(on_checkpoint=on_checkpoint)
+
+    assert state.status is ExecutionStatus.PAUSED
+    assert state.nodes[NodeId("wait")].status is NodeStatus.WAITING
+    assert state.nodes[NodeId("c")].status is NodeStatus.PENDING
+    assert state.waiting_node_id == NodeId("wait")
+    assert calls == []
+    kinds = [event.kind for event in events]
+    assert KIND_NODE_WAITING in kinds
+    assert kinds[-1] == KIND_EXECUTION_PAUSED
+    # The job is acked cleanly -- nothing failed -- so no execution.failed event.
+    assert "execution.failed" not in kinds
+    assert checkpoints
+    assert checkpoints[-1].status is ExecutionStatus.PAUSED
+    assert checkpoints[-1].nodes[NodeId("wait")].status is NodeStatus.WAITING
+
+
+async def test_resume_delivers_payload_as_waiting_node_output() -> None:
+    async def wait(context: NodeContext) -> NodeResult:
+        raise AssertionError("a resumed wait node must not run again")
+
+    async def c(context: NodeContext) -> NodeResult:
+        return NodeResult.success({"seen": context.inputs["wait"]["decision"]})
+
+    plan = _plan([_node("wait"), _node("c")], [_edge("wait", "c")])
+    waiting_node = NodeExecution(NodeId("wait")).start(1).suspend()
+    resumed_node = waiting_node.resume_with_output({"decision": "approved"})
+    snapshot = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=plan.workflow_id,
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("wait"): resumed_node, NodeId("c"): NodeExecution(NodeId("c"))},
+    )
+    bus = EventBus()
+    events: list[ExecutionEvent] = []
+    await _record(bus, events)
+    state = await WorkflowExecutor(
+        plan=plan, registry=FakeRegistry({"wait": wait, "c": c}), bus=bus
+    ).execute(resume_from=snapshot)
+
+    assert state.status is ExecutionStatus.SUCCEEDED
+    assert state.nodes[NodeId("c")].output == {"seen": "approved"}
+    kinds = [event.kind for event in events]
+    assert KIND_EXECUTION_RESUMED in kinds
+
+
+async def test_ordering_ids_stay_monotone_across_pause_and_resume() -> None:
+    async def wait(context: NodeContext) -> NodeResult:
+        return NodeResult.suspend()
+
+    async def c(context: NodeContext) -> NodeResult:
+        return NodeResult.success()
+
+    plan = _plan([_node("wait"), _node("c")], [_edge("wait", "c")])
+    execution_id = ExecutionId(uuid4())
+    first_bus = EventBus()
+    first_events: list[ExecutionEvent] = []
+    await _record(first_bus, first_events)
+    paused = await WorkflowExecutor(
+        plan=plan, registry=FakeRegistry({"wait": wait, "c": c}), bus=first_bus
+    ).execute(execution_id=execution_id)
+    assert paused.status is ExecutionStatus.PAUSED
+
+    waiting_node = paused.nodes[NodeId("wait")]
+    resumed_node = waiting_node.resume_with_output({})
+    resumed_snapshot = replace(paused, nodes={**paused.nodes, NodeId("wait"): resumed_node})
+
+    second_bus = EventBus()
+    second_events: list[ExecutionEvent] = []
+    await _record(second_bus, second_events)
+    final = await WorkflowExecutor(
+        plan=plan, registry=FakeRegistry({"wait": wait, "c": c}), bus=second_bus
+    ).execute(
+        execution_id=execution_id,
+        resume_from=resumed_snapshot,
+        sequence_floor=paused.schedule_sequence,
+    )
+
+    assert final.status is ExecutionStatus.SUCCEEDED
+    all_sequences = [e.schedule_sequence for e in first_events] + [
+        e.schedule_sequence for e in second_events
+    ]
+    assert all_sequences == sorted(all_sequences)
+    assert all_sequences == list(range(1, len(all_sequences) + 1))
+
+
+async def test_failing_event_handler_does_not_abort_execution() -> None:
+    """A subscriber's own failure must not affect the run it is watching.
+
+    ``EventBus.publish`` isolates handlers from each other and from the
+    publisher; the executor must complete normally regardless of what a
+    subscriber does when it is notified.
+    """
+
     async def a(context: NodeContext) -> NodeResult:
         return NodeResult.success()
 
@@ -832,11 +950,13 @@ async def test_failing_event_handler_aborts_execution() -> None:
     bus.subscribe(boom)
     plan = _plan([_node("a")], [])
     executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus)
-    with pytest.raises(RuntimeError, match="subscriber failed"):
-        await executor.execute()
+
+    state = await executor.execute()
+
+    assert state.status is ExecutionStatus.SUCCEEDED
 
 
-async def test_unexpected_exception_fails_execution_and_reraises() -> None:
+async def test_a_subscriber_exploding_on_node_started_does_not_fail_the_run() -> None:
     async def a(context: NodeContext) -> NodeResult:
         return NodeResult.success()
 
@@ -849,8 +969,10 @@ async def test_unexpected_exception_fails_execution_and_reraises() -> None:
     bus.subscribe(boom)
     plan = _plan([_node("a")], [])
     executor = WorkflowExecutor(plan=plan, registry=FakeRegistry({"a": a}), bus=bus)
-    with pytest.raises(RuntimeError, match="subscriber exploded"):
-        await executor.execute()
+
+    state = await executor.execute()
+
+    assert state.status is ExecutionStatus.SUCCEEDED
 
 
 async def test_execution_started_event_carries_ids() -> None:

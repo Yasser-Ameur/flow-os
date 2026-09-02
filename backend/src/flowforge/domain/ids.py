@@ -37,3 +37,6 @@ CapabilityId = NewType("CapabilityId", str)
 
 PluginId = NewType("PluginId", UUID)
 """Unique identifier of a loaded plugin instance."""
+
+ScheduleId = NewType("ScheduleId", UUID)
+"""Identifier of a :class:`~flowforge.domain.schedule.Schedule`."""
