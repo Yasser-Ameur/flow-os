@@ -1,14 +1,15 @@
 """Optional live integration tests for the Pulse FlowOS nodes.
 
 These tests exercise the nodes against a real Pulse broker and skip
-automatically when none is reachable. They never depend on an external
-internet service: the probe only opens a TCP connection to the ``PULSE_ADDR``
-target (or the localhost default).
+automatically unless ``PULSE_ADDR`` is set and answers. They never depend on
+an external internet service: the probe only opens a TCP connection to that
+one target, and an unset variable means the suite is not opted in, whatever
+is listening on the default port.
 
 Start a Pulse broker first (``go run ./cmd/pulse`` inside the Pulse checkout,
 which listens on ``127.0.0.1:9090`` by default), then::
 
-    uv run --package flowforge pytest examples/pulse_nodes/tests -q
+    PULSE_ADDR=127.0.0.1:9090 uv run --package flowforge pytest examples/pulse_nodes/tests -q
 
 The suite is environment-gated, so it is safe (and green) to run without a
 live broker: reachability is probed once at import time.
@@ -26,11 +27,13 @@ from flowos_pulse_nodes.nodes import BrokerInfoNode, ConsumeNode, CreateTopicNod
 
 from flowforge_sdk import NodeContext, NodeResult
 
-PULSE_ADDR = os.environ.get("PULSE_ADDR", "127.0.0.1:9090")
+PULSE_ADDR = os.environ.get("PULSE_ADDR")
 _PROBE_TIMEOUT = 2.0
 
 
 def _broker_reachable() -> bool:
+    if not PULSE_ADDR:
+        return False
     host, _, port = PULSE_ADDR.rpartition(":")
     try:
         with socket.create_connection((host, int(port)), timeout=_PROBE_TIMEOUT):
@@ -41,7 +44,7 @@ def _broker_reachable() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _broker_reachable(),
-    reason=f"no reachable Pulse broker at {PULSE_ADDR} (set PULSE_ADDR)",
+    reason=f"no reachable Pulse broker at {PULSE_ADDR or '<unset>'} (set PULSE_ADDR)",
 )
 
 

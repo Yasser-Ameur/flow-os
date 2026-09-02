@@ -1,14 +1,16 @@
 """Optional live integration tests for the MiniGoogle FlowOS nodes.
 
 These tests exercise the nodes against a real MiniGoogle instance and skip
-automatically when none is reachable. They never depend on an external
-internet service: the probe only checks the ``MINIGOOGLE_URL`` target (or the
-localhost default).
+automatically unless ``MINIGOOGLE_URL`` is set and answers. They never depend
+on an external internet service: the probe only checks that one target, and
+an unset variable means the suite is not opted in, whatever is listening on
+the default port.
 
 Run a local MiniGoogle instance first (``java -jar build/libs/mini-google.jar``
 inside ``services/minigoogle``, or ``docker compose up minigoogle``), then::
 
-    uv run --package flowforge pytest examples/minigoogle_nodes/tests -q
+    MINIGOOGLE_URL=http://127.0.0.1:8080 uv run --package flowforge \
+        pytest examples/minigoogle_nodes/tests -q
 
 The suite is environment-gated, so it is safe (and green) to run without a
 live MiniGoogle: reachability is probed once at import time.
@@ -25,11 +27,13 @@ import pytest
 from flowforge_sdk import NodeContext, NodeResult
 from flowos_minigoogle_nodes.nodes import CrawlNode, SearchNode, StatsNode, SuggestNode
 
-MINIGOOGLE_URL = os.environ.get("MINIGOOGLE_URL", "http://127.0.0.1:8080")
+MINIGOOGLE_URL = os.environ.get("MINIGOOGLE_URL")
 _PROBE_TIMEOUT = 2.0
 
 
 def _instance_reachable() -> bool:
+    if not MINIGOOGLE_URL:
+        return False
     try:
         with httpx.Client(timeout=_PROBE_TIMEOUT) as client:
             response = client.get(f"{MINIGOOGLE_URL}/api/v1/health")
@@ -40,7 +44,9 @@ def _instance_reachable() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _instance_reachable(),
-    reason=f"no reachable MiniGoogle instance at {MINIGOOGLE_URL} (set MINIGOOGLE_URL)",
+    reason=(
+        f"no reachable MiniGoogle instance at {MINIGOOGLE_URL or '<unset>'} (set MINIGOOGLE_URL)"
+    ),
 )
 
 

@@ -1,14 +1,16 @@
 """Optional live integration tests for the NotiFly FlowOS nodes.
 
 These tests exercise the nodes against a real NotiFly instance and skip
-automatically when none is reachable. They never depend on an external
-internet service: the probe only checks the ``NOTIFLY_URL`` target (or the
-localhost default) and its database readiness endpoint.
+automatically unless ``NOTIFLY_URL`` is set and answers. They never depend on
+an external internet service: the probe only checks that one target and its
+database readiness endpoint, and an unset variable means the suite is not
+opted in, whatever is listening on the default port.
 
 Run a local NotiFly instance first (``uv run alembic upgrade head`` then
 ``uv run uvicorn notifly.main:app`` inside the NotiFly checkout), then::
 
-    uv run --package flowforge pytest examples/notifly_nodes/tests -q
+    NOTIFLY_URL=http://127.0.0.1:8000 uv run --package flowforge \
+        pytest examples/notifly_nodes/tests -q
 
 The suite is environment-gated, so it is safe (and green) to run without a
 live NotiFly: reachability is probed once at import time.
@@ -26,7 +28,7 @@ import pytest
 from flowforge_sdk import NodeContext, NodeResult
 from flowos_notifly_nodes.nodes import CancelNode, PollNode, PreviewNode, SendNode
 
-NOTIFLY_URL = os.environ.get("NOTIFLY_URL", "http://127.0.0.1:8000")
+NOTIFLY_URL = os.environ.get("NOTIFLY_URL")
 _PROBE_TIMEOUT = 2.0
 
 TEMPLATE_BODY = {
@@ -41,6 +43,8 @@ TEMPLATE_BODY = {
 
 
 def _instance_reachable() -> bool:
+    if not NOTIFLY_URL:
+        return False
     try:
         with httpx.Client(timeout=_PROBE_TIMEOUT) as client:
             response = client.get(f"{NOTIFLY_URL}/health/ready")
@@ -51,7 +55,7 @@ def _instance_reachable() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _instance_reachable(),
-    reason=f"no reachable NotiFly instance at {NOTIFLY_URL} (set NOTIFLY_URL)",
+    reason=f"no reachable NotiFly instance at {NOTIFLY_URL or '<unset>'} (set NOTIFLY_URL)",
 )
 
 
