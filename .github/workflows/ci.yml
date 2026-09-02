@@ -141,14 +141,19 @@ jobs:
           # `docker kill` + `docker start` of the *same* container keeps --
           # only `docker rm` would drop it, and the cleanup step here does
           # that solely after the suite has finished with the container.
+          #
+          # `appendonly no` goes in the file, never on the command line: a
+          # command-line flag is re-applied on every `docker start` and would
+          # override the `appendonly yes` that CONFIG REWRITE wrote into the
+          # file, so the restarted server would ignore its own AOF.
           mkdir -p /tmp/flowos-ci-redis
-          printf 'dir /data\n' > /tmp/flowos-ci-redis/redis.conf
+          printf 'dir /data\nappendonly no\n' > /tmp/flowos-ci-redis/redis.conf
           chmod 0777 /tmp/flowos-ci-redis
           chmod 0666 /tmp/flowos-ci-redis/redis.conf
           docker run -d --name flowos-ci-redis \
             -p 6379:6379 \
             -v /tmp/flowos-ci-redis:/usr/local/etc/redis \
-            redis:7-alpine redis-server /usr/local/etc/redis/redis.conf --appendonly no
+            redis:7-alpine redis-server /usr/local/etc/redis/redis.conf
 
       - name: Wait for PostgreSQL to accept connections
         run: |
