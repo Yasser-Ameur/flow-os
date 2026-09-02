@@ -217,11 +217,24 @@ class Nemesis:
             self._systemctl("kill", "-s", "SIGSTOP", "--kill-whom=all", self.unit)
 
     def resume(self) -> None:
-        """Thaw a paused unit: ``SIGCONT``, or ``docker unpause``."""
+        """Thaw a paused unit: ``SIGCONT``, or ``docker unpause``.
+
+        Idempotent, because teardown calls this unconditionally regardless of
+        which fault a test actually injected (see ``_revive`` in
+        ``conftest.py``). Sending ``SIGCONT`` to a process nobody stopped
+        succeeds trivially, but ``docker unpause`` on a container Docker does
+        not consider paused is a hard error -- so the Docker backend checks
+        first and only unpauses a container that is actually paused.
+        """
         if self._is_docker:
-            self._docker("unpause", self._container)
+            if self._is_paused():
+                self._docker("unpause", self._container)
         else:
             self._systemctl("kill", "-s", "SIGCONT", "--kill-whom=all", self.unit)
+
+    def _is_paused(self) -> bool:
+        out = self._docker("inspect", "-f", "{{.State.Paused}}", self._container, check=False)
+        return out.strip() == "true"
 
     def is_active(self) -> bool:
         """Report whether the controller currently considers the unit running."""

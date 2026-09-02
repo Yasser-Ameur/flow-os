@@ -121,7 +121,14 @@ jobs:
           # this suite performs, and that call fails outright ("the server is
           # running without a config file") against a plain
           # `redis-server --flags` invocation with no file backing it.
+          #
+          # redis:7-alpine's entrypoint execs redis-server as the image's
+          # unprivileged `redis` user (not root), which does not own a file
+          # the runner just created -- so the bind-mounted config also needs
+          # to be world-writable, or that same CONFIG REWRITE fails with
+          # "Permission denied" instead.
           printf '' > /tmp/flowos-ci-redis.conf
+          chmod 0666 /tmp/flowos-ci-redis.conf
           docker run -d --name flowos-ci-redis \
             -p 6379:6379 \
             -v /tmp/flowos-ci-redis.conf:/usr/local/etc/redis/redis.conf \

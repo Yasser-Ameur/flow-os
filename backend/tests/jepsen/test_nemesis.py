@@ -71,13 +71,36 @@ class TestDockerBackend:
             check=False,
         )
 
-    def test_pause_and_resume_use_docker_freezer(self) -> None:
+    def test_pause_uses_docker_freezer(self) -> None:
         nemesis = Nemesis("redis-server", controller="docker:flowos-ci-redis")
         with patch("jepsen.nemesis.subprocess.run", return_value=_completed()) as run:
             nemesis.pause()
+        run.assert_called_once_with(
+            ["docker", "pause", "flowos-ci-redis"], capture_output=True, check=False
+        )
+
+    def test_resume_unpauses_when_actually_paused(self) -> None:
+        nemesis = Nemesis("redis-server", controller="docker:flowos-ci-redis")
+        responses = [_completed(stdout=b"true\n"), _completed()]
+        with patch("jepsen.nemesis.subprocess.run", side_effect=responses) as run:
             nemesis.resume()
-        assert run.call_args_list[0].args[0] == ["docker", "pause", "flowos-ci-redis"]
-        assert run.call_args_list[1].args[0] == ["docker", "unpause", "flowos-ci-redis"]
+        assert [call.args[0][1] for call in run.call_args_list] == ["inspect", "unpause"]
+
+    def test_resume_is_a_noop_when_not_paused(self) -> None:
+        """Teardown calls resume() unconditionally (see conftest._revive), so
+        a container that was only killed -- never paused -- must not error
+        out: ``docker unpause`` on a non-paused container is a hard error,
+        unlike ``SIGCONT`` on a systemd unit that was never stopped."""
+        nemesis = Nemesis("redis-server", controller="docker:flowos-ci-redis")
+        with patch(
+            "jepsen.nemesis.subprocess.run", return_value=_completed(stdout=b"false\n")
+        ) as run:
+            nemesis.resume()
+        run.assert_called_once_with(
+            ["docker", "inspect", "-f", "{{.State.Paused}}", "flowos-ci-redis"],
+            capture_output=True,
+            check=False,
+        )
 
     def test_start_waits_for_reachability_probe(self) -> None:
         probe_calls = {"n": 0}
@@ -149,6 +172,30 @@ class TestDockerBackend:
         with patch("jepsen.nemesis.subprocess.run", side_effect=responses) as run:
             nemesis.crash()
         assert [call.args[0][1] for call in run.call_args_list] == ["kill", "start", "inspect"]
+
+    def test_revive_after_kill_does_not_unpause_a_running_container(self) -> None:
+        """Reproduces the CI failure: conftest._revive() calls resume() then,
+        if not active, start() -- for a container that was killed (not
+        paused), resume() must be a no-op rather than raise, and start()
+        must still bring it back."""
+        nemesis = Nemesis("redis-server", controller="docker:flowos-ci-redis")
+        responses = [
+            _completed(stdout=b"false\n"),  # resume(): inspect Paused -> false
+            _completed(stdout=b"false\n"),  # is_active(): inspect Running -> false
+            _completed(),  # start()
+            _completed(stdout=b"true\n"),  # wait_active(): inspect Running -> true
+        ]
+        with patch("jepsen.nemesis.subprocess.run", side_effect=responses) as run:
+            nemesis.resume()
+            if not nemesis.is_active():
+                nemesis.start()
+            nemesis.wait_active()
+        assert [call.args[0][1] for call in run.call_args_list] == [
+            "inspect",
+            "inspect",
+            "start",
+            "inspect",
+        ]
 
 
 class TestSystemdBackendUnchanged:
