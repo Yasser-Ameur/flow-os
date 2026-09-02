@@ -276,3 +276,194 @@ async def test_ignores_a_still_running_child() -> None:
     await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
 
     assert scheduler.submissions == []
+
+
+async def test_ignores_a_child_the_repository_no_longer_has() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    await completion.handle(
+        _event(KIND_EXECUTION_SUCCEEDED, ExecutionId(uuid4()), WorkflowId(uuid4()))
+    )
+
+    assert scheduler.submissions == []
+
+
+async def test_ignores_a_child_whose_parent_no_longer_exists() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id,
+        parent_execution_id=ExecutionId(uuid4()),
+        status=ExecutionStatus.SUCCEEDED,
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
+
+    assert scheduler.submissions == []
+
+
+async def test_ignores_a_paused_parent_with_no_waiting_node() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    parent_id = ExecutionId(uuid4())
+    parent = ExecutionState(
+        execution_id=parent_id,
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+    )
+    await executions.save(parent)
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.SUCCEEDED
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
+
+    assert scheduler.submissions == []
+
+
+async def test_ignores_a_parent_whose_snapshot_nodes_is_not_a_list() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    parent_id = ExecutionId(uuid4())
+    waiting_node = NodeExecution(node_id=NodeId("call"), status=NodeStatus.WAITING)
+    parent = ExecutionState(
+        execution_id=parent_id,
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("call"): waiting_node},
+        workflow_snapshot={"nodes": "not-a-list"},
+    )
+    await executions.save(parent)
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.SUCCEEDED
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
+
+    assert scheduler.submissions == []
+
+
+async def test_ignores_a_parent_whose_snapshot_has_no_matching_node() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    parent_id = ExecutionId(uuid4())
+    waiting_node = NodeExecution(node_id=NodeId("call"), status=NodeStatus.WAITING)
+    parent = ExecutionState(
+        execution_id=parent_id,
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("call"): waiting_node},
+        workflow_snapshot={"nodes": [{"id": "some-other-node", "node_type": "core.workflow.call"}]},
+    )
+    await executions.save(parent)
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.SUCCEEDED
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
+
+    assert scheduler.submissions == []
+
+
+async def test_synthesizes_a_runtime_error_for_a_failed_child_with_no_error_recorded() -> None:
+    """A failed child that never got an ``ExecutionError`` attached still
+    produces a well-formed failure payload for the parent."""
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    parent_id = ExecutionId(uuid4())
+    await executions.save(_parent_state(execution_id=parent_id))
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.FAILED
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_FAILED, child_id, child.workflow_id))
+
+    submission = scheduler.submissions[0]
+    error = submission["fail_error"]
+    assert error.kind is ErrorKind.RUNTIME
+    assert str(child_id) in error.message
+    assert "failed" in error.message
+
+
+async def test_synthesizes_a_cancelled_error_for_a_cancelled_child_with_no_error_recorded() -> None:
+    executions = InMemoryExecutionRepository()
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)
+
+    parent_id = ExecutionId(uuid4())
+    await executions.save(_parent_state(execution_id=parent_id))
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.CANCELLED
+    )
+    await executions.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_CANCELLED, child_id, child.workflow_id))
+
+    submission = scheduler.submissions[0]
+    error = submission["fail_error"]
+    assert error.kind is ErrorKind.CANCELLED
+    assert str(child_id) in error.message
+
+
+class _AlwaysFailTransitionRepo:
+    """Wraps a real repository but loses every ``transition`` race."""
+
+    def __init__(self, inner: InMemoryExecutionRepository) -> None:
+        self._inner = inner
+
+    async def transition(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_loses_the_resume_cas_race_and_does_not_submit() -> None:
+    inner = InMemoryExecutionRepository()
+    executions = _AlwaysFailTransitionRepo(inner)
+    scheduler = RecordingScheduler()
+    completion = WorkflowCallCompletion(executions, scheduler)  # type: ignore[arg-type]
+
+    parent_id = ExecutionId(uuid4())
+    await inner.save(_parent_state(execution_id=parent_id))
+
+    child_id = ExecutionId(uuid4())
+    child = _child_state(
+        execution_id=child_id, parent_execution_id=parent_id, status=ExecutionStatus.SUCCEEDED
+    )
+    await inner.save(child)
+
+    await completion.handle(_event(KIND_EXECUTION_SUCCEEDED, child_id, child.workflow_id))
+
+    assert scheduler.submissions == []

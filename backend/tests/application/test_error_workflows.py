@@ -164,3 +164,61 @@ async def test_missing_error_workflow_logs_warning_and_returns(
 
     assert scheduler.submissions == []
     assert str(missing_id) in caplog.text
+
+
+async def test_unknown_failed_workflow_does_nothing() -> None:
+    """The workflow named by the event no longer exists (e.g. deleted)."""
+    workflows = InMemoryWorkflowRepository()
+    scheduler = RecordingScheduler()
+    trigger = ErrorWorkflowTrigger(workflows, scheduler)
+
+    await trigger.handle(
+        ExecutionEvent(
+            kind=KIND_EXECUTION_FAILED,
+            execution_id=ExecutionId(uuid4()),
+            workflow_id=WorkflowId(uuid4()),
+        )
+    )
+
+    assert scheduler.submissions == []
+
+
+async def test_with_no_executions_repository_never_treats_the_run_as_an_error_trigger() -> None:
+    """Without an executions repo, the recursion guard degrades to "never
+    an error run" rather than failing closed."""
+    workflows = InMemoryWorkflowRepository()
+    handler = _workflow(name="handler")
+    await workflows.save(handler)
+    main = _workflow(error_workflow_id=handler.id)
+    await workflows.save(main)
+    scheduler = RecordingScheduler()
+    trigger = ErrorWorkflowTrigger(workflows, scheduler)  # no executions repo
+
+    await trigger.handle(
+        ExecutionEvent(
+            kind=KIND_EXECUTION_FAILED, execution_id=ExecutionId(uuid4()), workflow_id=main.id
+        )
+    )
+
+    assert len(scheduler.submissions) == 1
+    assert scheduler.submissions[0]["workflow_id"] == handler.id
+
+
+async def test_a_failed_execution_the_repository_no_longer_has_is_not_an_error_trigger() -> None:
+    workflows = InMemoryWorkflowRepository()
+    handler = _workflow(name="handler")
+    await workflows.save(handler)
+    main = _workflow(error_workflow_id=handler.id)
+    await workflows.save(main)
+    executions = InMemoryExecutionRepository()  # execution never saved
+    scheduler = RecordingScheduler()
+    trigger = ErrorWorkflowTrigger(workflows, scheduler, executions)  # type: ignore[arg-type]
+
+    await trigger.handle(
+        ExecutionEvent(
+            kind=KIND_EXECUTION_FAILED, execution_id=ExecutionId(uuid4()), workflow_id=main.id
+        )
+    )
+
+    assert len(scheduler.submissions) == 1
+    assert scheduler.submissions[0]["workflow_id"] == handler.id

@@ -19,7 +19,7 @@ from flowforge.domain.execution import (
     NodeExecution,
     NodeStatus,
 )
-from flowforge.domain.identity import Role
+from flowforge.domain.identity import Permission, Role
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 from flowforge.domain.workflow import Node, Workflow
 from flowforge.presentation.api.executions import RESUME_TOKEN_HEADER
@@ -707,3 +707,324 @@ async def test_execution_read_hides_resume_token_without_execute_permission(
     assert response.status_code == 200
     assert response.json()["resume_token"] is None
     assert response.json()["resume_url"] is None
+
+
+# --- cancel: 404, races, and best-effort checkpoint fix-up ------------------
+
+
+async def test_cancel_unknown_execution_returns_404(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    _, client = api
+
+    response = await client.post(f"/executions/{uuid4()}/cancel", headers=auth_headers)
+
+    assert response.status_code == 404
+
+
+class _AlwaysFailTransitionRepo:
+    """Wraps a real repository but loses every ``transition`` race."""
+
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    async def transition(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_cancel_a_paused_execution_losing_the_cas_race_is_409(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+    app.state.executions = _AlwaysFailTransitionRepo(executions)
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 409
+
+
+class _AlwaysFailRequestCancelRepo:
+    """Wraps a real repository but always loses the durable-cancel race."""
+
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+    async def request_cancel(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_cancel_a_running_execution_losing_the_race_is_409(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.RUNNING)
+    await executions.save(state)
+    app.state.executions = _AlwaysFailRequestCancelRepo(executions)
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 409
+
+
+async def test_cancel_a_paused_execution_with_no_checkpoint_service_still_succeeds(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+    app.state.checkpoints = None
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 202
+    cancelled = await executions.get(state.execution_id)
+    assert cancelled.status is ExecutionStatus.CANCELLED
+
+
+async def test_cancel_a_paused_execution_with_a_stale_terminal_checkpoint_still_succeeds(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    """The checkpoint can lag the executions row: if it already reflects a
+    terminal outcome, transitioning it to ``CANCELLED`` raises
+    ``InvalidTransitionError`` -- best-effort fix-up gives up cleanly, and the
+    row itself (already the fencing truth) still moves to ``CANCELLED``."""
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+    stale_checkpoint_state = ExecutionState(
+        execution_id=state.execution_id,
+        workflow_id=state.workflow_id,
+        status=ExecutionStatus.SUCCEEDED,
+        started_at=state.started_at,
+    )
+    await app.state.checkpoints.save(
+        ExecutionCheckpoint(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            workflow_version=1,
+            state=stale_checkpoint_state,
+        )
+    )
+
+    response = await client.post(f"/executions/{state.execution_id}/cancel", headers=auth_headers)
+
+    assert response.status_code == 202
+    cancelled = await executions.get(state.execution_id)
+    assert cancelled.status is ExecutionStatus.CANCELLED
+    checkpoint = await app.state.checkpoints.get(state.execution_id)
+    assert checkpoint.state.status is ExecutionStatus.SUCCEEDED
+
+
+# --- resume form: rate limiting and the waiting-node config lookup ---------
+
+
+class _AlwaysDenyRateLimiter:
+    async def allow(self, key: str, *, limit: int, window_seconds: float) -> bool:
+        return False
+
+
+async def test_resume_form_get_is_rate_limited(api: tuple[FastAPI, AsyncClient]) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-rl")
+    await executions.save(state)
+    app.state.rate_limiter = _AlwaysDenyRateLimiter()
+
+    response = await client.get(
+        f"/executions/{state.execution_id}/resume", params={"token": "tok-rl"}
+    )
+
+    assert response.status_code == 429
+
+
+async def test_resume_form_with_no_waiting_node_shows_bare_continue_button(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = replace(_state(status=ExecutionStatus.PAUSED), resume_token="tok-nonode")
+    await executions.save(state)
+
+    response = await client.get(
+        f"/executions/{state.execution_id}/resume", params={"token": "tok-nonode"}
+    )
+
+    assert response.status_code == 200
+    assert "<select" not in response.text
+
+
+async def test_resume_form_with_non_list_snapshot_nodes_shows_bare_continue_button(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        workflow_snapshot={"name": "wf"},  # no "nodes" key at all
+        nodes={NodeId("w"): NodeExecution(NodeId("w")).start(1).suspend()},
+        resume_token="tok-badsnap",
+    )
+    await executions.save(state)
+
+    response = await client.get(
+        f"/executions/{state.execution_id}/resume", params={"token": "tok-badsnap"}
+    )
+
+    assert response.status_code == 200
+    assert "<select" not in response.text
+
+
+async def test_resume_form_with_no_matching_snapshot_node_shows_bare_continue_button(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        workflow_snapshot={"name": "wf", "nodes": [{"id": "other-node"}]},
+        nodes={NodeId("w"): NodeExecution(NodeId("w")).start(1).suspend()},
+        resume_token="tok-nomatch",
+    )
+    await executions.save(state)
+
+    response = await client.get(
+        f"/executions/{state.execution_id}/resume", params={"token": "tok-nomatch"}
+    )
+
+    assert response.status_code == 200
+    assert "<select" not in response.text
+
+
+# --- POST resume: JSON body errors and bearer-token error branches --------
+
+
+async def test_resume_with_invalid_json_body_is_422(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume",
+        content=b"{not valid json",
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "invalid JSON body"
+
+
+async def test_resume_with_invalid_payload_shape_is_422(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume",
+        json={"payload": "not-an-object"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+
+
+async def test_resume_with_invalid_bearer_token_is_401(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    response = await client.post(
+        f"/executions/{state.execution_id}/resume",
+        headers={"Authorization": "Bearer garbage-token"},
+    )
+
+    assert response.status_code == 401
+
+
+async def test_resume_with_bearer_token_missing_permission_is_403(
+    api: tuple[FastAPI, AsyncClient],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+
+    auth = app.state.auth
+    viewer = await auth.create_user(
+        email="viewer2@example.com", password="s3cret-password", roles=[Role.VIEWER]
+    )
+    assert not viewer.has_permission(Permission.WORKFLOW_EXECUTE)
+    viewer_headers = {"Authorization": f"Bearer {auth.issue_token(user_id=viewer.id)}"}
+
+    response = await client.post(f"/executions/{state.execution_id}/resume", headers=viewer_headers)
+
+    assert response.status_code == 403
+
+
+class _StaleReadRepo:
+    """Always returns a cached snapshot from ``get``, delegating everything else.
+
+    Simulates a resume request racing a second one: both read the same
+    (already-stale) ``paused`` snapshot, so both pass the status check, but
+    only the first wins the real compare-and-swap in ``transition``.
+    """
+
+    def __init__(self, inner: object, cached: ExecutionState) -> None:
+        self._inner = inner
+        self._cached = cached
+
+    async def get(self, execution_id: ExecutionId) -> ExecutionState:
+        return self._cached
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_resume_racing_a_stale_read_loses_the_transition_cas(
+    api: tuple[FastAPI, AsyncClient],
+    auth_headers: dict[str, str],
+) -> None:
+    app, client = api
+    executions: InMemoryExecutionRepository = app.state.executions
+    state = _state(status=ExecutionStatus.PAUSED)
+    await executions.save(state)
+    app.state.executions = _StaleReadRepo(executions, state)
+
+    first = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+    second = await client.post(f"/executions/{state.execution_id}/resume", headers=auth_headers)
+
+    assert first.status_code == 202
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "not_paused"

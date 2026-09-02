@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import signal
-from typing import TYPE_CHECKING
+
+import pytest
 
 from flowforge.cli import main
+from flowforge.cli import worker as worker_module
 from flowforge.cli.worker import _run
 from flowforge.config import Settings
-
-if TYPE_CHECKING:
-    import pytest
 
 
 def test_worker_group_is_dispatched(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -80,3 +80,29 @@ async def test_run_falls_back_to_signal_signal_when_add_signal_handler_unavailab
     await asyncio.wait_for(task, timeout=5)
 
     assert stop.is_set()
+
+
+def test_worker_main_parses_args_and_drives_asyncio_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``worker.main`` builds settings from the environment and hands ``_run``
+    to ``asyncio.run`` -- exercised here with ``asyncio.run`` stubbed so the
+    test does not actually block forever on the real worker lifespan."""
+    calls: list[object] = []
+
+    def fake_run(coro: object) -> None:
+        calls.append(coro)
+        coro.close()  # avoid a "coroutine was never awaited" warning
+
+    monkeypatch.setattr(worker_module.asyncio, "run", fake_run)
+
+    assert worker_module.main([]) == 0
+    assert len(calls) == 1
+
+
+def test_worker_main_rejects_unknown_arguments() -> None:
+    with pytest.raises(SystemExit):
+        worker_module.main(["--not-a-real-flag"])
+
+
+def test_cli_dunder_main_module_imports_cleanly() -> None:
+    """``python -m flowforge.cli`` -- importing the module must not fail."""
+    importlib.import_module("flowforge.cli.__main__")

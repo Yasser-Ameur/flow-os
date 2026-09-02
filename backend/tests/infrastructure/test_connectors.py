@@ -133,6 +133,166 @@ def test_good_directory_loads_cleanly(tmp_path: Path) -> None:
     assert set(loaded) == {"acme"}
 
 
+def test_unreadable_connector_file_fails_to_load(tmp_path: Path) -> None:
+    with pytest.raises(ConnectorDefinitionError, match="cannot read file"):
+        load_connector_file(tmp_path)  # a directory, not a file: read_text raises OSError
+
+
+def test_invalid_json_fails_to_load(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ConnectorDefinitionError, match="invalid JSON"):
+        load_connector_file(path)
+
+
+def test_non_object_json_fails_to_load(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ConnectorDefinitionError, match="must be a JSON object"):
+        load_connector_file(path)
+
+
+def test_missing_base_url_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    del data["base_url"]
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="base_url"):
+        load_connector_file(path)
+
+
+def test_auth_not_object_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["auth"] = "bearer"
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="'auth' must be an object"):
+        load_connector_file(path)
+
+
+def test_invalid_host_allowlist_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["host_allowlist"] = ["ok", 5]
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="host_allowlist"):
+        load_connector_file(path)
+
+
+def test_empty_operations_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"] = {}
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="'operations' must be a non-empty object"):
+        load_connector_file(path)
+
+
+def test_invalid_operation_id_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["1bad"] = data["operations"].pop("ping")
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="must be a valid identifier"):
+        load_connector_file(path)
+
+
+def test_operation_not_object_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"] = "not-a-dict"
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="must be an object"):
+        load_connector_file(path)
+
+
+def test_missing_path_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    del data["operations"]["ping"]["path"]
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="missing 'path'"):
+        load_connector_file(path)
+
+
+def test_config_schema_not_object_type_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["config_schema"] = {"type": "array"}
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="config_schema"):
+        load_connector_file(path)
+
+
+def test_config_schema_properties_not_object_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["config_schema"] = {"type": "object", "properties": "nope"}
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match=r"config_schema\.properties"):
+        load_connector_file(path)
+
+
+def test_config_field_missing_title_or_description_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["config_schema"] = {
+        "type": "object",
+        "properties": {"foo": {"type": "string"}},
+    }
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="must have 'title' and 'description'"):
+        load_connector_file(path)
+
+
+def test_request_not_object_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["request"] = "nope"
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="'request' must be an object"):
+        load_connector_file(path)
+
+
+def test_request_section_not_object_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["request"] = {"query": "nope"}
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match=r"request\.query must be an object"):
+        load_connector_file(path)
+
+
+def test_output_invalid_fails_to_load(tmp_path: Path) -> None:
+    data = _valid_definition()
+    data["operations"]["ping"]["output"] = {"path": 5}
+    path = _write(tmp_path, "bad.json", data)
+    with pytest.raises(ConnectorDefinitionError, match="'output' must be an object"):
+        load_connector_file(path)
+
+
+# --- templating / extraction helpers ----------------------------------------
+
+
+def test_render_connector_value_recurses_dicts_and_lists() -> None:
+    scope = {"config": {"x": 5, "y": "hi"}}
+    rendered = connectors_module.render_connector_value(
+        {"a": "$config.x", "b": ["$config.y", "literal", 7]}, scope
+    )
+    assert rendered == {"a": 5, "b": ["hi", "literal", 7]}
+
+
+def test_extract_pointer_returns_indexed_list_item() -> None:
+    assert connectors_module._extract_pointer({"a": [1, 2, 3]}, "a/1") == 2
+
+
+def test_extract_pointer_returns_none_for_non_integer_index() -> None:
+    assert connectors_module._extract_pointer({"a": [1, 2, 3]}, "a/x") is None
+
+
+def test_extract_pointer_returns_none_for_out_of_range_index() -> None:
+    assert connectors_module._extract_pointer({"a": [1, 2, 3]}, "a/9") is None
+
+
+def test_extract_pointer_returns_none_for_non_container() -> None:
+    assert connectors_module._extract_pointer("scalar", "a") is None
+
+
+def test_credential_type_bucket_maps_oauth2_authorization_code() -> None:
+    assert (
+        connectors_module._credential_type_bucket("oauth2_authorization_code")
+        == "oauth2_client_credentials"
+    )
+
+
 # --- registry parity -----------------------------------------------------
 
 
@@ -290,6 +450,36 @@ async def test_api_error_maps_to_failure_with_status_and_bounded_excerpt_no_secr
     assert "Not Found" in error
     assert "gh-tok" not in error
     assert "authorization" not in error.lower()
+
+
+async def test_discord_webhook_missing_url_fails_without_request() -> None:
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200)
+
+    node = connectors_module.Discord_execute_webhook(transport=_transport(handler))
+    result = await node.run(_context(config={"content": "hi"}))
+    assert not result.succeeded
+    assert "webhook_url" in (result.error or "")
+    assert not called
+
+
+async def test_request_transport_error_maps_to_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    node = connectors_module.Slack_send_message(transport=_transport(handler))
+    result = await node.run(
+        _context(
+            config={"channel": "C1", "text": "hi"},
+            credentials={"credential": {"value": "xoxb-tok"}},
+        )
+    )
+    assert not result.succeeded
+    assert "request failed" in (result.error or "")
 
 
 async def test_slack_conversations_list_is_read_only_get() -> None:

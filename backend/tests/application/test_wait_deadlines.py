@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from flowforge.application.events import EventBus, ExecutionEvent
 from flowforge.application.scheduler import Scheduler
-from flowforge.application.wait_deadlines import WaitDeadlineSweeper
+from flowforge.application.wait_deadlines import WaitDeadlineSweeper, _on_timeout_policy
 from flowforge.domain.checkpoint import CHECKPOINT_SCHEMA_VERSION, ExecutionCheckpoint
 from flowforge.domain.execution import (
     ErrorKind,
@@ -435,6 +435,131 @@ async def test_at_mode_deadline_is_the_configured_instant() -> None:
 
     stored = await executions.get(execution_id)
     assert stored.resume_deadline == resume_at
+
+
+def test_on_timeout_policy_defaults_when_no_waiting_node() -> None:
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+    )
+    assert _on_timeout_policy(state) == "fail"
+
+
+def test_on_timeout_policy_defaults_when_snapshot_nodes_is_not_a_list() -> None:
+    waiting_node = NodeExecution(node_id=NodeId("wait"), status=NodeStatus.WAITING)
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("wait"): waiting_node},
+        workflow_snapshot={"nodes": "not-a-list"},
+    )
+    assert _on_timeout_policy(state) == "fail"
+
+
+def test_on_timeout_policy_defaults_when_no_matching_snapshot_node() -> None:
+    waiting_node = NodeExecution(node_id=NodeId("wait"), status=NodeStatus.WAITING)
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.PAUSED,
+        started_at=datetime.now(UTC),
+        nodes={NodeId("wait"): waiting_node},
+        workflow_snapshot={"nodes": [{"id": "some-other-node"}]},
+    )
+    assert _on_timeout_policy(state) == "fail"
+
+
+class _AlwaysFailTransitionRepo:
+    """Wraps a real repository but loses every ``transition`` race."""
+
+    def __init__(self, inner: InMemoryExecutionRepository) -> None:
+        self._inner = inner
+
+    async def transition(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_sweeper_skips_an_expired_wait_that_loses_the_claim_race() -> None:
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="fail")
+    checkpoints = InMemoryCheckpointStore()
+    inner = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, inner, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    racy_executions = _AlwaysFailTransitionRepo(inner)
+    sweeper = WaitDeadlineSweeper(racy_executions, scheduler)  # type: ignore[arg-type]
+
+    assert await sweeper.tick() == 0
+    assert (await inner.get(execution_id)).status is ExecutionStatus.PAUSED
+
+
+class _FailingFailWaitScheduler:
+    def __init__(self, inner: Scheduler) -> None:
+        self._inner = inner
+
+    async def fail_expired_wait(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_sweeper_logs_and_skips_when_fail_expired_wait_raises() -> None:
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="fail")
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    sweeper = WaitDeadlineSweeper(
+        executions,
+        _FailingFailWaitScheduler(scheduler),  # type: ignore[arg-type]
+    )
+
+    assert await sweeper.tick() == 0
+    # The claim CAS already moved the row to PENDING before the failure --
+    # the sweeper does not roll it back on an unexpected scheduler error.
+    assert (await executions.get(execution_id)).status is ExecutionStatus.PENDING
+
+
+class _FailingSubmitScheduler:
+    def __init__(self, inner: Scheduler) -> None:
+        self._inner = inner
+
+    async def submit(self, *args: object, **kwargs: object) -> str:
+        raise RuntimeError("boom")
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+async def test_sweeper_logs_and_skips_when_submit_raises() -> None:
+    queue = MemoryJobQueue()
+    workflow = _workflow(timeout_seconds=0, on_timeout="continue")
+    checkpoints = InMemoryCheckpointStore()
+    executions = InMemoryExecutionRepository()
+    scheduler = _scheduler(queue, workflow, checkpoints, executions, EventBus())
+    execution_id = ExecutionId(uuid4())
+    await _pause(scheduler, workflow, execution_id)
+
+    sweeper = WaitDeadlineSweeper(
+        executions,
+        _FailingSubmitScheduler(scheduler),  # type: ignore[arg-type]
+    )
+
+    assert await sweeper.tick() == 0
+    assert (await executions.get(execution_id)).status is ExecutionStatus.PENDING
 
 
 async def test_at_mode_forces_continue_on_expiry() -> None:

@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
+from flowforge.application import events as events_module
 from flowforge.application.events import (
     KIND_EXECUTION_STARTED,
     KIND_EXECUTION_SUCCEEDED,
     KIND_NODE_FAILED,
     EventBus,
     ExecutionEvent,
+    StoredEventRecords,
     event_from_record,
     event_to_record,
     safe_debug_value,
 )
+from flowforge.domain.execution import ErrorKind, ExecutionError
 from flowforge.domain.ids import ExecutionId, NodeId, WorkflowId
 
 
@@ -297,3 +301,286 @@ async def test_publish_never_raises_out_of_a_single_failing_subscriber() -> None
     bus.subscribe(failing)
 
     await bus.publish(_event())  # must not raise
+
+
+# --- EventBus construction guards -------------------------------------------
+
+
+def test_event_bus_rejects_non_positive_history_limit() -> None:
+    with pytest.raises(ValueError, match="history_limit"):
+        EventBus(history_limit=0)
+
+
+def test_event_bus_rejects_non_positive_max_execution_histories() -> None:
+    with pytest.raises(ValueError, match="max_execution_histories"):
+        EventBus(max_execution_histories=0)
+
+
+# --- safe_debug_value edge cases --------------------------------------------
+
+
+def test_safe_debug_value_rejects_non_positive_limits() -> None:
+    with pytest.raises(ValueError, match="safe debug limits"):
+        safe_debug_value("x", max_chars=0)
+
+
+def test_safe_debug_value_decodes_bytes() -> None:
+    assert safe_debug_value(b"hello") == "hello"
+
+
+def test_safe_debug_value_stringifies_non_finite_floats() -> None:
+    assert safe_debug_value(float("inf")) == "inf"
+    assert safe_debug_value(float("nan")) == "nan"
+
+
+def test_safe_debug_value_falls_back_to_repr_for_unknown_objects() -> None:
+    class Plain:
+        def __repr__(self) -> str:
+            return "Plain()"
+
+    assert safe_debug_value(Plain()) == "Plain()"
+
+
+def test_safe_debug_value_renders_datetime_as_isoformat() -> None:
+    when = datetime(2024, 1, 1, tzinfo=UTC)
+    assert safe_debug_value(when) == when.isoformat()
+
+
+def test_safe_debug_value_renders_uuid_and_enum_by_value() -> None:
+    uid = uuid4()
+    assert safe_debug_value(uid) == str(uid)
+    assert safe_debug_value(ErrorKind.TIMEOUT) == ErrorKind.TIMEOUT.value
+
+
+def test_safe_debug_value_caps_recursion_depth() -> None:
+    nested: dict[str, object] = {}
+    cursor = nested
+    for _ in range(10):
+        cursor["child"] = {}
+        cursor = cursor["child"]  # type: ignore[assignment]
+    rendered = safe_debug_value(nested, max_depth=2)
+    # walk down to where recursion was cut off
+    level = rendered
+    for _ in range(2):
+        assert isinstance(level, dict)
+        level = level["child"]
+    assert level == "[Max depth reached]"
+
+
+def test_safe_debug_value_truncates_large_mapping_and_sequence() -> None:
+    mapping = {str(i): i for i in range(5)}
+    rendered = safe_debug_value(mapping, max_entries=2)
+    assert isinstance(rendered, dict)
+    assert "…" in rendered
+    assert rendered["…"] == "[3 properties omitted]"
+
+    sequence = list(range(5))
+    rendered_seq = safe_debug_value(sequence, max_entries=2)
+    assert isinstance(rendered_seq, list)
+    assert rendered_seq[-1] == "[3 items omitted]"
+
+
+class _ExplodingMapping(Mapping[str, object]):
+    def __getitem__(self, key: str) -> object:
+        raise AssertionError("not used")
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        raise AssertionError("not used")
+
+    def __len__(self) -> int:
+        return 1
+
+    def items(self):  # type: ignore[no-untyped-def]
+        raise RuntimeError("boom")
+
+
+class _ExplodingSequence(Sequence[object]):
+    def __getitem__(self, index: object) -> object:
+        raise RuntimeError("boom")
+
+    def __len__(self) -> int:
+        return 1
+
+
+class _ExplodingRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("boom")
+
+
+def test_safe_debug_value_handles_unreadable_mapping() -> None:
+    assert safe_debug_value(_ExplodingMapping()) == "[Unreadable mapping]"
+
+
+def test_safe_debug_value_handles_unreadable_sequence() -> None:
+    assert safe_debug_value(_ExplodingSequence()) == "[Unreadable sequence]"
+
+
+def test_safe_debug_value_handles_unreadable_object() -> None:
+    assert safe_debug_value(_ExplodingRepr()) == "[Unreadable object]"
+
+
+def test_safe_debug_value_falls_back_to_preview_when_unserializable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise(*args: object, **kwargs: object) -> str:
+        raise TypeError("not serializable")
+
+    monkeypatch.setattr(events_module.json, "dumps", _raise)
+    assert safe_debug_value({"a": 1}) == "[Output could not be serialized safely]"
+
+
+# --- record round-trip edge cases -------------------------------------------
+
+
+def test_event_record_roundtrip_preserves_error_node_id() -> None:
+    error = ExecutionError(kind=ErrorKind.RUNTIME, message="boom", node_id=NodeId("n1"), attempt=1)
+    event = _event(kind=KIND_NODE_FAILED, error=error)
+
+    restored = event_from_record(event_to_record(event))
+
+    assert restored.error is not None
+    assert restored.error.node_id == NodeId("n1")
+    assert restored.error.attempt == 1
+
+
+def test_event_from_record_treats_naive_timestamp_as_utc() -> None:
+    record = event_to_record(_event())
+    record = dict(record)
+    record["timestamp"] = "2024-01-01T00:00:00"  # no offset -> naive
+
+    restored = event_from_record(record)
+
+    assert restored.timestamp.tzinfo is UTC
+
+
+def test_optional_uuid_returns_none_for_unparsable_value() -> None:
+    assert events_module._optional_uuid("not-a-uuid") is None
+    assert events_module._optional_uuid(str(uuid4())) is not None
+
+
+# --- subscribe_with_replay edge cases ----------------------------------------
+
+
+async def test_subscribe_with_replay_without_history_store_returns_local_only() -> None:
+    bus = EventBus()
+    previous = _event()
+    await bus.publish(previous)
+
+    async def handler(event: ExecutionEvent) -> None:
+        pass
+
+    replay = await bus.subscribe_with_replay(previous.execution_id, handler)
+    bus.unsubscribe_execution(previous.execution_id, handler)
+
+    assert replay.events == (previous,)
+    assert replay.dropped == 0
+
+
+class _FailingLoadStore:
+    async def append_event_record(
+        self, execution_id: ExecutionId, record: Mapping[str, object], *, limit: int
+    ) -> None:
+        return None
+
+    async def load_event_records(self, execution_id: ExecutionId) -> StoredEventRecords:
+        raise RuntimeError("store unavailable")
+
+
+async def test_subscribe_with_replay_falls_back_to_local_when_store_load_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bus = EventBus(history_store=_FailingLoadStore())
+    previous = _event()
+    await bus.publish(previous)
+
+    async def handler(event: ExecutionEvent) -> None:
+        pass
+
+    with caplog.at_level("ERROR", logger="flowforge.application.events"):
+        replay = await bus.subscribe_with_replay(previous.execution_id, handler)
+    bus.unsubscribe_execution(previous.execution_id, handler)
+
+    assert replay.events == (previous,)
+    assert "failed to load durable event history" in caplog.text
+
+
+class _StaticLoadStore:
+    def __init__(self, records: tuple[Mapping[str, object], ...], *, dropped: int = 0) -> None:
+        self._records = records
+        self._dropped = dropped
+
+    async def append_event_record(
+        self, execution_id: ExecutionId, record: Mapping[str, object], *, limit: int
+    ) -> None:
+        return None
+
+    async def load_event_records(self, execution_id: ExecutionId) -> StoredEventRecords:
+        return StoredEventRecords(records=self._records, dropped=self._dropped)
+
+
+async def test_subscribe_with_replay_discards_unparsable_stored_records(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    good = _event()
+    good_record = event_to_record(good)
+    bad_record = {"kind": "not enough fields"}
+    store = _StaticLoadStore((good_record, bad_record))
+    bus = EventBus(history_store=store)
+
+    async def handler(event: ExecutionEvent) -> None:
+        pass
+
+    with caplog.at_level("WARNING", logger="flowforge.application.events"):
+        replay = await bus.subscribe_with_replay(good.execution_id, handler)
+    bus.unsubscribe_execution(good.execution_id, handler)
+
+    assert [event.event_id for event in replay.events] == [good.event_id]
+    assert replay.dropped == 1
+    assert "discarding invalid persisted event" in caplog.text
+
+
+async def test_subscribe_with_replay_trims_overflow_beyond_history_limit() -> None:
+    execution_id = ExecutionId(uuid4())
+    workflow_id = WorkflowId(uuid4())
+    records = tuple(
+        event_to_record(
+            ExecutionEvent(
+                kind=KIND_EXECUTION_STARTED, execution_id=execution_id, workflow_id=workflow_id
+            )
+        )
+        for _ in range(3)
+    )
+    store = _StaticLoadStore(records)
+    bus = EventBus(history_limit=2, history_store=store)
+
+    async def handler(event: ExecutionEvent) -> None:
+        pass
+
+    replay = await bus.subscribe_with_replay(execution_id, handler)
+    bus.unsubscribe_execution(execution_id, handler)
+
+    assert replay.retained == 2
+    assert replay.dropped == 1
+
+
+class _FailingAppendStore:
+    async def append_event_record(
+        self, execution_id: ExecutionId, record: Mapping[str, object], *, limit: int
+    ) -> None:
+        raise RuntimeError("write failed")
+
+    async def load_event_records(self, execution_id: ExecutionId) -> StoredEventRecords:
+        return StoredEventRecords()
+
+
+async def test_publish_survives_history_store_append_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bus = EventBus(history_store=_FailingAppendStore())
+    event = _event()
+
+    with caplog.at_level("ERROR", logger="flowforge.application.events"):
+        await bus.publish(event)  # must not raise
+
+    assert bus.history(event.execution_id) == (event,)
+    assert "failed to persist event history" in caplog.text

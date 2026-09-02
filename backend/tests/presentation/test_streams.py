@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import queue as thread_queue
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -22,13 +23,19 @@ from flowforge.application.events import (
     EventBus,
     ExecutionEvent,
 )
-from flowforge.domain.execution import ExecutionState, ExecutionStatus
+from flowforge.domain.execution import ErrorKind, ExecutionError, ExecutionState, ExecutionStatus
 from flowforge.domain.identity import Role
 from flowforge.domain.ids import EdgeId, ExecutionId, NodeId, WorkflowId
 from flowforge.infrastructure.db import Base, create_engine, create_session_factory
 from flowforge.infrastructure.persistence import SqlExecutionRepository
 from flowforge.infrastructure.security import Argon2PasswordHasher
-from flowforge.presentation.api.streams import _BoundedEventQueue, _event_json
+from flowforge.presentation.api.streams import (
+    STREAM_QUEUE_SIZE,
+    _bearer_token,
+    _BoundedEventQueue,
+    _event_json,
+    _state_json,
+)
 from flowforge.presentation.main import _plugin_notification_event, create_app
 from flowforge_contracts.capability import RuntimeKind
 
@@ -575,6 +582,163 @@ def test_plugin_notification_requires_scope_and_redacts_before_history() -> None
         "api_key": "[REDACTED]",
     }
     assert _plugin_notification_event("log", {"message": "global"}) is None
+
+
+def test_bounded_event_queue_swallows_a_full_check_race() -> None:
+    """A concurrent consumer can empty the queue between ``full()`` and
+    ``get_nowait()``; the drop counter must not be bumped for a drop that
+    never actually happened."""
+    state = _state(status=ExecutionStatus.RUNNING)
+    queue = _BoundedEventQueue(maxsize=1)
+
+    class _RacyQueue:
+        def full(self) -> bool:
+            return True
+
+        def get_nowait(self) -> None:
+            raise thread_queue.Empty
+
+        def put_nowait(self, item: object) -> None:
+            pass
+
+    queue._queue = _RacyQueue()  # type: ignore[assignment]
+    queue.put(_event(state, KIND_NODE_STARTED, node_id="raced"))
+
+    assert queue.take_dropped() == 0
+
+
+def test_bearer_token_rejects_non_bearer_scheme() -> None:
+    assert _bearer_token("Basic dXNlcjpwYXNz") is None
+
+
+def test_bearer_token_rejects_missing_header() -> None:
+    assert _bearer_token(None) is None
+
+
+def test_state_json_includes_error_details() -> None:
+    state = ExecutionState(
+        execution_id=ExecutionId(uuid4()),
+        workflow_id=WorkflowId(uuid4()),
+        status=ExecutionStatus.FAILED,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        error=ExecutionError(kind=ErrorKind.RUNTIME, message="boom", attempt=2),
+    )
+    payload = _state_json(state)
+
+    assert payload["error"] == {
+        "kind": "runtime",
+        "message": "boom",
+        "node_id": None,
+        "attempt": 2,
+    }
+
+
+def test_event_json_includes_error_details() -> None:
+    state = _state(status=ExecutionStatus.RUNNING)
+    event = ExecutionEvent(
+        kind=KIND_NODE_STARTED,
+        execution_id=state.execution_id,
+        workflow_id=state.workflow_id,
+        node_id=NodeId("n"),
+        error=ExecutionError(kind=ErrorKind.TIMEOUT, message="too slow", node_id=NodeId("n")),
+    )
+    payload = _event_json(event)
+
+    assert payload["error"] == {
+        "kind": "timeout",
+        "message": "too slow",
+        "node_id": "n",
+        "attempt": None,
+    }
+
+
+def test_stream_dedupes_a_live_event_already_delivered_in_replay() -> None:
+    """The documented rare overlap: an event both loaded into replay and
+    delivered live gets discarded on its live delivery, keyed on ``event_id``."""
+    app = _app()
+    state = _state(status=ExecutionStatus.RUNNING)
+    asyncio.run(app.state.executions.save(state))
+    duplicate_event = _event(state, KIND_NODE_STARTED, node_id="dup")
+    asyncio.run(app.state.bus.publish(duplicate_event))  # lands in replay
+
+    class PublishingRepository:
+        async def get(self, execution_id: ExecutionId) -> ExecutionState:
+            await app.state.bus.publish(duplicate_event)  # redelivered live
+            await app.state.bus.publish(_event(state, KIND_NODE_STARTED, node_id="fresh"))
+            return state
+
+    app.state.executions = PublishingRepository()
+    token = _token(app, roles=[Role.ADMIN])
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            f"/ws/executions/{state.execution_id}", headers=_auth_headers(token)
+        ) as ws,
+    ):
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "snapshot"
+        replay_frame = ws.receive_json()
+        assert replay_frame["event"]["node_id"] == "dup"
+        live_frame = ws.receive_json()
+        assert live_frame["event"]["node_id"] == "fresh"
+
+
+def test_stream_reports_drop_gap_during_live_relay() -> None:
+    app = _app()
+    state = _state(status=ExecutionStatus.RUNNING)
+
+    class PublishingRepository:
+        async def get(self, execution_id: ExecutionId) -> ExecutionState:
+            for index in range(STREAM_QUEUE_SIZE + 3):
+                await app.state.bus.publish(_event(state, KIND_NODE_STARTED, node_id=f"n{index}"))
+            return state
+
+    app.state.executions = PublishingRepository()
+    token = _token(app, roles=[Role.ADMIN])
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            f"/ws/executions/{state.execution_id}", headers=_auth_headers(token)
+        ) as ws,
+    ):
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "snapshot"
+        gap = ws.receive_json()
+        assert gap == {"type": "gap", "dropped": 3}
+        first_live = ws.receive_json()
+        assert first_live["event"]["node_id"] == "n3"
+
+
+def test_stream_flushes_live_queue_when_snapshot_is_already_terminal() -> None:
+    """Events published while the repository snapshot is loading, after a
+    terminal status has already been observed, are still flushed -- including
+    reporting any drops from that live queue -- before the socket closes."""
+    app = _app()
+    state = _state(status=ExecutionStatus.SUCCEEDED)
+
+    class PublishingRepository:
+        async def get(self, execution_id: ExecutionId) -> ExecutionState:
+            for index in range(STREAM_QUEUE_SIZE + 4):
+                await app.state.bus.publish(_event(state, KIND_NODE_STARTED, node_id=f"n{index}"))
+            return state
+
+    app.state.executions = PublishingRepository()
+    token = _token(app, roles=[Role.ADMIN])
+
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            f"/ws/executions/{state.execution_id}", headers=_auth_headers(token)
+        ) as ws,
+    ):
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "snapshot"
+        gap = ws.receive_json()
+        assert gap == {"type": "gap", "dropped": 4}
+        first_live = ws.receive_json()
+        assert first_live["event"]["node_id"] == "n4"
 
 
 def test_create_app_wires_process_notifications_to_execution_history() -> None:

@@ -341,3 +341,156 @@ async def test_callback_token_exchange_failure_redirects_with_error(status_code:
     assert response.headers["location"] == (
         "http://localhost:5173/credentials?error=token_exchange_failed"
     )
+
+
+async def _authorized_state(
+    client: AsyncClient, app: FastAPI, token: str
+) -> tuple[CredentialId, str]:
+    credential_id = await _store_auth_code_credential(app)
+    authorize = await client.post(
+        f"/credentials/{credential_id}/oauth2/authorize",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    state = parse_qs(urlsplit(authorize.json()["authorization_url"]).query)["state"][0]
+    return credential_id, state
+
+
+async def test_authorize_unknown_credential_returns_404() -> None:
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        token = await _operator_token(client, app)
+
+        response = await client.post(
+            f"/credentials/{uuid4()}/oauth2/authorize",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 404
+
+
+async def test_callback_missing_code_returns_400() -> None:
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/oauth2/callback", params={"state": "some-state"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "missing code or state"
+
+
+async def test_callback_credential_deleted_after_authorize_returns_400() -> None:
+    app = _app()
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        token = await _operator_token(client, app)
+        credential_id, state = await _authorized_state(client, app, token)
+        await app.state.credentials.delete(credential_id)
+
+        response = await client.get(
+            "/oauth2/callback", params={"code": "auth-code-123", "state": state}
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "credential no longer exists"
+
+
+async def test_callback_rejects_unsafe_token_url() -> None:
+    app = _app()
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        token = await _operator_token(client, app)
+        credential_id = await _store_auth_code_credential(app, token_url="http://127.0.0.1/token")
+        authorize = await client.post(
+            f"/credentials/{credential_id}/oauth2/authorize",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        state = parse_qs(urlsplit(authorize.json()["authorization_url"]).query)["state"][0]
+
+        response = await client.get(
+            "/oauth2/callback", params={"code": "auth-code-123", "state": state}
+        )
+
+    assert response.status_code == 400
+    assert "invalid token_url" in response.json()["detail"]
+
+
+async def test_callback_token_exchange_transport_error_redirects_with_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    app = _app(transport=httpx.MockTransport(handler))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        token = await _operator_token(client, app)
+        _credential_id, state = await _authorized_state(client, app, token)
+
+        response = await client.get(
+            "/oauth2/callback", params={"code": "auth-code-123", "state": state}
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "http://localhost:5173/credentials?error=token_exchange_failed"
+    )
+
+
+async def test_callback_non_json_token_response_redirects_with_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not json", headers={"content-type": "text/plain"})
+
+    app = _app(transport=httpx.MockTransport(handler))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        token = await _operator_token(client, app)
+        _credential_id, state = await _authorized_state(client, app, token)
+
+        response = await client.get(
+            "/oauth2/callback", params={"code": "auth-code-123", "state": state}
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "http://localhost:5173/credentials?error=token_exchange_failed"
+    )
+
+
+async def test_callback_missing_access_token_redirects_with_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"token_type": "Bearer"})
+
+    app = _app(transport=httpx.MockTransport(handler))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        token = await _operator_token(client, app)
+        _credential_id, state = await _authorized_state(client, app, token)
+
+        response = await client.get(
+            "/oauth2/callback", params={"code": "auth-code-123", "state": state}
+        )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "http://localhost:5173/credentials?error=token_exchange_failed"
+    )
+
+
+def test_get_pending_authorization_store_returns_the_process_wide_singleton() -> None:
+    from flowforge.presentation.api.oauth2 import get_pending_authorization_store as getter
+
+    assert getter() is getter()
+
+
+def test_pending_authorization_store_evicts_expired_entries_on_next_put() -> None:
+    calls = {"now": 0.0}
+    store = PendingAuthorizationStore(clock=lambda: calls["now"])
+
+    store.put("state-1", credential_id=CredentialId(uuid4()), code_verifier="v1", actor_id=uuid4())
+    calls["now"] = 10_000.0  # past the TTL
+    store.put("state-2", credential_id=CredentialId(uuid4()), code_verifier="v2", actor_id=uuid4())
+
+    assert store.pop("state-1") is None
+    assert store.pop("state-2") is not None

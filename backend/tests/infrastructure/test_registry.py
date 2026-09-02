@@ -6,9 +6,16 @@ from uuid import uuid4
 
 import pytest
 
+from flowforge.domain.policies import NodeEffect
 from flowforge.infrastructure import registry as registry_module
 from flowforge.infrastructure.registry import EntryPointNodeRegistry
-from flowforge_sdk import BaseNode, NodeContext, NodeManifest, NodeResult
+from flowforge_sdk import (
+    BaseNode,
+    CredentialRequirementSpec,
+    NodeContext,
+    NodeManifest,
+    NodeResult,
+)
 
 _DEFAULT_GROUP = "flowforge.nodes"
 
@@ -147,6 +154,55 @@ def test_registry_only_uses_configured_group(monkeypatch: pytest.MonkeyPatch) ->
 
     assert registry.get("core.noop")
     assert "core.noop" not in EntryPointNodeRegistry()
+
+
+class CredentialedNode(BaseNode):
+    manifest = NodeManifest(
+        node_type="core.needs_credential",
+        display_name="Needs Credential",
+        required_credentials=(
+            CredentialRequirementSpec(
+                name="credential", credential_type="bearer", purpose="auth", optional=False
+            ),
+        ),
+        effect="read_only",
+    )
+
+    async def run(self, context: NodeContext) -> NodeResult:
+        return NodeResult.success({})
+
+
+def test_requirements_returns_declared_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [_FakeEntryPoint("cred", CredentialedNode)])
+    registry = EntryPointNodeRegistry()
+
+    requirements = registry.requirements("core.needs_credential")
+
+    assert len(requirements) == 1
+    assert requirements[0].name == "credential"
+    assert requirements[0].credential_type == "bearer"
+    assert requirements[0].optional is False
+
+
+def test_requirements_for_unknown_node_type_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [])
+    registry = EntryPointNodeRegistry()
+
+    assert registry.requirements("does.not.exist") == ()
+
+
+def test_effect_returns_declared_effect(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [_FakeEntryPoint("cred", CredentialedNode)])
+    registry = EntryPointNodeRegistry()
+
+    assert registry.effect("core.needs_credential") is NodeEffect.READ_ONLY
+
+
+def test_effect_for_unknown_node_type_defaults_to_unsafe(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_entry_points(monkeypatch, [])
+    registry = EntryPointNodeRegistry()
+
+    assert registry.effect("does.not.exist") is NodeEffect.UNSAFE
 
 
 def _context() -> NodeContext:
