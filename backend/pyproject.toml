@@ -1,6 +1,6 @@
 [project]
 name = "flowforge"
-version = "0.4.0"
+version = "0.5.0"
 description = "Production-grade workflow automation platform backend."
 requires-python = ">=3.13"
 dependencies = [
