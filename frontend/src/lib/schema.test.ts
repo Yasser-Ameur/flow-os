@@ -113,6 +113,22 @@ describe('parseConfigSchema — types', () => {
     expect(schema.fields[0].options).toEqual(['email', 'slack'])
   })
 
+  it("parses core.wait's timeout_seconds and on_timeout config exactly as the manifest declares them", () => {
+    const schema = parseConfigSchema({
+      timeout_seconds: { type: ['number', 'null'], default: null },
+      on_timeout: { type: 'string', enum: ['fail', 'continue'], default: 'fail' },
+    })
+
+    const timeoutSeconds = schema.fields.find((field) => field.name === 'timeout_seconds')
+    expect(timeoutSeconds?.kind).toBe('number')
+    expect(timeoutSeconds?.defaultValue).toBeNull()
+
+    const onTimeout = schema.fields.find((field) => field.name === 'on_timeout')
+    expect(onTimeout?.kind).toBe('enum')
+    expect(onTimeout?.options).toEqual(['fail', 'continue'])
+    expect(onTimeout?.defaultValue).toBe('fail')
+  })
+
   it('coerces non-string enum values so numeric choices still render', () => {
     const schema = parseConfigSchema({ retries: { type: 'integer', enum: [1, 2, 3] } })
     expect(schema.fields[0].options).toEqual(['1', '2', '3'])

@@ -30,6 +30,7 @@ import {
 } from '../components/editor/NodeConfigPanel'
 import { NodePalette } from '../components/editor/NodePalette'
 import { RunWorkflowDialog } from '../components/editor/RunWorkflowDialog'
+import { WorkflowSettingsDrawer } from '../components/editor/WorkflowSettingsDrawer'
 import { WorkflowTransferDialog } from '../components/editor/WorkflowTransferDialog'
 import { WorkflowEdge } from '../components/editor/WorkflowEdge'
 import { WorkflowNode } from '../components/editor/WorkflowNode'
@@ -50,6 +51,7 @@ import { validateWorkflowDraftForImport } from '../lib/draftValidation'
 import { layoutWorkflow } from '../lib/layout'
 import { downloadWorkflowDraft, exportWorkflowDraft, parseWorkflowDraft } from '../lib/workflowDraft'
 import { useAuth } from '../store/auth'
+import { useWorkflows } from '../store/workflows'
 
 type Selection = { kind: 'node' | 'edge'; id: string } | null
 
@@ -198,6 +200,8 @@ function WorkflowEditor() {
   const hasPermission = useAuth((state) => state.hasPermission)
   const canWrite = hasPermission('workflow.write')
   const canExecute = hasPermission('workflow.execute')
+  const allWorkflows = useWorkflows((state) => state.workflows)
+  const loadWorkflows = useWorkflows((state) => state.load)
 
   const [workflow, setWorkflow] = useState<WorkflowRead | null>(null)
   const [manifests, setManifests] = useState<NodeManifestRead[]>([])
@@ -219,6 +223,13 @@ function WorkflowEditor() {
   const [running, setRunning] = useState(false)
   const [runDialogOpen, setRunDialogOpen] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  // The server never serializes the webhook secret back (masked by design); `undefined`
+  // means "unknown/untouched this session" and is omitted from the save payload so an
+  // untouched secret is not clobbered by a plain Save.
+  const [webhookSecret, setWebhookSecret] = useState<string | null | undefined>(undefined)
+  const [maxDurationSeconds, setMaxDurationSeconds] = useState<number | null>(null)
+  const [errorWorkflowId, setErrorWorkflowId] = useState<string | null>(null)
   const [versionConflict, setVersionConflict] = useState<{ expected: number; actual?: number } | null>(null)
   const [reloadingVersion, setReloadingVersion] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -351,6 +362,9 @@ function WorkflowEditor() {
         setFlowEdges(edges)
         setName(loaded.name)
         setDescription(loaded.description ?? '')
+        setWebhookSecret(undefined)
+        setMaxDurationSeconds(loaded.max_duration_seconds ?? null)
+        setErrorWorkflowId(loaded.error_workflow_id ?? null)
         setSavedGraph(canonicalDefinition(nodes, edges))
         historyRef.current = createHistory(editorSnapshot(loaded.name, loaded.description ?? '', nodes, edges))
         setHistoryRevision((revision) => revision + 1)
@@ -673,6 +687,9 @@ function WorkflowEditor() {
       setWorkflow(loaded)
       setName(loaded.name)
       setDescription(loaded.description ?? '')
+      setWebhookSecret(undefined)
+      setMaxDurationSeconds(loaded.max_duration_seconds ?? null)
+      setErrorWorkflowId(loaded.error_workflow_id ?? null)
       setFlowNodes(graph.nodes)
       setFlowEdges(graph.edges)
       setSavedGraph(canonicalDefinition(graph.nodes, graph.edges))
@@ -708,6 +725,11 @@ function WorkflowEditor() {
         nodes,
         edges,
         expected_version: workflow.version,
+        // `undefined` fields below are dropped by JSON.stringify, so an untouched
+        // webhook secret is never overwritten with null by this PUT.
+        webhook_secret: webhookSecret,
+        max_duration_seconds: maxDurationSeconds,
+        error_workflow_id: errorWorkflowId,
       })
       setWorkflow(updated)
       setSavedGraph(canonicalDefinition(flowNodes, flowEdges))
@@ -791,6 +813,7 @@ function WorkflowEditor() {
             <Button variant="ghost" onClick={redo} disabled={!canRedo} title="Redo (Shift+Ctrl/Cmd+Z)">Redo</Button>
           </div>}
           <Button variant="ghost" onClick={() => setTransferOpen(true)} title="Import or export workflow JSON">JSON</Button>
+          <Button variant="ghost" onClick={() => { setSettingsOpen(true); void loadWorkflows() }} title="Workflow settings"><Icon name="settings" size={13} /> Settings</Button>
           <span className={`save-state${dirty ? ' dirty' : ''}`}><span className="save-state-dot" /> {saving ? 'Saving…' : dirty ? 'Unsaved changes' : 'Saved'}</span>
           <button ref={inspectorButtonRef} type="button" className="icon-button editor-mobile-toggle" onClick={() => { setInspectorOpen((open) => !open); setPaletteOpen(false) }} aria-label="Toggle inspector" aria-expanded={inspectorOpen} aria-controls="node-inspector"><Icon name="settings" size={15} /></button>
           {canExecute && (
@@ -927,6 +950,24 @@ function WorkflowEditor() {
             <Button variant="danger" onClick={() => void reloadServerVersion()} disabled={reloadingVersion}>{reloadingVersion ? <Spinner label="Reloading server version" /> : 'Reload server version'}</Button>
           </div>
         </Modal>
+      )}
+
+      {settingsOpen && workflow !== null && (
+        <WorkflowSettingsDrawer
+          workflowId={workflow.id}
+          webhookSecret={webhookSecret}
+          onWebhookSecretChange={setWebhookSecret}
+          maxDurationSeconds={maxDurationSeconds}
+          onMaxDurationSecondsChange={setMaxDurationSeconds}
+          errorWorkflowId={errorWorkflowId}
+          onErrorWorkflowIdChange={setErrorWorkflowId}
+          otherWorkflows={allWorkflows.filter((option) => option.id !== workflow.id)}
+          saving={saving}
+          saveError={saveError}
+          readOnly={!canWrite}
+          onClose={() => setSettingsOpen(false)}
+          onSave={onSave}
+        />
       )}
 
       {runDialogOpen && workflow !== null && (

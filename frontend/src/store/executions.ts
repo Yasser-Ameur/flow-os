@@ -7,7 +7,7 @@ interface ExecutionsState {
   executions: ExecutionRead[]
   loading: boolean
   error: string | null
-  load: () => Promise<void>
+  load: (workflowId?: string) => Promise<void>
 }
 
 export const useExecutions = create<ExecutionsState>()((set) => ({
@@ -15,10 +15,10 @@ export const useExecutions = create<ExecutionsState>()((set) => ({
   loading: false,
   error: null,
 
-  load: async () => {
+  load: async (workflowId?: string) => {
     set({ loading: true, error: null })
     try {
-      const executions = await api.listExecutions()
+      const executions = await api.listExecutions(workflowId)
       set({ executions, loading: false })
     } catch (err) {
       set({ error: err instanceof Error ? err.message : 'failed to load executions', loading: false })

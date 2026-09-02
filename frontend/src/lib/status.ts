@@ -9,6 +9,8 @@ export function statusColor(status: string): string {
       return 'amber'
     case 'cancelled':
       return 'slate'
+    case 'paused':
+      return 'indigo'
     default:
       return 'slate'
   }
@@ -26,6 +28,8 @@ export function statusLabel(status: string): string {
       return 'Running'
     case 'cancelled':
       return 'Cancelled'
+    case 'paused':
+      return 'Paused'
     default:
       return status
   }

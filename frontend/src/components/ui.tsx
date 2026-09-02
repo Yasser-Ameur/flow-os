@@ -97,7 +97,7 @@ export function ErrorBanner({ message }: { message: string }) {
   )
 }
 
-export function Modal({ title, onClose, children, dismissible = true }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean }) {
+export function Modal({ title, onClose, children, dismissible = true, variant = 'dialog' }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; variant?: 'dialog' | 'drawer' }) {
   const panelRef = useRef<HTMLDivElement>(null)
   const titleId = useId()
   const onCloseRef = useRef(onClose)
@@ -161,7 +161,7 @@ export function Modal({ title, onClose, children, dismissible = true }: { title:
 
   return createPortal(
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={() => { if (dismissibleRef.current) onCloseRef.current() }}>
-      <div ref={panelRef} className="modal-panel" tabIndex={-1} onClick={(event) => event.stopPropagation()}>
+      <div ref={panelRef} className={`modal-panel${variant === 'drawer' ? ' modal-panel--drawer' : ''}`} tabIndex={-1} onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div>
             <p className="eyebrow">FlowOS control plane</p>

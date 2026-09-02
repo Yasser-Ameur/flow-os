@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 
 import { api, ApiError } from '../api/client'
-import type { AuditEventRead, NodeManifestRead, User } from '../api/types'
+import type { AuditEventRead, NodeManifestRead, Plugin, User } from '../api/types'
 import {
   Badge,
   Button,
@@ -346,6 +346,81 @@ function NodesSection() {
   )
 }
 
+function PluginsSection() {
+  const [plugins, setPlugins] = useState<Plugin[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      setLoading(true)
+      setError(null)
+      try {
+        const loaded = await api.listPlugins()
+        if (!cancelled) {
+          setPlugins(loaded)
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.message : 'failed to load plugins')
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false)
+        }
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  return (
+    <SectionCard title="Plugins">
+      {error !== null && (
+        <div className="mb-4">
+          <ErrorBanner message={error} />
+        </div>
+      )}
+      {loading ? (
+        <div className="flex justify-center py-8">
+          <Spinner />
+        </div>
+      ) : plugins.length === 0 ? (
+        <EmptyState title="No plugins discovered" />
+      ) : (
+        <table className="responsive-table w-full text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-800 text-xs uppercase tracking-wide text-slate-400">
+              <th className="py-2 pr-4 font-medium">Capability</th>
+              <th className="py-2 pr-4 font-medium">Status</th>
+              <th className="py-2 pr-4 font-medium">Restarts</th>
+              <th className="py-2 font-medium">Last error</th>
+            </tr>
+          </thead>
+          <tbody>
+            {plugins.map((plugin) => (
+              <tr key={plugin.plugin_id} className="border-b border-slate-800/60 last:border-0">
+                <td className="py-2 pr-4 text-slate-200" data-label="Capability">
+                  <div className="font-medium">{plugin.display_name}</div>
+                  <div className="font-mono text-xs text-slate-500">{plugin.capability_id}</div>
+                </td>
+                <td className="py-2 pr-4" data-label="Status">
+                  <Badge color={plugin.healthy ? 'green' : 'red'}>{plugin.status}</Badge>
+                </td>
+                <td className="py-2 pr-4 text-slate-400" data-label="Restarts">{plugin.restart_count}</td>
+                <td className="py-2 text-rose-300" data-label="Last error">{plugin.error ?? ''}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </SectionCard>
+  )
+}
+
 export function SettingsPage() {
   const hasPermission = useAuth((state) => state.hasPermission)
   const canManageUsers = hasPermission('user.manage')
@@ -358,6 +433,7 @@ export function SettingsPage() {
       <div className="settings-grid">
         <AccountSection />
         {canReadNodes && <NodesSection />}
+        {canReadNodes && <PluginsSection />}
         {canReadAudit && <AuditSection />}
         {canManageUsers && <UsersSection />}
       </div>

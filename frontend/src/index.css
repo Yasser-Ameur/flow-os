@@ -226,6 +226,9 @@ textarea[class*="border-slate"], input[class*="border-slate"], select[class*="bo
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px 15px; border-bottom: 1px solid var(--line); }
 .modal-header h2 { margin: 3px 0 0; color: var(--ink-0); font-size: 17px; font-weight: 650; letter-spacing: -.02em; }
 .modal-body { padding: 20px; }
+.modal-panel--drawer { align-self: start; justify-self: end; max-height: calc(100vh - 36px); max-height: calc(100dvh - 36px); display: flex; flex-direction: column; }
+.modal-panel--drawer .modal-header { flex-shrink: 0; }
+.modal-panel--drawer .modal-body { overflow-y: auto; flex: 1; }
 .confirm-copy { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.65; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
 
@@ -344,6 +347,8 @@ textarea[class*="border-slate"], input[class*="border-slate"], select[class*="bo
 .node-status-config.node-state-error { border-color: rgba(255,141,145,.35); }
 .node-state-error .node-state-dot { background: var(--red); }
 .node-state-disabled { opacity: .5; filter: saturate(.25); }
+.node-status-runtime.node-state-waiting { border-color: rgba(140,207,255,.72); box-shadow: 0 0 0 3px rgba(140,207,255,.09), 0 18px 42px rgba(0,0,0,.36); }
+.node-state-waiting .node-state-dot { background: #8ccfff; box-shadow: 0 0 8px rgba(140,207,255,.55); animation: node-pulse 1.4s ease-in-out infinite; }
 .react-flow__handle { width: 8px !important; height: 8px !important; border: 2px solid #111715 !important; background: var(--mint) !important; }
 .react-flow__edge-path { stroke: #3b4d47; stroke-width: 1.5; }
 .react-flow__edge.selected .react-flow__edge-path { stroke: var(--mint); }

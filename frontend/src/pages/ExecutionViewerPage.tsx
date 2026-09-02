@@ -20,9 +20,12 @@ import { WorkflowNode } from '../components/editor/WorkflowNode'
 import type { WorkflowFlowEdge, WorkflowFlowNode } from '../components/editor/WorkflowNode'
 import { Icon } from '../components/icons'
 import { Badge, Button, Card, ErrorBanner, PageHeader, Spinner } from '../components/ui'
+import { ResumeExecutionDialog } from '../components/executions/ResumeExecutionDialog'
 import { appendRuntimeEvent, buildRuntimeNodeSummaries, MAX_RUNTIME_EVENTS, normalizeDroppedCount, primaryRuntimeNode } from '../lib/executionRuntime'
 import type { RuntimeNodeState, RuntimeNodeSummary } from '../lib/executionRuntime'
+import { getAvailableActions } from '../lib/executionActions'
 import { layoutWorkflow } from '../lib/layout'
+import { buildResumeCurl, maskResumeToken, resumeDeadlineLocal } from '../lib/resumeAccess'
 import { analyzeGraph } from '../lib/graphTopology'
 import { safeSerialize } from '../lib/safeSerialize'
 import { resolveExecutionWorkflow } from '../lib/executionWorkflow'
@@ -38,6 +41,7 @@ function runtimeBadgeColor(state: RuntimeNodeState): string {
   if (state === 'success') return 'green'
   if (state === 'running') return 'amber'
   if (state === 'error') return 'red'
+  if (state === 'waiting') return 'indigo'
   return 'slate'
 }
 
@@ -104,6 +108,11 @@ export function ExecutionViewerPage() {
   const [streamGap, setStreamGap] = useState(0)
   const [streamGeneration, setStreamGeneration] = useState(0)
   const [connection, setConnection] = useState<ConnectionState>('connecting')
+  const [actionBusy, setActionBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [resumeOpen, setResumeOpen] = useState(false)
+  const [tokenRevealed, setTokenRevealed] = useState(false)
+  const [copiedField, setCopiedField] = useState<'url' | 'token' | 'curl' | null>(null)
   const logRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -289,6 +298,48 @@ export function ExecutionViewerPage() {
     }
   }), [log, manifests, portBindings.issues, summaryById, workflow])
 
+  async function onCancel() {
+    if (execution === null) return
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      await api.cancelExecution(execution.execution_id)
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : 'failed to cancel execution')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function onRetry() {
+    if (execution === null) return
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      await api.triggerRun(execution.workflow_id, {}, { resume_from: execution.execution_id })
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : 'failed to retry from checkpoint')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function onResume(payload: Record<string, unknown>) {
+    if (execution === null) return
+    await api.resumeExecution(execution.execution_id, payload)
+    setResumeOpen(false)
+  }
+
+  async function copyResumeField(field: 'url' | 'token' | 'curl', text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedField(field)
+      window.setTimeout(() => setCopiedField((current) => (current === field ? null : current)), 1500)
+    } catch {
+      // clipboard access can fail silently (permissions, insecure context); nothing to recover
+    }
+  }
+
   if (error !== null) {
     return (
       <div className="page-shell">
@@ -299,6 +350,7 @@ export function ExecutionViewerPage() {
   }
 
   const status = snapshot?.status ?? execution?.status ?? 'unknown'
+  const availableActions = getAvailableActions(status)
   const terminal = ['succeeded', 'failed', 'cancelled'].includes(snapshot?.status ?? '')
   const currentError = snapshot !== null ? snapshot.error : execution?.error ?? null
   const hiddenEventCount = Math.max(0, receivedEventCount - log.length)
@@ -350,7 +402,19 @@ export function ExecutionViewerPage() {
   return (
     <div className="page-shell execution-page">
       <Link to="/executions" className="editor-back"><Icon name="arrowLeft" size={14} /> Executions</Link>
-      <PageHeader eyebrow="Live runtime session" title="Execution detail" description={executionId === undefined ? 'Execution unavailable' : `Inspecting ${executionId.slice(0, 8)} · ${workflowSource === 'snapshot' ? 'persisted run definition' : workflowSource === 'legacy-current' ? 'legacy current-definition fallback' : 'loading definition'}`} />
+      <PageHeader
+        eyebrow="Live runtime session"
+        title="Execution detail"
+        description={executionId === undefined ? 'Execution unavailable' : `Inspecting ${executionId.slice(0, 8)} · ${workflowSource === 'snapshot' ? 'persisted run definition' : workflowSource === 'legacy-current' ? 'legacy current-definition fallback' : 'loading definition'}`}
+        actions={execution !== null && availableActions.length > 0 ? (
+          <>
+            {availableActions.includes('cancel') && <Button variant="danger" onClick={() => void onCancel()} disabled={actionBusy}>Cancel</Button>}
+            {availableActions.includes('retry') && <Button variant="secondary" onClick={() => void onRetry()} disabled={actionBusy}>Retry from checkpoint</Button>}
+            {availableActions.includes('resume') && <Button onClick={() => setResumeOpen(true)} disabled={actionBusy}>Resume</Button>}
+          </>
+        ) : undefined}
+      />
+      {actionError !== null && <ErrorBanner message={actionError} />}
 
       {execution === null || workflow === null ? (
         <div className="route-loading"><Spinner label="Loading execution and workflow" /></div>
@@ -386,10 +450,42 @@ export function ExecutionViewerPage() {
             </div>
           )}
 
-          {primary !== undefined && (primary.state === 'error' || primary.state === 'running') && (
+          {status === 'paused' && execution.resume_url != null && execution.resume_token != null && (
+            <Card className="resume-access-card">
+              <div className="section-heading"><h2>Waiting for a decision</h2><Badge color="indigo">Deadline: {resumeDeadlineLocal(execution.resume_deadline)}</Badge></div>
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="mono text-xs text-slate-400">{execution.resume_url}</span>
+                  <Button variant="ghost" onClick={() => void copyResumeField('url', execution.resume_url as string)}>{copiedField === 'url' ? 'Copied' : 'Copy'}</Button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="mono text-sm">{tokenRevealed ? execution.resume_token : maskResumeToken(execution.resume_token)}</span>
+                  <Button variant="secondary" onClick={() => setTokenRevealed((current) => !current)}>{tokenRevealed ? 'Hide' : 'Reveal'}</Button>
+                  <Button variant="ghost" onClick={() => void copyResumeField('token', execution.resume_token as string)}>{copiedField === 'token' ? 'Copied' : 'Copy'}</Button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <pre className="mono text-xs" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                    {buildResumeCurl(execution.resume_url, execution.resume_token)}
+                  </pre>
+                  <Button
+                    variant="ghost"
+                    onClick={() => void copyResumeField('curl', buildResumeCurl(execution.resume_url as string, execution.resume_token as string))}
+                  >
+                    {copiedField === 'curl' ? 'Copied' : 'Copy'}
+                  </Button>
+                </div>
+                <p className="field-hint">
+                  Resuming without a platform login presents this token in the <span className="mono">X-FlowOS-Resume-Token</span> header;
+                  it is single-use and stops working the moment this run leaves paused.
+                </p>
+              </div>
+            </Card>
+          )}
+
+          {primary !== undefined && (primary.state === 'error' || primary.state === 'running' || primary.state === 'waiting') && (
             <button type="button" className={`runtime-attention runtime-attention-${primary.state}`} onClick={() => setSelectedNodeId(primary.nodeId)}>
               <span className="runtime-attention-icon"><Icon name={primary.state === 'error' ? 'activity' : 'run'} size={16} /></span>
-              <span><small>{primary.state === 'error' ? 'Needs attention' : 'Currently active'}</small><strong>{primary.nodeName}</strong></span>
+              <span><small>{primary.state === 'error' ? 'Needs attention' : primary.state === 'waiting' ? 'Waiting for input' : 'Currently active'}</small><strong>{primary.nodeName}</strong></span>
               <Badge color={runtimeBadgeColor(primary.state)}>{primary.label}</Badge>
             </button>
           )}
@@ -430,6 +526,8 @@ export function ExecutionViewerPage() {
           ) : eventPanel}
         </div>
       )}
+
+      {resumeOpen && <ResumeExecutionDialog onClose={() => setResumeOpen(false)} onResume={onResume} />}
     </div>
   )
 }

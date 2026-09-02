@@ -64,6 +64,9 @@ export interface WorkflowCreate {
   nodes: NodeModel[]
   edges: EdgeModel[]
   webhook_secret?: string | null
+  max_duration_seconds?: number | null
+  /** The workflow to start automatically when this one fails; 422 if self-referencing or unknown. */
+  error_workflow_id?: string | null
 }
 
 export interface WorkflowUpdate extends WorkflowCreate {
@@ -79,6 +82,9 @@ export interface WorkflowRead {
   nodes: NodeModel[]
   edges: EdgeModel[]
   webhook_enabled: boolean
+  max_duration_seconds?: number | null
+  /** The workflow started automatically when this one fails, or null/absent when none is set. */
+  error_workflow_id?: string | null
 }
 
 export interface ErrorRead {
@@ -98,6 +104,18 @@ export interface ExecutionRead {
   /** Immutable definition captured for this run; absent on legacy executions. */
   workflow_snapshot?: Record<string, unknown> | null
   workflow_version?: number | null
+  /** How the run was started (manual, webhook, cron, resume, error); not modeled on every deployment. */
+  trigger_kind?: string | null
+  /**
+   * Single-use bearer credential for POST .../resume via X-FlowOS-Resume-Token.
+   * Populated only while status is paused and only for a caller holding
+   * workflow.execute; null/absent otherwise.
+   */
+  resume_token?: string | null
+  /** POST target to resume this execution, present under the same conditions as resume_token. */
+  resume_url?: string | null
+  /** UTC deadline past which the wait times out, when the waiting node set timeout_seconds. */
+  resume_deadline?: string | null
 }
 
 export interface RunRead {
@@ -105,6 +123,75 @@ export interface RunRead {
   workflow_id: string
   execution_id: string
   status: 'queued'
+}
+
+export interface Schedule {
+  id: string
+  workflow_id: string
+  cron: string
+  timezone: string
+  enabled: boolean
+  payload: Record<string, unknown>
+  next_run_at: string | null
+  last_run_at: string | null
+  /** Set when the schedule's most recent fire failed to enqueue; cleared on a subsequent success. */
+  last_error: string | null
+  last_failure_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ScheduleCreate {
+  cron: string
+  timezone: string
+  enabled: boolean
+  payload: Record<string, unknown>
+}
+
+export type ScheduleUpdate = Partial<ScheduleCreate>
+
+export interface PluginNode {
+  node_type: string
+  display_name: string
+  description: string
+  category: string
+  version: string
+  required_credentials: string[]
+  effect: string
+}
+
+export interface PluginResourceLimit {
+  limit: string
+  value: number | null
+  enforcement: string
+  detail: string
+}
+
+export interface Plugin {
+  plugin_id: string
+  capability_id: string
+  display_name: string
+  distribution: string
+  version: string
+  description: string
+  runtime: string
+  status: string
+  healthy: boolean
+  bound: boolean
+  error: string | null
+  discovered_at: string
+  initialized_at: string | null
+  ready_at: string | null
+  stopped_at: string | null
+  finished_at: string | null
+  active_executions: number
+  restart_count: number
+  consecutive_failures: number
+  last_crash_at: string | null
+  restart_at: string | null
+  permissions: string[]
+  limits: PluginResourceLimit[]
+  nodes: PluginNode[]
 }
 
 export interface CredentialSummary {

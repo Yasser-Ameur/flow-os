@@ -97,4 +97,9 @@ describe('execution runtime mapping', () => {
       ['disabled', 'Cancelled'],
     ])
   })
+
+  it('gives a paused node its own waiting state, distinct from running or error', () => {
+    const summaries = buildRuntimeNodeSummaries(nodes, [event('node.waiting', 'fetch')])
+    expect(summaries[0]).toMatchObject({ state: 'waiting', label: 'Waiting' })
+  })
 })

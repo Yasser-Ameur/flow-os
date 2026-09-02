@@ -17,21 +17,9 @@ import {
   Spinner,
 } from '../components/ui'
 import { Icon } from '../components/icons'
+import { CREDENTIAL_TYPES, buildCredentialPayload } from '../lib/credentialFields'
 import { useAuth } from '../store/auth'
 import { useCredentials } from '../store/credentials'
-
-const CREDENTIAL_TYPES = [
-  { value: 'api_key', label: 'API key', fields: [{ key: 'api_key', label: 'API key' }] },
-  { value: 'bearer', label: 'Bearer token', fields: [{ key: 'token', label: 'Token' }] },
-  {
-    value: 'basic',
-    label: 'Basic auth',
-    fields: [
-      { key: 'username', label: 'Username' },
-      { key: 'password', label: 'Password' },
-    ],
-  },
-]
 
 function CreateCredentialDialog({ onClose }: { onClose: () => void }) {
   const create = useCredentials((state) => state.create)
@@ -41,31 +29,28 @@ function CreateCredentialDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const fields = useMemo(
-    () => CREDENTIAL_TYPES.find((type) => type.value === credentialType)?.fields ?? [],
+  const selectedType = useMemo(
+    () => CREDENTIAL_TYPES.find((type) => type.value === credentialType),
     [credentialType],
   )
+  const fields = selectedType?.fields ?? []
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault()
     setError(null)
-    const payload: Record<string, string> = {}
-    for (const field of fields) {
-      const value = values[field.key]?.trim() ?? ''
-      if (value === '') {
-        setError(`${field.label} is required`)
-        return
-      }
-      payload[field.key] = value
-    }
     const trimmed = name.trim()
     if (trimmed === '') {
       setError('name is required')
       return
     }
+    const built = buildCredentialPayload(fields, values)
+    if (!built.ok) {
+      setError(built.error)
+      return
+    }
     setBusy(true)
     try {
-      await create(trimmed, credentialType, payload)
+      await create(trimmed, credentialType, built.payload)
       onClose()
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'failed to create credential')
@@ -91,14 +76,15 @@ function CreateCredentialDialog({ onClose }: { onClose: () => void }) {
             </option>
           ))}
         </Select>
+        {selectedType?.hint !== undefined && <p className="field-hint">{selectedType.hint}</p>}
         {fields.map((field) => (
           <Input
             key={field.key}
             label={field.label}
-            type="password"
+            type={field.secret === true ? 'password' : 'text'}
             value={values[field.key] ?? ''}
             onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
-            required
+            required={field.required !== false}
             autoComplete="off"
           />
         ))}

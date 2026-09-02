@@ -6,7 +6,11 @@ import type {
   ExecutionRead,
   NodeManifestRead,
   OAuth2TokenRead,
+  Plugin,
   RunRead,
+  Schedule,
+  ScheduleCreate,
+  ScheduleUpdate,
   StreamFrame,
   TokenRead,
   User,
@@ -121,8 +125,6 @@ function openExecutionStream(executionId: string, token: string): WebSocket {
 }
 
 export const api = {
-  health: () => request<Record<string, unknown>>('/health'),
-
   login: (email: string, password: string) =>
     request<TokenRead>('/auth/login', {
       method: 'POST',
@@ -171,15 +173,40 @@ export const api = {
   listWorkflowExecutions: (workflowId: string) =>
     request<ExecutionRead[]>(`/workflows/${workflowId}/executions`),
 
-  triggerRun: (workflowId: string, payload: Record<string, unknown> = {}) =>
+  triggerRun: (workflowId: string, payload: Record<string, unknown> = {}, options?: { resume_from?: string }) =>
     request<RunRead>(`/workflows/${workflowId}/runs`, {
+      method: 'POST',
+      body: JSON.stringify({ payload, ...(options?.resume_from !== undefined ? { resume_from: options.resume_from } : {}) }),
+    }),
+
+  listExecutions: (workflowId?: string) =>
+    request<ExecutionRead[]>(`/executions${workflowId === undefined ? '' : `?workflow_id=${encodeURIComponent(workflowId)}`}`),
+
+  getExecution: (executionId: string) => request<ExecutionRead>(`/executions/${executionId}`),
+
+  cancelExecution: (executionId: string) =>
+    request<void>(`/executions/${executionId}/cancel`, { method: 'POST' }),
+
+  resumeExecution: (executionId: string, payload: Record<string, unknown>) =>
+    request<{ execution_id: string; job_id: string }>(`/executions/${executionId}/resume`, {
       method: 'POST',
       body: JSON.stringify({ payload }),
     }),
 
-  listExecutions: () => request<ExecutionRead[]>('/executions'),
+  listSchedules: (workflowId: string) => request<Schedule[]>(`/workflows/${workflowId}/schedules`),
 
-  getExecution: (executionId: string) => request<ExecutionRead>(`/executions/${executionId}`),
+  createSchedule: (workflowId: string, body: ScheduleCreate) =>
+    request<Schedule>(`/workflows/${workflowId}/schedules`, { method: 'POST', body: JSON.stringify(body) }),
+
+  getSchedule: (scheduleId: string) => request<Schedule>(`/schedules/${scheduleId}`),
+
+  updateSchedule: (scheduleId: string, body: ScheduleUpdate) =>
+    request<Schedule>(`/schedules/${scheduleId}`, { method: 'PUT', body: JSON.stringify(body) }),
+
+  deleteSchedule: (scheduleId: string) =>
+    request<void>(`/schedules/${scheduleId}`, { method: 'DELETE' }),
+
+  listPlugins: () => request<Plugin[]>('/plugins'),
 
   listCredentials: () => request<CredentialSummary[]>('/credentials'),
 

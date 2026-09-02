@@ -2,6 +2,7 @@ import { create } from 'zustand'
 
 import { api } from '../api/client'
 import type { WorkflowSummary } from '../api/types'
+import { DEFAULT_WORKFLOW_SEED, DEFAULT_WORKFLOW_TEMPLATE } from '../lib/defaultWorkflow'
 
 interface WorkflowsState {
   workflows: WorkflowSummary[]
@@ -36,13 +37,13 @@ export const useWorkflows = create<WorkflowsState>()((set, get) => ({
           id: 'seed',
           node_type: 'core.constant',
           name: 'Seed',
-          config: { value: { greeting: 'Hello from FlowOS' } },
+          config: { value: DEFAULT_WORKFLOW_SEED },
         },
         {
           id: 'format',
           node_type: 'core.template',
           name: 'Format',
-          config: { template: '$greeting — $workflow.user' },
+          config: { template: DEFAULT_WORKFLOW_TEMPLATE },
         },
       ],
       edges: [

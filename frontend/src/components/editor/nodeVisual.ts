@@ -3,7 +3,7 @@ import { parseConfigSchema, validateField } from '../../lib/schema'
 import type { IconName } from '../icons'
 
 export type NodeTone = 'core' | 'network' | 'logic' | 'time' | 'data' | 'transform' | 'danger'
-export type NodeState = 'neutral' | 'idle' | 'running' | 'success' | 'error' | 'disabled'
+export type NodeState = 'neutral' | 'idle' | 'running' | 'success' | 'error' | 'disabled' | 'waiting'
 
 export interface NodeVisual {
   icon: IconName

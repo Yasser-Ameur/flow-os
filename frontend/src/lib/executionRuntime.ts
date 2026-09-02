@@ -32,7 +32,7 @@ export function appendRuntimeEvent(
   return normalizeRuntimeEvents([...events, event]).slice(-limit)
 }
 
-export type RuntimeNodeState = 'neutral' | 'running' | 'success' | 'error' | 'disabled'
+export type RuntimeNodeState = 'neutral' | 'running' | 'success' | 'error' | 'disabled' | 'waiting'
 
 export interface RuntimeNodeSummary {
   nodeId: string
@@ -87,6 +87,10 @@ export function buildRuntimeNodeSummaries(
           ? 'Succeeded'
           : `Succeeded · ${retryFailures} prior ${retryFailures === 1 ? 'failure' : 'failures'}`
         latestError = null
+      } else if (event.kind === 'node.waiting') {
+        state = 'waiting'
+        label = 'Waiting'
+        latestError = null
       } else if (event.kind === 'node.skipped') {
         state = 'disabled'
         label = 'Skipped'
@@ -108,6 +112,7 @@ export function buildRuntimeNodeSummaries(
 
 export function primaryRuntimeNode(summaries: readonly RuntimeNodeSummary[]): RuntimeNodeSummary | undefined {
   return summaries.find((summary) => summary.state === 'error')
+    ?? summaries.find((summary) => summary.state === 'waiting')
     ?? summaries.find((summary) => summary.state === 'running')
     ?? [...summaries].reverse().find((summary) => summary.state !== 'neutral')
 }
