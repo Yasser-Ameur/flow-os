@@ -7,7 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-09-02
+
+Production hardening measured against n8n, the reference this release was
+built to beat for a self-hoster. Every feature below was reproduced by driving
+the live API, and the whole suite runs green against the same tree.
+
 ### Added
+
+- **Cron schedules, wired end to end.** A `Schedule` attached to a workflow
+  fires on its own: `POST /workflows/{id}/schedules` with a five-field cron
+  expression and an IANA timezone, `GET`, `PUT` and `DELETE` on
+  `/schedules/{id}`. The dispatcher claims due schedules with a
+  compare-and-swap on `next_run_at`, so N workers fire each schedule once, and
+  a dispatcher that was down for an hour fires once on return, not twelve
+  times. Fires carry `schedule_id` and `scheduled_for` in the run payload; a
+  fire that fails to enqueue is recorded on the schedule as `last_error` and
+  `last_failure_at` instead of vanishing into a log line.
+- **`core.wait`: pause a run for an outside decision.** The node suspends the
+  run durably (status `paused`, one node `waiting`) until
+  `POST /executions/{id}/resume` supplies a payload, which becomes the waiting
+  node's output. Resume is fenced on the executions row, so two concurrent
+  resumes yield one `202` and one `409 not_paused`. A paused run can be
+  cancelled without a worker. `timeout_seconds` with `on_timeout` set to
+  `continue` or `fail` bounds the wait; a sweeper claims expired waits with the
+  same compare-and-swap. Each pause mints a single-use resume token, shown to
+  operators while paused, that a caller without a platform login can present
+  as `X-FlowOS-Resume-Token`, rate limited like a webhook. Process-hosted
+  plugins can suspend too: `suspended` is now a wire-protocol status and the
+  reference plugin ships `flowos.demo.wait`.
+- **Error workflows.** `error_workflow_id` on a workflow names the workflow to
+  start when a run fails. The trigger is an event bus subscriber that submits
+  the nominated workflow with `failed_execution_id`, `failed_workflow_id`,
+  `failed_workflow_name`, `node_id` and `error` in its payload. A run started
+  by an error never starts another, deleting a workflow another one names is
+  refused with `409`, and a subscriber that raises can no longer abort the
+  failing run's own finalisation.
+- **Execution retention.** `FLOWOS_EXECUTION_RETENTION_DAYS` (default 30) and
+  `FLOWOS_EXECUTION_RETENTION_MAX` (default 10000) prune terminal executions
+  hourly, never a pending, running or paused one; `0` disables either bound.
+- **Execution provenance.** Every execution now records how it started
+  (`trigger`: `manual`, `webhook`, `cron`, `resume`, `timeout`, `error`) and
+  the payload it started with; both are exposed on `ExecutionRead`.
+- **OAuth2 client credentials.** `credential_type` `oauth2_client_credentials`
+  with `token_url`, `client_id`, `client_secret`, optional `scope` and
+  `audience`. Resolution exchanges for an access token over RFC 6749 Basic
+  auth with form-encoded credentials, caches it until `expires_in` minus 30 s
+  behind a per-credential lock, re-exchanges after, and hands nodes
+  `access_token` and `token_type` but never the secret. The token URL passes
+  the same SSRF guard as `core.http.request`.
+- **Redis-backed rate limiting.** Login and webhook limits now live in Redis
+  whenever the deployment has one, so the documented limits hold across API
+  replicas; the in-memory limiter remains for development. Redis outages fail
+  closed and warn once per minute.
+- **A worker that runs on its own.** `flowforge worker` runs the job worker,
+  the schedule dispatcher, the retention loop and the wait sweeper without
+  HTTP; `FLOWOS_START_WORKER=false` turns them off in the API process.
+  `docker-compose.yml` gains a `worker` service and healthchecks, so
+  `docker compose up -d` is the whole install and `--scale worker=3` works.
+- **A readiness probe that checks something.** `/health/ready` runs the
+  database and Redis probes under a five-second timeout and answers `503`
+  naming the failing check, without echoing driver errors to anonymous
+  callers.
+- **Editor.** A workflow settings drawer for the webhook secret, the maximum
+  duration, the error workflow and schedules; cancel, retry-from-checkpoint
+  and resume actions on executions with server-side filtering; the waiting
+  state and the resume URL, token and deadline on a paused run; plugin health
+  on the settings page; the OAuth2 credential form.
+
+### Fixed
+
+- Saving a workflow from the editor silently cleared `webhook_secret` and
+  `max_duration_seconds`, because the form never sent them back.
+- A new workflow's default template referenced a payload key that does not
+  exist, so every fresh workflow failed on its first run.
+- The Vite dev proxy swallowed deep links such as `/executions` and returned
+  the API's `401` instead of the app.
+- The worker command could not stop gracefully on Windows.
+
+### Changed
+
+- The `RateLimiter` port is now `async`.
+- `docs/deployment.md` and `docs/architecture.md` describe what the code does:
+  migrations run in the API image, the worker is a separate service, the
+  cancel endpoint exists, the frontend has a test suite.
+
+### Earlier unreleased work, folded into this release
 
 - **Indeterminate execution outcomes.** `NodeStatus.UNKNOWN` and
   `ErrorKind.INDETERMINATE` distinguish "the node reported failure" from "the

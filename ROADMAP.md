@@ -66,7 +66,7 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] `flowforge-sdk` (`BaseNode`, `NodeContext`, `NodeResult`, manifest)
 - [x] Entry-point node registry
 - [x] Scheduler (manual, webhook) via `JobQueue` port
-- [ ] Cron trigger (declared in the `Job` model, not yet wired to a scheduler backend)
+- [x] Cron trigger (schedules with a compare-and-swap dispatcher, 0.2.0)
 - [x] `JobQueue` port with `MemoryJobQueue`
 - [x] Core node types (`core.noop`)
 
@@ -132,15 +132,35 @@ Legend: ✅ done · ⏳ in progress · ⬜ planned
 - [x] Developer guide
 - [x] Sample workflows and reference plugin
 - [x] Finalize README
-- [ ] Cut `v0.1.0`
+- [x] Cut `v0.1.0`
 
-**Status:** ⏳ In progress
+**Status:** ✅ Done
+
+## Phase 8 — Production hardening
+
+> What a self-hoster expects on day one, measured against n8n.
+
+- [x] Cron schedules with timezone, missed-fire policy, multi-replica safety
+- [x] `core.wait` with resume, deadline, resume token, cancel of a paused run
+- [x] Error workflows
+- [x] Execution retention by age and count
+- [x] Execution provenance (`trigger`, `payload`)
+- [x] OAuth2 client credentials
+- [x] Redis-backed rate limiting across replicas
+- [x] Separate worker service, real readiness probe, one-command compose
+- [ ] Durable `cancel_requested` for a job whose worker died
+- [ ] Sub-workflows
+- [ ] OAuth2 authorization-code grant
+- [ ] Integrations catalogue beyond the bundled and example nodes
+
+**Status:** ⏳ 0.2.0 shipped the first eight; the rest are tracked here.
 
 ## Milestones
 
 | Milestone | Target     | Phases     |
 | --------- | ---------- | ---------- |
-| v0.1.0    | TBD        | 0–7        |
+| v0.1.0    | 2026-08-08 | 0–7        |
+| v0.2.0    | 2026-09-02 | 8          |
 
 ## Contributing to the roadmap
 
