@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The README was rebuilt around a composed hero of the editor and a finished
+  run, produced by `docs/assets/capture.mjs` and `docs/assets/make_art.py`.
+
 ### Fixed
 
 - The MiniGoogle, Pulse and NotiFly example integration suites run only when

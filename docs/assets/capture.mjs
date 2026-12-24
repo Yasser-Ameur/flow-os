@@ -7,6 +7,8 @@
 // three of them (one pauses on a wait node), then screenshots the editor at 1x
 // and 2x as the hero, copies the 1x hero to site/assets/editor-dark.png for the
 // landing page, and writes five scenes of one task for docs/assets/gif.py.
+// Then creates and runs a fifth workflow and writes editor.png and
+// execution.png, the two windows make_art.py composes into the README hero.
 // Requires the frontend's node_modules (Playwright) to be installed.
 
 import { createRequire } from 'node:module'
@@ -47,6 +49,26 @@ const releaseGate = {
   ],
 }
 
+// Two columns by three layers, so the nodes stay readable. The order is invented.
+const orderIntake = {
+  name: 'Order intake',
+  description: 'Checks an order, reserves stock and approves or holds it.',
+  nodes: [
+    { id: 'n1', node_type: 'core.constant', name: 'new order', config: { value: { amount: 240, id: 'A-1042' } } },
+    { id: 'n2', node_type: 'core.condition', name: 'check total', config: { expression: 'input.amount >= 100' } },
+    { id: 'n3', node_type: 'core.delay', name: 'reserve stock', config: { seconds: 1 } },
+    { id: 'n4', node_type: 'core.template', name: 'approve', config: { template: 'Approved' } },
+    { id: 'n5', node_type: 'core.template', name: 'hold', config: { template: 'Held for review' } },
+  ],
+  edges: [
+    { id: 'e1', source: 'n1', target: 'n2' },
+    { id: 'e2', source: 'n1', target: 'n3' },
+    { id: 'e3', source: 'n2', target: 'n4', condition: 'output.result == true' },
+    { id: 'e4', source: 'n2', target: 'n5', condition: 'output.result == false' },
+    { id: 'e5', source: 'n3', target: 'n4' },
+  ],
+}
+
 async function main() {
   const api = await request.newContext({ baseURL: BASE })
   const boot = await api.post('/auth/bootstrap', { data: ADMIN })
@@ -69,10 +91,9 @@ async function main() {
     runs[name] = (await res.json()).execution_id
     await new Promise((r) => setTimeout(r, 1500))
   }
-  await api.dispose()
-
   const browser = await chromium.launch()
   const shots = []
+  let intake
   for (const scale of [1, 2]) {
     const context = await browser.newContext({ baseURL: BASE, viewport: { width: 1280, height: 800 }, deviceScaleFactor: scale, colorScheme: 'dark' })
     const page = await context.newPage()
@@ -118,9 +139,35 @@ async function main() {
       await page.screenshot({ path: join(OUT, 'hero-dark@2x.png') })
       shots.push(join(OUT, 'hero-dark@2x.png'))
     }
+
+    if (!intake) {
+      const res = await api.post('/workflows', { data: orderIntake, headers: auth })
+      if (!res.ok()) throw new Error(`create ${orderIntake.name}: ${res.status()} ${await res.text()}`)
+      const { id } = await res.json()
+      const run = await api.post(`/workflows/${id}/runs`, { data: { payload: {} }, headers: auth })
+      if (!run.ok()) throw new Error(`run ${orderIntake.name}: ${run.status()} ${await run.text()}`)
+      intake = { workflow: id, execution: (await run.json()).execution_id }
+      await new Promise((r) => setTimeout(r, 3000))
+    }
+    await page.setViewportSize({ width: 1440, height: 760 })
+    await page.goto(`/workflows/${intake.workflow}`)
+    await page.waitForLoadState('networkidle')
+    await page.waitForTimeout(900)
+    await page.locator('.react-flow__node').filter({ hasText: 'check total' }).click()
+    await page.waitForTimeout(600)
+    await page.screenshot({ path: join(OUT, `editor${suffix}.png`) })
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto(`/executions/${intake.execution}`)
+    await page.waitForLoadState('networkidle')
+    await page.waitForTimeout(900)
+    await page.locator('.execution-flow .react-flow__node').filter({ hasText: 'approve' }).click()
+    await page.waitForTimeout(400)
+    await page.locator('.execution-map-card').screenshot({ path: join(OUT, `execution${suffix}.png`) })
+    shots.push(join(OUT, `editor${suffix}.png`), join(OUT, `execution${suffix}.png`))
     await context.close()
   }
   await browser.close()
+  await api.dispose()
   console.log(shots.join('\n'))
 }
 

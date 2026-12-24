@@ -1,0 +1,9 @@
+{"name":"FlowOS","tagline":"Draw a workflow, run it, and resume it from a checkpoint.","mark":"../../frontend/public/favicon.svg",
+"themes":{
+"dark":{"panel":"#0c0c0b","glow":"#4a3708","edge":"#3a3a35","body":"#111110","text":"#f2f1ec","dim":"#8e8d85","accent":"#f2b532"},
+"light":{"panel":"#f6f5f0","glow":"#fbdc92","edge":"#2f2f2a","body":"#151514","text":"#f2f1ec","dim":"#8e8d85","accent":"#f2b532"}},
+"hero":{"height":1130,"items":[
+{"type":"window","src":"editor@2x.png","x":40,"y":40,"w":1060,"bar":"localhost:5173  ·  editor"},
+{"type":"window","src":"execution@2x.png","x":480,"y":636,"w":760,"bar":"localhost:5173  ·  execution"}]},
+"social":{"top":190,"width":500,"size":84,"items":[
+{"type":"window","src":"execution@2x.png","x":600,"y":160,"w":640,"bar":"localhost:5173"}]}}

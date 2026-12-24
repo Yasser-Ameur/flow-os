@@ -1,18 +1,45 @@
-# FlowOS
+<div align="center">
 
-Workflow automation that compiles the graph you draw into the plan that runs, checkpoints every step, and resumes a run after the worker dies. Self-hosted, open source, Python.
+<img src="frontend/public/favicon.svg" width="112" alt="The FlowOS mark: a dark line, a tick and two dots on an amber tile">
 
-[![CI](https://github.com/Yasser-Ameur/flow-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Yasser-Ameur/flow-os/actions/workflows/ci.yml)
-[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](backend/pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+<h1 align="center">FlowOS</h1>
 
-<img alt="The FlowOS editor with the Order gate example open: a node palette on the left, six connected nodes on the canvas with true and false routes out of the gate, and the inspector on the right." src="docs/assets/hero-dark.png" width="960">
+**Draw a workflow, run it, and resume it from a checkpoint.**<br>
+Self hosted, written in Python: the graph compiles into an execution plan, and each completed batch is checkpointed.
 
-Captured from a development instance signed in as the demo account `ops@flowos.example`, which [docs/assets/capture.mjs](docs/assets/capture.mjs) seeds; nothing in the frame is a real person or a real deployment.
+[![CI](https://img.shields.io/github/actions/workflow/status/Yasser-Ameur/flow-os/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Yasser-Ameur/flow-os/actions/workflows/ci.yml)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-F2B532?style=flat-square)](backend/pyproject.toml)
+[![License](https://img.shields.io/github/license/Yasser-Ameur/flow-os?style=flat-square&color=555555)](LICENSE)
+
+[Features](#features) · [Try it](#try-it) · [How it works](#how-it-works) · [Extend it](#extend-it) · [Run it for real](#run-it-for-real) · [Status](#status) · [Contributing](#contributing)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.webp 1x, docs/assets/hero-dark@2x.webp 2x">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.webp 1x, docs/assets/hero-light@2x.webp 2x">
+  <img alt="The FlowOS editor with an order workflow of five nodes and the condition node open in the inspector, overlapped by the same workflow's finished run, its edges green and the skipped branch dimmed" src="docs/assets/hero-dark.webp" width="960">
+</picture>
+
+<sub>Captured from a development instance. The account and the order are invented by <a href="docs/assets/capture.mjs">the capture script</a>.</sub>
+
+</div>
+
+## Features
+
+| You get | What it does |
+|---|---|
+| **A graph editor** | Drag nodes, connect them, put a condition on a route, and configure each node in a form or as JSON. |
+| **Checkpoints** | A checkpoint follows every completed batch. A run started with `resume_from` on `POST /workflows/{id}/runs` continues from it. A job redelivered after a dead worker starts over and [repeats finished steps](backend/tests/application/test_worker_restart.py). |
+| **A run you can read** | Each execution shows its graph, the routes taken, every node's latest output and its events, live when the worker runs inside the API process. |
+| **Waits and schedules** | `core.wait` pauses for a webhook, a form, an interval or a date. Cron schedules carry their own timezone. |
+| **Nodes and connectors** | 11 core nodes, and 11 operations for Slack, Discord, Telegram, GitHub, GitLab, SendGrid and Stripe, [each service a JSON file](docs/connectors.md). |
+| **Plugins** | A node is a Python package. A plugin can run in its own process, so a crash in it does not take the API down. |
+| **Guarded operations** | Roles (`viewer`, `operator`, `admin`), an audit log, credentials encrypted in the database, OAuth2, and outbound requests that [refuse private addresses](backend/tests/infrastructure/test_ssrf_guard.py) unless an operator allows the host. |
 
 ## Try it
 
-Python 3.13, [uv](https://docs.astral.sh/uv) and Node 22 are the only prerequisites. Development mode runs on in-memory adapters, so there is no database to install; data is lost on restart.
+You need Git, [uv](https://docs.astral.sh/uv) and Node 22.12 or newer. Development mode has no database to install: everything, credentials included, sits unencrypted in memory and is lost on restart.
+
+**1. Start the API**
 
 ```bash
 git clone --recurse-submodules https://github.com/Yasser-Ameur/flow-os.git
@@ -21,7 +48,7 @@ uv sync --all-packages
 uv run --package flowforge uvicorn flowforge.presentation.main:app --port 8000
 ```
 
-The API answers on `http://localhost:8000`, with the OpenAPI reference at `/docs`, liveness at `/health/live` and readiness at `/health/ready`. In a second terminal:
+**2. Start the editor**, in a second terminal from the same folder
 
 ```bash
 cd frontend
@@ -29,122 +56,139 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`, create the first administrator, and open a workflow. Run sends a payload, and the execution page streams every event as it happens.
+**3. Open `http://localhost:5173`**, create the first administrator, then press **New workflow**. **Run** sends a payload, and the execution page streams what happens.
 
-<img alt="Five scenes of one task: the workflow list, the Order gate open in the editor, the run dialog, the execution detail showing the run succeeded with its events, and the executions list with a paused release gate." src="docs/assets/demo.gif" width="960">
+<div align="center">
+<img alt="Five scenes of one task: the workflow list, the Order gate example open in the editor, the run dialog, the finished run with its graph and events, and the list of executions with one paused" src="docs/assets/demo.gif" width="820">
+<br><sub>Open a workflow, run it, read the run, and find a release gate waiting on an operator.</sub>
+</div>
 
-The scenes: the workflow list, the Order gate in the editor, the run dialog, the finished execution with its graph and events, and the executions list where a release gate waits on an operator.
+<details>
+<summary><b>The same thing with curl</b></summary>
 
-## What runs
+<br>
 
-Saving a workflow compiles it once into a `CompiledExecutionPlan`: a validated graph, every node type resolved against the registry, and batches in topological order ([compiler.py](backend/src/flowforge/application/compiler.py)). The executor walks the batches ([executor.py](backend/src/flowforge/application/executor.py)) and never reads the workflow JSON again.
-
-Every step writes a checkpoint carrying a dense sequence number. A job whose worker died is redelivered and resumes from the last checkpoint; a stale worker's late write is refused by that ordering mark. Jobs go through a `JobQueue` port ([ports.py](backend/src/flowforge/application/ports.py)) with an in-memory adapter for development and an ARQ adapter on Redis for production, and each claim carries its own lease so an acknowledgment from the wrong owner is ignored.
-
-## Guarantees, and the test that keeps each
-
-| Promise | Test |
-| --- | --- |
-| A run resumes from its last checkpoint after the worker crashes | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_resume_continues_after_worker_crash` |
-| A crash before the acknowledgment redelivers the job; a crash after it does not | [test_worker_restart.py](backend/tests/application/test_worker_restart.py) `test_a_crash_before_the_acknowledgment_redelivers_the_job`, `test_a_crash_after_the_acknowledgment_does_not_redeliver` |
-| A resumed run never reuses a sequence number | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_repeated_resume_never_reuses_schedule_sequence` |
-| Two workers cannot disagree about a workflow version on one execution | [jepsen/test_checkpoint_monotonicity.py](backend/tests/jepsen/test_checkpoint_monotonicity.py) `test_concurrent_checkpoints_cannot_disagree_about_the_workflow_version` |
-| No acknowledged enqueue is lost when Redis fsyncs and is then killed | [jepsen/test_queue_durability.py](backend/tests/jepsen/test_queue_durability.py) `test_no_acknowledged_enqueue_is_lost_when_redis_fsyncs` |
-| A failed run starts its error workflow once, with the documented payload | [test_error_workflows.py](backend/tests/application/test_error_workflows.py) `test_failure_submits_the_error_workflow_with_documented_payload`, `test_a_failed_error_run_does_not_trigger_again` |
-| Concurrent OAuth2 refreshes agree on one winner | [test_oauth2.py](backend/tests/application/test_oauth2.py) `test_authorization_code_concurrent_refresh_agree_on_one_winner` |
-| Outbound requests refuse private, loopback and link-local targets | [test_ssrf_guard.py](backend/tests/infrastructure/test_ssrf_guard.py) |
-
-[docs/failure-semantics.md](docs/failure-semantics.md) says what is and is not promised, including the gaps: rate limiting is per replica, and PostgreSQL concurrency is measured for the checkpoint table only.
-
-## What ships
-
-- Eleven core nodes: `core.constant`, `core.delay`, `core.http.request`, `core.template`, `core.condition`, `core.fail`, `core.noop`, `core.set`, `core.email.smtp`, `core.workflow.call` and `core.wait` ([pyproject.toml](backend/pyproject.toml)).
-- Eleven connector operations across seven services, each a JSON file rather than code: Slack, Discord, Telegram, GitHub, GitLab, SendGrid and Stripe ([connectors/](backend/src/flowforge/connectors), [docs/connectors.md](docs/connectors.md)).
-- `core.wait` pauses a run in one of four modes, `webhook`, `form`, `interval` or `at` ([wait.py](backend/src/flowforge/infrastructure/nodes/wait.py)); a paused execution holds a single-use resume token ([execution.py](backend/src/flowforge/domain/execution.py)).
-- Cron schedules with a timezone per schedule ([schedule.py](backend/src/flowforge/domain/schedule.py)), error workflows, execution retention by age and by count ([test_retention.py](backend/tests/application/test_retention.py)), and sub-workflows through `core.workflow.call`.
-- OAuth2 client credentials, and authorization code with PKCE ([test_oauth2_endpoints.py](backend/tests/presentation/test_oauth2_endpoints.py) `test_authorize_returns_pkce_authorization_url`).
-- A worker that scales apart from the API: `uv run --package flowforge flowforge worker` ([worker.py](backend/src/flowforge/cli/worker.py)), with `FLOWOS_START_WORKER=false` on the API process ([config.py](backend/src/flowforge/config.py)).
-- Readiness probe, Prometheus `/metrics`, OpenTelemetry traces, an audit log, login rate limiting, and RBAC with `viewer`, `operator` and `admin` roles ([identity.py](backend/src/flowforge/domain/identity.py)).
-
-## How it is built
-
-Four packages with dependencies pointing inward, under [backend/src/flowforge](backend/src/flowforge):
-
-| Package | Holds | Depends on |
-| --- | --- | --- |
-| `domain/` | workflow, graph, nodes, policies, execution, schedule, credentials, identity | the standard library, and `croniter` for cron parsing |
-| `application/` | compiler, executor, scheduler, event bus, OAuth2, ports | `domain/` |
-| `infrastructure/` | SQLAlchemy repositories, the ARQ queue, plugin hosts, connectors, the HTTP client with the SSRF guard | `application/` ports |
-| `presentation/` | the FastAPI composition root and routers | everything above |
-
-The domain package imports nothing from FastAPI, SQLAlchemy or Pydantic. The SDK under [sdk/](sdk) has no dependency on the engine, and [contracts/](contracts) holds the language-neutral wire format plugins speak over. The editor under [frontend/](frontend) is React 19 with TypeScript, Vite, an XYFlow canvas and a Monaco configuration editor ([package.json](frontend/package.json)).
-
-The API mounts routers for auth, workflows, runs, executions, schedules, credentials, OAuth2, nodes, plugins, webhooks, audit, health, metrics and the websocket stream at `/ws` ([main.py](backend/src/flowforge/presentation/main.py)). The full reference is served at `/docs` while the API runs, and [docs/api.md](docs/api.md) walks it.
-
-## Extend it
-
-Every node is a plugin: a Python package publishing `flowforge.nodes` entry points against an SDK with no dependency on the engine. A plugin can run in its own process, so one bad node cannot take the API down. The reference plugin under [examples/reference_plugin](examples/reference_plugin) shows the whole pattern in one file.
+Run these in bash (Git Bash on Windows) from the `flow-os` folder, against a fresh instance. The API reference is at `http://localhost:8000/docs`, and [docs/api.md](docs/api.md) walks it.
 
 ```bash
-uv run --package flowforge python -m flowforge.cli.plugin init ./my-plugin --namespace acme
-cd my-plugin && pytest
-```
+curl -s -X POST http://localhost:8000/auth/bootstrap -H 'content-type: application/json' \
+  -d '{"email":"ops@flowos.example","password":"frontier tick checkpoint 4"}'
 
-The same command is installed as the `flowforge` console script; the module form above is the one that also runs where a policy blocks console-script executables.
-
-[docs/plugins.md](docs/plugins.md) describes discovery, isolation, supervision, permissions and packaging; [docs/sdk.md](docs/sdk.md) the node API. Sample workflows and the MiniGoogle, NotiFly and Pulse integration nodes live under [examples/](examples).
-
-## Use the API
-
-Everything the editor does goes through the same API. Sign in for a bearer token, create a workflow from one of the [examples](examples/workflows), run it with a payload, and read the execution back:
-
-```bash
 curl -s -X POST http://localhost:8000/auth/login -H 'content-type: application/json' \
   -d '{"email":"ops@flowos.example","password":"frontier tick checkpoint 4"}'
-# {"token":"...","token_type":"bearer","user":{...}}
+# copy "token" from the answer
+TOKEN=...
 
 curl -s -X POST http://localhost:8000/workflows -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d @examples/workflows/hello.json
-# {"id":"04c06060-...","name":"Hello template","version":1,...}
+# {"id":"f907f3f9-...","name":"Hello template","version":1,...}
+WORKFLOW_ID=...
 
 curl -s -X POST http://localhost:8000/workflows/$WORKFLOW_ID/runs -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' -d '{"payload":{"user":"Grace"}}'
-# {"job_id":"...","workflow_id":"...","execution_id":"e264323c-...","status":"queued"}
+# {"job_id":"...","workflow_id":"...","execution_id":"72627bcf-...","status":"queued"}
+EXECUTION_ID=...
 
 curl -s http://localhost:8000/executions/$EXECUTION_ID -H "authorization: Bearer $TOKEN"
-# {"execution_id":"e264323c-...","status":"succeeded","started_at":"...","finished_at":"...",...}
 ```
 
-A run is accepted with `202` and queued; the execution moves through `running` to `succeeded`, `failed`, `paused` or `cancelled`, and `GET /executions/{id}` shows the trigger, the payload and, for a paused run, the resume URL. Webhooks at `/webhooks/{id}` trigger a workflow from outside, and `PUT /workflows/{id}` requires the version you edited, so a stale edit gets `409` instead of overwriting someone's work.
+An execution ends as `succeeded`, `failed` or `cancelled`, or waits as `paused`. Webhooks at `/webhooks/{id}` start a workflow from outside. An update must name the version you edited, so a stale edit gets `409`.
 
-## Configure it
+</details>
 
-Settings are read from `FLOWOS_*` environment variables ([config.py](backend/src/flowforge/config.py)); [.env.example](.env.example) is a starting point and [docs/deployment.md](docs/deployment.md) the full guide.
+## How it works
+
+A saved workflow is validated. When a job is picked up, it is compiled into an immutable plan of batches in topological order ([compiler.py](backend/src/flowforge/application/compiler.py)), and the [executor](backend/src/flowforge/application/executor.py) walks them.
+
+```mermaid
+flowchart TB
+    editor["Editor<br/>React and XYFlow"] --> api["API<br/>FastAPI"]
+    api --> queue["Job queue<br/>memory, or ARQ on Redis"]
+    queue --> worker["Worker<br/>compiles, then executes"]
+    worker --> nodes["Nodes and plugins"]
+    worker --> store[("Checkpoints<br/>memory, or PostgreSQL")]
+    api -->|live events, if the worker runs in the API| editor
+```
+
+Delivery is at least once, so steps can run twice, HTTP POST and email included:
+
+- **A worker dies.** The redelivered job starts over. A `resume_from` run continues from the checkpoint, but it is a separate job and does not remove the redelivery.
+- **A run outlasts 60 seconds.** The queue claim is never renewed, the late acknowledgment is refused, and the job is delivered again from the start, every time.
+
+`UNKNOWN` covers only an answer lost inside a live run, from a node that is unsafe to repeat. It does not stop either repeat. [docs/failure-semantics.md](docs/failure-semantics.md) has the rest of the contract.
+
+<details>
+<summary><b>Promises, and the test that keeps each</b></summary>
+
+<br>
+
+| Promise | Test |
+|---|---|
+| A `resume_from` run continues from the last checkpoint after a worker crash | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_resume_continues_after_worker_crash` |
+| A crash before the acknowledgment redelivers the job; a crash after it does not | [test_worker_restart.py](backend/tests/application/test_worker_restart.py) |
+| A resumed run never reuses a sequence number | [test_scheduler.py](backend/tests/application/test_scheduler.py) `test_repeated_resume_never_reuses_schedule_sequence` |
+| Concurrent checkpoints cannot disagree about the workflow version | [test_checkpoint_monotonicity.py](backend/tests/jepsen/test_checkpoint_monotonicity.py) |
+| No acknowledged enqueue is lost when Redis fsyncs and is then killed | [test_queue_durability.py](backend/tests/jepsen/test_queue_durability.py) |
+| A failed run starts its error workflow once | [test_error_workflows.py](backend/tests/application/test_error_workflows.py) |
+| Concurrent OAuth2 refreshes agree on one winner | [test_oauth2.py](backend/tests/application/test_oauth2.py) |
+
+The crash suites under `backend/tests/jepsen` drop tables and kill servers. They run only against a disposable database, which the CI `integration` job creates.
+
+</details>
+
+The backend is four layers, dependencies pointing inward: `domain`, `application`, `infrastructure`, `presentation` ([docs/architecture.md](docs/architecture.md)).
+
+## Extend it
+
+A node is a Python package that publishes `flowforge.nodes` entry points against an [SDK](sdk) with no dependency on the engine. This scaffolds one and runs its tests:
+
+```bash
+uv run --package flowforge python -m flowforge.cli.plugin init ./my-plugin --namespace acme
+uv run --package flowforge pytest my-plugin
+```
+
+[docs/plugins.md](docs/plugins.md) covers discovery, isolation and permissions, [docs/sdk.md](docs/sdk.md) the node API, and [examples/reference_plugin](examples/reference_plugin) shows the pattern in one file.
+
+## Run it for real
+
+Any `FLOWOS_ENV` other than `development` selects PostgreSQL and Redis. [docker-compose.yml](docker-compose.yml) builds the API, a worker, PostgreSQL 17 and Redis 7, and [docs/deployment.md](docs/deployment.md) is the guide. A worker can also run on its own: `uv run --package flowforge flowforge worker`. Its events then do not reach the editor live.
+
+> [!WARNING]
+> The Compose file is for development only, not for a reachable host. It publishes PostgreSQL (password `flowos`), Redis (no password) and the API on all interfaces, sets no `FLOWOS_TOKEN_SECRET` so tokens are signed with a public default, and ships a committed encryption key. It also builds MiniGoogle from the submodule.
+
+`/health/live` and `/health/ready` answer probes, Prometheus scrapes `/metrics`, and traces go to an OTLP endpoint when one is set.
+
+<details>
+<summary><b>Settings</b></summary>
+
+<br>
 
 | Variable | Default | Purpose |
-| --- | --- | --- |
+|---|---|---|
 | `FLOWOS_ENV` | `development` | Anything else selects the SQL and Redis adapters |
 | `FLOWOS_DATABASE_URL` | unset | Async SQLAlchemy URL, `postgresql+asyncpg://...` in production |
-| `FLOWOS_REDIS_URL` | unset | Redis backing the ARQ job queue |
+| `FLOWOS_REDIS_URL` | unset | Redis behind the job queue and the shared rate limits |
 | `FLOWOS_TOKEN_SECRET` | a development default | Signs bearer tokens; set a strong value in production |
 | `FLOWOS_SECRET_ENCRYPTION_KEY` | unset | Fernet key for credentials at rest; required outside development |
-| `FLOWOS_START_WORKER` | `true` | Whether the API process also runs the job worker |
-| `FLOWOS_EXECUTION_RETENTION_DAYS` | `30` | Terminal executions older than this are pruned; `0` disables |
-| `FLOWOS_EXECUTION_RETENTION_MAX` | `10000` | Terminal executions beyond this count are pruned, oldest first |
-| `FLOWOS_PLUGIN_DIRECTORIES` | unset | Restricts plugin discovery to these directories |
-| `FLOWOS_OTEL_ENDPOINT` | unset | OTLP/HTTP collector; unset means tracing is a no-op |
+| `FLOWOS_START_WORKER` | `true` | Whether the API process also runs the worker |
+| `FLOWOS_EXECUTION_RETENTION_DAYS` | `30` | Older finished executions are pruned; `0` disables |
+| `FLOWOS_EXECUTION_RETENTION_MAX` | `10000` | Finished executions beyond this are pruned, oldest first |
+| `FLOWOS_PLUGIN_DIRECTORIES` | unset | Restricts plugin discovery to these folders |
+| `FLOWOS_OTEL_ENDPOINT` | unset | OTLP/HTTP collector for traces |
 | `FLOWOS_LOG_FORMAT` | `console` | `console` or `json` |
 | `FLOWOS_PUBLIC_URL` | `http://localhost:5173` | The editor's address, used in OAuth2 redirects |
 
-[docker-compose.yml](docker-compose.yml) builds the API, the worker, PostgreSQL 17 and Redis 7 from this checkout. It was not run on the machine this README was written on.
+</details>
 
-## Operate it
+On Windows, start the API without `--reload` when process plugins are enabled ([docs/developer.md](docs/developer.md)).
 
-`/health/live` says the process is up; `/health/ready` runs every probe against the configured stores. Prometheus scrapes `/metrics`, traces go to the OTLP endpoint when one is set, and every sensitive action lands in the audit log at `/audit`. A worker that dies mid-run loses nothing: the job is redelivered and resumes from its last checkpoint, which is the first row of the guarantees table.
+## Status
 
-The crash suites under [backend/tests/jepsen](backend/tests/jepsen) drop tables and kill servers, so they run only when `FLOWOS_TEST_POSTGRES_DSN` or `FLOWOS_TEST_REDIS_URL` and `FLOWOS_TEST_DESTRUCTIVE=1` point them at a disposable database. In CI the `integration` job in [ci.yml](.github/workflows/ci.yml) runs them against PostgreSQL and Redis containers the suite kills itself.
-
-## Develop
+| Tested | Not tested |
+|---|---|
+| 2188 backend tests pass and 25 are skipped on Windows without live services | The Docker Compose stack has not been run for this README |
+| CI fails under 95 percent coverage and runs PostgreSQL, Redis and crash suites | The live MiniGoogle, NotiFly and Pulse suites, which skip without those services, in CI too |
+| 155 editor unit tests, and Playwright specs in [CI](.github/workflows/ci.yml) | No speed or load figures are published |
 
 ```bash
 uv run --package flowforge ruff check .
@@ -153,10 +197,12 @@ uv run --package flowforge mypy
 uv run --package flowforge pytest -q
 ```
 
-The backend suite is 2188 tests passing and 25 skipped (each skip needs a live MiniGoogle, NotiFly or Pulse, or a real Redis or PostgreSQL). CI fails the build under 95 percent coverage (`coverage report --fail-under=95` in [ci.yml](.github/workflows/ci.yml)). The editor runs `npm run lint`, `npm test` (155 vitest cases) and `npm run build`, and `npm run e2e` drives five Playwright specs against a running API. On Windows, start the API without `--reload` when process plugins are enabled ([docs/developer.md](docs/developer.md)).
+The editor has `npm run lint`, `npm test`, `npm run build` and `npm run e2e` in `frontend/`.
 
-[docs/](docs) holds the architecture, engine, database, API, observability and deployment guides. The screenshots above are produced by [docs/assets/capture.mjs](docs/assets/capture.mjs) and [docs/assets/gif.py](docs/assets/gif.py); the visual identity is in [DESIGN.md](DESIGN.md), and [CHANGELOG.md](CHANGELOG.md) records each release.
+## Contributing
 
-## Contributing and security
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before an issue or a pull request. Report a vulnerability through [SECURITY.md](SECURITY.md), not a public issue. The visual identity is in [DESIGN.md](DESIGN.md) and the releases are in the [changelog](CHANGELOG.md).
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or a pull request, and the [Code of Conduct](CODE_OF_CONDUCT.md). Vulnerabilities go through [SECURITY.md](SECURITY.md), not a public issue. Released under the [MIT License](LICENSE).
+## License
+
+[MIT](LICENSE).
