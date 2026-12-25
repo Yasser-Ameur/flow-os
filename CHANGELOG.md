@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   there, so an unrelated service on 8080 or 9090 turned four skips into four
   failures in the full suite.
 
+### Security
+
+- PyJWT 2.15.1, cryptography 50, urllib3 2.8.1, certifi, Mako, the OpenTelemetry
+  packages, pytest 9, Vite 8.4.6 and Vitest 4.1.12 replace versions with published
+  vulnerabilities.
+
 ## [0.5.0] - 2026-09-02
 
 ### Added
